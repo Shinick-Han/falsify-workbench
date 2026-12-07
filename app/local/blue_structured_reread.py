@@ -6,6 +6,7 @@ import json
 import math
 
 from blue_visual import validate_png
+from paper_evidence_blue import _compact_cell
 
 MAX_OMITTED_CATALOG = 32
 MAX_OMITTED_SELECTIONS = 4
@@ -92,7 +93,7 @@ def _compact_table(table):
         if key in table:
             out[key] = table[key]
     if isinstance(table.get('cells'), list):
-        out['cells'] = copy.deepcopy(table['cells'])
+        out['cells'] = [_compact_cell(cell) for cell in table['cells']]
     return out
 
 
@@ -153,29 +154,44 @@ def _format_item_record(store, paper_id, file_hash, item_id, kind, item):
     return record
 
 
+def _is_header_cell(cell):
+    return cell.get('row') == 0 or cell.get('header') is True
+
+
+def _trim_body_cells(records, trimmed, header_cells, body_cells, max_chars):
+    """Longest body-cell prefix that fits, with the header cells always kept in front."""
+    table = trimmed['table']
+    lo, hi, best = 0, len(body_cells), None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        table['cells'] = header_cells + body_cells[:mid]
+        table['cellsTruncated'] = mid < len(body_cells)
+        if len(json.dumps(records + [trimmed], ensure_ascii=False)) <= max_chars:
+            best = copy.deepcopy(trimmed)
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
 def _fit_record_to_budget(records, record, max_chars):
     candidate = records + [record]
     if len(json.dumps(candidate, ensure_ascii=False)) <= max_chars:
         return candidate
     trimmed = copy.deepcopy(record)
     table = trimmed.get('table')
+    header_cells = []
     if isinstance(table, dict) and isinstance(table.get('cells'), list):
-        cells = table['cells']
-        lo, hi, best = 0, len(cells), None
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            table['cells'] = cells[:mid]
-            table['cellsTruncated'] = mid < len(cells)
-            if len(json.dumps(records + [trimmed], ensure_ascii=False)) <= max_chars:
-                best = copy.deepcopy(trimmed)
-                lo = mid + 1
-            else:
-                hi = mid - 1
+        header_cells = [cell for cell in table['cells'] if _is_header_cell(cell)]
+        body_cells = [cell for cell in table['cells'] if not _is_header_cell(cell)]
+        best = _trim_body_cells(records, trimmed, header_cells, body_cells, max_chars)
         if best is not None:
             return records + [best]
     minimal = {k: v for k, v in record.items() if k in ('itemId', 'type', 'pageIndex', 'bbox', 'caption', 'footnotes', 'units')}
-    if len(json.dumps(records + [minimal], ensure_ascii=False)) <= max_chars:
-        return records + [minimal]
+    options = [{**minimal, 'headers': [cell.get('text', '') for cell in header_cells]}] if header_cells else []
+    for option in options + [minimal]:
+        if len(json.dumps(records + [option], ensure_ascii=False)) <= max_chars:
+            return records + [option]
     return records
 
 

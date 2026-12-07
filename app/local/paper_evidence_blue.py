@@ -18,6 +18,8 @@ MCP_TOOL_GUIDANCE = (
     "read_page_text, search_text, list_references, audit_statistics"
 )
 _CURVE_KEYS = ('id', 'name', 'color', 'requestedColor', 'effectiveColor', 'axisBinding', 'traceAmbiguous', 'pointKind')
+_ROW_KEYS = {"row", "column", "rowSpan", "columnSpan", "text", "bbox", "header"}
+HEADER_SUMMARY_CHARS = 240
 
 
 def mcp_guidance():
@@ -60,6 +62,7 @@ class _Block:
         self.caption = caption
         self.classification = classification
         self.index = index
+        self.header_summary = None
 
     def rank_key(self):
         if self.kind == "table":
@@ -161,6 +164,35 @@ def _format_table_logical(item, lines):
         lines.append("logicalCaption: " + json.dumps(item["logicalTable"]["caption"], ensure_ascii=False))
 
 
+def _compact_cell(cell):
+    """Cell without its bbox (the item bbox and crop locate the table) and without default 1-spans."""
+    return {key: value for key, value in cell.items()
+            if key != "bbox" and not (key in ("rowSpan", "columnSpan") and value == 1)}
+
+
+def _format_row(row_idx, row_cells):
+    """A plain row (one header flag, no spans or richText, columns 0..k-1) is one line; any other row keeps a line per cell."""
+    header = row_cells[0].get("header")
+    plain = (all(set(cell) <= _ROW_KEYS and cell.get("header") is header
+                 and cell.get("rowSpan", 1) == 1 and cell.get("columnSpan", 1) == 1 for cell in row_cells)
+             and [cell.get("column") for cell in row_cells] == list(range(len(row_cells))))
+    if plain:
+        row = {"header": header, "cells": [cell.get("text") for cell in row_cells]}
+        return [f"r{row_idx} " + json.dumps(row, ensure_ascii=False, separators=(",", ":"))]
+    return ["cell " + json.dumps(_compact_cell(cell), ensure_ascii=False, separators=(",", ":")) for cell in row_cells]
+
+
+def _extract_header_summary(item):
+    """Row-0 cell texts of a table with body rows, so an omitted table still names its columns in the footer."""
+    table = item.get("table")
+    cells = table.get("cells") if isinstance(table, dict) else None
+    if not isinstance(cells, list) or not any(isinstance(cell, dict) and cell.get("row") not in (None, 0) for cell in cells):
+        return None
+    summary = " | ".join(" ".join(cell["text"].split()) for cell in cells
+                         if isinstance(cell, dict) and cell.get("row") == 0 and isinstance(cell.get("text"), str))
+    return summary if len(summary) <= HEADER_SUMMARY_CHARS else summary[:HEADER_SUMMARY_CHARS - 3] + "..."
+
+
 def _format_table(item, lines, complete):
     _format_table_logical(item, lines)
     table = item.get("table")
@@ -174,12 +206,15 @@ def _format_table(item, lines, complete):
         complete = False
     else:
         lines.append("cells:")
+        rows = {}
         for cell in cells:
             if not isinstance(cell, dict):
                 lines.append("cell unavailable")
                 complete = False
                 continue
-            lines.append("cell " + json.dumps(cell, ensure_ascii=False, separators=(",", ":")))
+            rows.setdefault(cell.get("row"), []).append(cell)
+        for row_idx, row_cells in rows.items():
+            lines.extend(_format_row(row_idx, row_cells))
     return complete
 
 
@@ -264,7 +299,9 @@ def _load_block(store, paper_id, file_hash, meta, index=0, loaded_items=None):
         raise ValueError("paper_evidence_hash_mismatch")
     if loaded_items is not None:
         loaded_items.append(item)
-    return _format_block(paper_id, item, kind, index=index)
+    block = _format_block(paper_id, item, kind, index=index)
+    block.header_summary = _extract_header_summary(item)
+    return block
 
 
 def _header(summary, facts, omitted_ids, limitations_in_text, decorative_note=None):
@@ -354,6 +391,8 @@ def _omitted_scientific_footer(omitted_blocks, budget):
             f"- id={json.dumps(b.item_id, ensure_ascii=False)} type={json.dumps(b.kind)} "
             f"pageIndex={json.dumps(b.page_index)} caption={json.dumps(cap, ensure_ascii=False)}"
         )
+        if b.header_summary:
+            line += " headers=" + json.dumps(b.header_summary, ensure_ascii=False)
         if used + 1 + len(line) > budget:
             break
         lines.append(line)
