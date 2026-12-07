@@ -21,7 +21,7 @@
       const revision = doc.revision && links.url(doc.revision);
       setAnchor('w8-source-link', doc.enabled && original);
       setAnchor('w8-revision-link', doc.enabled && revision);
-      byId('w8-archive-action').textContent = doc.needsRevoke ? '링크 해제 다시 시도' : doc.enabled ? '링크 끄기' : '링크 저장';
+      byId('w8-archive-action').textContent = doc.needsRevoke ? '링크 해제 다시 시도' : doc.enabled ? '링크 끄기' : '공유 링크 만들기';
       byId('w8-archive-retry').hidden = !doc.failed || !doc.enabled;
       notice.textContent = doc.message;
     }
@@ -102,7 +102,7 @@
     function show(file, hash, opened, fromHistory) {
       clearTimeout(timer);
       const pref = savedPreference(hash);
-      const enabled = !fromHistory && (pref === 'on' || (opened && pref === null));
+      const enabled = !fromHistory && pref === 'on';
       active = {file, hash, enabled, generation:0, revision:'', hashes:recentLinkHashes(hash), needsRevoke:pref === 'revoking', pending:new Set(), failed:false, message:''};
       if (enabled) { remember(active); void save(active, paper.state().hasEdits); }
       else { active.message = active.needsRevoke ? '공유 링크 해제를 다시 시도할 수 있어요.' : '이 논문은 이 기기에 저장되어 있어요.'; paint(active); }

@@ -134,6 +134,8 @@ function createHistoryHarness({
   historyDetail = async () => ({ id: '', title: '', url: '', updatedAt: '', kind: '', text: '', links: [], attachments: [], nextAttachmentCursor: null }),
   historyFile = async () => new Blob([PDF_BYTES_A], { type: 'application/pdf' }),
   connectHistory = async () => ({ connected: true }),
+  historyJiraLink = async () => ({}),
+  connect = async () => ({ connected: true }),
 } = {}) {
   const doc = new EventTarget();
   const win = new EventTarget();
@@ -176,6 +178,8 @@ function createHistoryHarness({
     historyDetail: [],
     historyFile: [],
     connectHistory: [],
+    historyJiraLink: [],
+    connect: [],
     openFile: [],
   };
 
@@ -196,6 +200,14 @@ function createHistoryHarness({
     connectHistory: async opts => {
       calls.connectHistory.push(opts);
       return connectHistory(opts);
+    },
+    historyJiraLink: async (body, opts) => {
+      calls.historyJiraLink.push({ body, opts });
+      return historyJiraLink(body, opts);
+    },
+    connect: async opts => {
+      calls.connect.push(opts);
+      return connect(opts);
     },
   };
 
@@ -562,6 +574,74 @@ test('Jira jira_scope_required requires explicit connectHistory and preserves Co
   assert.equal(h.nodes['w8-history-jira-connect'].hidden, true);
   assert.equal(h.history.state().sources.jira.items[0].id, 'FLS-99');
   assert.equal(h.history.state().sources.confluence.items.length, 1, 'confluence preserved after escalation');
+  h.history.destroy();
+});
+
+test('Jira link send after a closed permission window connects first on the next click', async () => {
+  let granted = false;
+  let cancel = true;
+  const h = createHistoryHarness({
+    connected: true,
+    historyList: async () => ({
+      items: [{ id: 'p-1', title: '팀 회의록', url: SITE + '/wiki/pages/p-1', updatedAt: '2026-11-20T00:00:00Z', kind: 'page' }],
+      nextCursor: null,
+    }),
+    historyDetail: async () => ({ id: 'p-1', title: '팀 회의록', url: SITE + '/wiki/pages/p-1', updatedAt: '2026-11-20T00:00:00Z', kind: 'page', text: '', links: [], attachments: [], nextAttachmentCursor: null }),
+    historyJiraLink: async body => {
+      if (!granted) throw makeErr('jira_scope_required', 403, 'scope required');
+      return { issueKey: body.issueKey, issueUrl: SITE + '/browse/' + body.issueKey };
+    },
+    connect: async () => {
+      if (cancel) throw makeErr('auth_cancelled', 0, 'cancelled');
+      granted = true;
+      return { connected: true };
+    },
+  });
+  h.nodes['w8-history-tab-confluence'].click();
+  await until(() => h.history.state().sources.confluence.items.length === 1, 'confluence loaded');
+  await h.history.openItem('confluence', 'p-1');
+  const pattern = { key: 'type:numeric', label: 'W8 유형 numeric', summary: '실행 3건', revisionSha256: '' };
+
+  // The user closes the permission window: one request, one connect, nothing recorded.
+  assert.equal(await h.history.sendJiraLink('p-1', { issueKey: 'FLS-18', pattern }), null);
+  assert.equal(h.calls.historyJiraLink.length, 1);
+  assert.equal(h.calls.connect.length, 1);
+  assert.deepEqual(plain(h.calls.connect[0]), { base: SYNC_API_BASE });
+
+  // Next click connects first, then sends: the comment lands without a third click.
+  cancel = false;
+  const result = await h.history.sendJiraLink('p-1', { issueKey: 'FLS-18', pattern });
+  assert.equal(result.issueKey, 'FLS-18');
+  assert.equal(h.calls.connect.length, 2);
+  assert.equal(h.calls.historyJiraLink.length, 2);
+  assert.equal(h.calls.historyJiraLink[1].body.pageId, 'p-1');
+
+  // With the scope held, a send is a single request and no permission window.
+  await h.history.sendJiraLink('p-1', { issueKey: 'FLS-19', pattern });
+  assert.equal(h.calls.connect.length, 2);
+  assert.equal(h.calls.historyJiraLink.length, 3);
+  h.history.destroy();
+});
+
+test('Jira link send needing the write scope connects and records the comment with one click', async () => {
+  let granted = false;
+  const h = createHistoryHarness({
+    connected: true,
+    historyList: async () => ({ items: [{ id: 'p-1', title: 'T', url: SITE + '/wiki/pages/p-1', updatedAt: '2026-11-20T00:00:00Z', kind: 'page' }], nextCursor: null }),
+    historyDetail: async () => ({ id: 'p-1', title: 'T', url: SITE + '/wiki/pages/p-1', updatedAt: '2026-11-20T00:00:00Z', kind: 'page', text: '', links: [], attachments: [], nextAttachmentCursor: null }),
+    historyJiraLink: async body => {
+      if (!granted) throw makeErr('jira_scope_required', 403, 'scope required');
+      return { issueKey: body.issueKey, issueUrl: SITE + '/browse/' + body.issueKey };
+    },
+    connect: async () => { granted = true; return { connected: true }; },
+  });
+  h.nodes['w8-history-tab-confluence'].click();
+  await until(() => h.history.state().sources.confluence.items.length === 1, 'confluence loaded');
+  await h.history.openItem('confluence', 'p-1');
+  const result = await h.history.sendJiraLink('p-1', { issueKey: 'FLS-18', pattern: { key: 'type:numeric', label: 'L', summary: 'S', revisionSha256: '' } });
+  assert.equal(result.issueKey, 'FLS-18');
+  assert.equal(h.calls.connect.length, 1);
+  assert.equal(h.calls.historyJiraLink.length, 2);
   h.history.destroy();
 });
 

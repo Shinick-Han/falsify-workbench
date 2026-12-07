@@ -95,40 +95,61 @@ async function verifyMyAi(page, mobile) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
 }
 
+async function makeShareLink(page) {
+  await page.locator('#w8-archive').evaluate(node => { node.open = true; });
+  await page.getByRole('button', {name:'공유 링크 만들기'}).click();
+}
+
 async function verifyArxiv(page, mobile) {
   const picker = page.locator('#w8-search');
   const base = await picker.getAttribute('data-api-base');
   const paper = {id:'2309.15217', title:'Public paper', license:{id:'cc-by-4.0'}, licenseVerified:true};
-  const guest = 'fsg_' + 'p'.repeat(43);
+  const closed = {id:'2401.00001', title:'Closed paper', license:{id:'cc-by-nc-nd-4.0'}, licenseVerified:false};
+  const direct = '2512.16066v2';
   const bytes = Buffer.concat([await fs.readFile(source), Buffer.from('\n%Public paper\n')]);
   let pdfRequests = 0;
+  let searchRequests = 0;
+  const unexpected = [];
+  const opened = [];
   await page.route(base + '/v1/**', async route => {
     const req = route.request();
     const endpoint = new URL(req.url());
     const headers = {'Access-Control-Allow-Origin':url.origin, 'Access-Control-Allow-Headers':'Authorization,Content-Type'};
     if (req.method() === 'OPTIONS') return route.fulfill({status:204,headers});
-    if (endpoint.pathname === '/v1/ai/guest') {
-      assert.deepEqual(req.postDataJSON(), {});
-      return route.fulfill({headers,json:{guest:{token:guest}}});
+    // Opening a paper asks for no guest token and uploads nothing to Drive.
+    if (endpoint.pathname === '/v1/ai/guest' || endpoint.pathname.startsWith('/v1/w8/paper-links/')) {
+      unexpected.push(req.method() + ' ' + endpoint.pathname);
+      return route.fulfill({headers,status:503,body:''});
     }
-    if (endpoint.pathname.startsWith('/v1/w8/paper-links/')) return route.fulfill({headers,status:503,body:''});
-    assert.equal(await req.headerValue('authorization'), 'Bearer ' + guest);
+    assert.equal(await req.headerValue('authorization'), null);
     if (endpoint.pathname.endsWith('/search')) {
-      const second = endpoint.searchParams.get('page') === '2';
-      const results = second ? [paper] : [{...paper,licenseVerified:false}, {...paper,license:{id:'cc-by-nd-4.0'}}];
-      return route.fulfill({headers,json:{results,hasMore:!second}});
+      searchRequests++;
+      const last = endpoint.searchParams.get('page') === '6';
+      return route.fulfill({headers,json:{results:last ? [paper] : [closed],hasMore:!last}});
     }
-    assert.equal(endpoint.searchParams.get('id'), paper.id);
-    pdfRequests++;
-    return route.fulfill({headers,contentType:'application/pdf',body:bytes});
+    const id = endpoint.searchParams.get('id');
+    opened.push(id);
+    if (id === paper.id) pdfRequests++;
+    return route.fulfill({headers,contentType:'application/pdf',body:id === paper.id ? bytes : Buffer.concat([bytes, Buffer.from('%' + id + '\n')])});
   });
   await page.locator('#w8-choose').click();
   if (mobile) await picker.locator('summary').click();
+  // An arXiv address opens that paper directly, without a search round trip.
+  await picker.getByRole('searchbox').fill('https://arxiv.org/abs/' + direct);
+  await picker.getByRole('searchbox').press('Enter');
+  await page.getByRole('heading', {name:'arxiv-' + direct + '.pdf'}).waitFor();
+  assert.deepEqual(opened, [direct]);
+  assert.equal(searchRequests, 0);
+  await page.locator('#w8-choose').click();
   await picker.getByRole('searchbox').fill('paper');
   await picker.getByRole('searchbox').press('Enter');
-  await picker.getByText('검색 결과가 없어요. 다른 단어로 찾아볼까요?').waitFor();
-  assert.equal(await picker.locator('#booth-search-results button').count(), 0);
-  await picker.getByRole('button', {name:'다음'}).click();
+  // A paper without a CC licence is listed, and paging goes past page 5.
+  await picker.getByRole('button', {name:'Closed paper · 논문 열기'}).waitFor();
+  for (let n = 2; n <= 6; n++) {
+    await picker.getByRole('button', {name:'다음'}).click();
+    await picker.locator('#booth-search-status:empty').waitFor({state:'attached'});
+    if (n < 6) await picker.getByRole('button', {name:'이전'}).waitFor();
+  }
   const select = picker.getByRole('button', {name:'Public paper · 논문 열기'});
   await select.click();
   await page.getByRole('heading', {name:'Public paper'}).waitFor();
@@ -140,11 +161,13 @@ async function verifyArxiv(page, mobile) {
   await page.locator('#booth-myai-copy').click();
   await page.locator('#booth-myai-copy-status:not(:empty)').waitFor({state:'attached'});
   const prompt = await page.evaluate(() => window.copiedPrompt || navigator.clipboard.readText());
-  assert.ok(prompt.startsWith('PDF: https://arxiv.org/pdf/' + paper.id + '\n'));
+  // The Windows clipboard hands text back with CRLF line ends.
+  assert.ok(prompt.replace(/\r\n/g, '\n').startsWith('PDF: https://arxiv.org/pdf/' + paper.id + '\n'));
   assert.ok(prompt.includes('cannot_read_paper') && prompt.length < 900);
   await page.locator('#w8-choose').click();
   await select.click();
   assert.equal(pdfRequests, 1);
+  assert.deepEqual(unexpected, []);
   await page.reload();
   await page.getByRole('heading', {name:'Public paper'}).waitFor();
   assert.equal(await page.locator('#w8-paper-credit a').last().textContent(), 'CC BY 4.0');
@@ -165,7 +188,7 @@ async function verifyLinkedCopies(page, mobile) {
     if (req.method() === 'OPTIONS') return route.fulfill({status:204,headers});
     if (req.method() === 'DELETE') { files.delete(key.slice(0,32)); return route.fulfill({status:200,headers,json:{deleted:true}}); }
     assert.equal(req.method(), 'PUT');
-    assert.ok(await req.headerValue('authorization'));
+    assert.equal(await req.headerValue('authorization'), null);
     const buffer = req.postDataBuffer();
     assert.equal(createHash('sha256').update(buffer).digest('hex'), key);
     const token = key.slice(0,32);
@@ -176,6 +199,11 @@ async function verifyLinkedCopies(page, mobile) {
   const file = Buffer.concat([await fs.readFile(source), Buffer.from('\n%Public link fixture\n')]);
   await page.locator('#w8-file').setInputFiles({name:'Linked.pdf', mimeType:'application/pdf', buffer:file});
   await page.getByRole('heading', {name:'Linked.pdf', exact:true}).waitFor();
+  // Opening a PDF keeps it on this device; Drive receives it only after 공유 링크 만들기.
+  await page.locator('#w8-archive-status').filter({hasText:'이 기기에 저장'}).waitFor({state:'attached'});
+  assert.equal(files.size, 0);
+  await makeShareLink(page);
+  await page.locator('#w8-source-link[href]').waitFor({state:'attached'});
   await page.getByRole('tab', {name:'내 AI에게'}).click();
   await page.locator('#booth-myai-copy').click();
   await page.locator('#booth-myai-copy-status:not(:empty)').waitFor({state:'attached'});
@@ -200,7 +228,7 @@ async function verifyLinkedCopies(page, mobile) {
   assert.ok(revisionLink && blue.includes(revisionLink) && !blue.includes(sourceLink));
   assert.equal(createHash('sha256').update(readFile(revisionLink)).digest('hex'),
     await page.evaluate(async () => (await window.FalsifyW8Paper.artifact()).sha256));
-  await page.locator('#w8-archive summary').click();
+  await page.locator('#w8-archive').evaluate(node => { node.open = true; });
   await page.locator('#w8-archive-action').click();
   await page.locator('#w8-archive-status').filter({hasText:'껐어요'}).waitFor({state:'attached'});
   assert.equal(readFile(revisionLink), undefined);
@@ -219,6 +247,7 @@ async function verifyFullArchive(page, mobile) {
   const file = Buffer.concat([await fs.readFile(source), Buffer.from('\n%Full archive fixture\n')]);
   await page.locator('#w8-file').setInputFiles({name:'Quota.pdf', mimeType:'application/pdf', buffer:file});
   await page.getByRole('heading', {name:'Quota.pdf', exact:true}).waitFor();
+  await makeShareLink(page);
   await page.locator('#w8-archive-status').filter({hasText:'2TB'}).waitFor({state:'attached'});
   await page.getByRole('tab', {name:'내 AI에게'}).click();
   await page.locator('#booth-myai-copy').click();

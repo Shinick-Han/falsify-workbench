@@ -25,7 +25,6 @@
   const SOURCE_STORE = 'files';
   const ARTIFACT_PREFIX = 'w8-artifact:';
   const sourceKey = hash => 'w8-source:' + hash;
-  const TTL_MS = Infinity;
   const OPEN_TIMEOUT_MS = 65000;
   const HEX64 = /^[0-9a-f]{64}$/;
   const PDF_ERROR_TEXT = Object.freeze({
@@ -231,11 +230,10 @@
     try { return JSON.parse(JSON.stringify(value)); } catch { return null; }
   }
 
-  function validDraftHeader(parsed, nowMs) {
+  function validDraftHeader(parsed) {
     if (!parsed || typeof parsed !== 'object' || parsed.schema !== DRAFT_SCHEMA) return false;
     if (!HEX64.test(parsed.fileHash || '')) return false;
-    if (!Number.isSafeInteger(parsed.savedAt) || !Number.isSafeInteger(parsed.expiresAt)) return false;
-    return parsed.expiresAt > nowMs && parsed.savedAt <= nowMs + 60000;
+    return Number.isSafeInteger(parsed.savedAt) && Number.isSafeInteger(parsed.expiresAt);
   }
 
   function normalizeDraftPage(parsed) {
@@ -340,7 +338,6 @@
     const timers = deps.timers || root;
     const urls = deps.urls || root.URL;
     const now = () => (typeof deps.now === 'function' ? deps.now() : Date.now());
-    const ttlMs = Number.isFinite(deps.ttlMs) && deps.ttlMs > 0 ? deps.ttlMs : TTL_MS;
     const openTimeoutMs = Number.isFinite(deps.openTimeoutMs) && deps.openTimeoutMs > 0 ? deps.openTimeoutMs : OPEN_TIMEOUT_MS;
 
     const workspaceApi = () => deps.workspace || root.FalsifyPaperWorkspace || null;
@@ -505,7 +502,7 @@
       if (!raw || typeof raw !== 'string') return null;
       let parsed = null;
       try { parsed = JSON.parse(raw); } catch { return null; }
-      if (!validDraftHeader(parsed, now())) {
+      if (!validDraftHeader(parsed)) {
         removeStorageItem(box, key);
         return null;
       }
@@ -705,7 +702,7 @@
           edits: cloneSafe(entry.edits) || [],
           blinding: cloneSafe(entry.blinding),
           savedAt,
-          expiresAt: Math.min(Number.MAX_SAFE_INTEGER, savedAt + ttlMs),
+          expiresAt: Number.MAX_SAFE_INTEGER,
           blob: await readBytes(entry.file),
         });
         return key;
@@ -717,7 +714,7 @@
     function validPersistedArtifactRecord(kept, snap, key) {
       return !!kept && kept.kind === 'w8-artifact' && kept.key === key
         && kept.fileHash === snap.src.fileHash && kept.specKey === snap.specKey
-        && HEX64.test(kept.sha256 || '') && kept.expiresAt > now() && !!kept.blob;
+        && HEX64.test(kept.sha256 || '') && !!kept.blob;
     }
 
     function hydrateRestoredArtifact(kept, snap, key, bytes) {
@@ -765,7 +762,7 @@
         epoch: sourceEpoch,
         src,
         savedAt,
-        expiresAt: Math.min(Number.MAX_SAFE_INTEGER, savedAt + ttlMs),
+        expiresAt: Number.MAX_SAFE_INTEGER,
         page: Math.max(1, activePage || 1),
         pageCount: activePageCount,
         revision,
@@ -1334,7 +1331,7 @@
       if (blobs && typeof blobs.get === 'function') {
         try { kept = await blobs.get(sourceKey(record.fileHash)) || await blobs.get(record.fileHash); } catch { kept = null; }
       }
-      if (!kept || kept.fileHash !== record.fileHash || !(kept.expiresAt > now()) || !kept.blob) {
+      if (!kept || kept.fileHash !== record.fileHash || !kept.blob) {
         throw makeError('missing_source');
       }
       const bytes = await readBytes(kept.blob);
@@ -1572,9 +1569,8 @@
       DRAFT_KEY,
       DRAFT_ITEM_PREFIX,
       RECENT_INDEX_KEY,
-      TTL_MS,
     });
   }
 
-  return Object.freeze({create, DRAFT_SCHEMA, DRAFT_KEY, DRAFT_ITEM_PREFIX, RECENT_INDEX_KEY, TTL_MS, INTEGRATOR_NODES});
+  return Object.freeze({create, DRAFT_SCHEMA, DRAFT_KEY, DRAFT_ITEM_PREFIX, RECENT_INDEX_KEY, INTEGRATOR_NODES});
 });

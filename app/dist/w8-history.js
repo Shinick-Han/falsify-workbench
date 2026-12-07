@@ -1590,12 +1590,25 @@
       src.jiraLinkStatus = '';
       paint();
       try {
-        if (src.jiraLinkNeedsScope) await d.team.connect({ base: syncBase });
-        if (stale()) return null;
-        const result = await d.team.historyJiraLink({
+        const send = () => d.team.historyJiraLink({
           issueKey, pageId: itemId, patternKey: chosen.key, patternLabel: chosen.label,
           summary: chosen.summary, revisionSha256: chosen.revisionSha256,
         }, { base: syncBase });
+        let result;
+        if (!src.jiraLinkNeedsScope) {
+          try { result = await send(); }
+          catch (err) {
+            if (!isJiraScopeError(err) || stale()) throw err;
+            src.jiraLinkNeedsScope = true;
+          }
+        }
+        if (src.jiraLinkNeedsScope) {
+          // One click: ask for the Jira write scope, then send the same comment.
+          await d.team.connect({ base: syncBase });
+          if (stale()) return null;
+          src.jiraLinkNeedsScope = false;
+          result = await send();
+        }
         if (stale()) return null;
         src.jiraLinkSending = false;
         return applyJiraLinkResult(src, result);
@@ -1603,8 +1616,7 @@
         if (stale()) return null;
         src.jiraLinkSending = false;
         if (isAuthFailure(err)) { clear({ authExpired: true }); return null; }
-        src.jiraLinkNeedsScope = isJiraScopeError(err);
-        return showJiraLinkError(src, src.jiraLinkNeedsScope
+        return showJiraLinkError(src, isJiraScopeError(err)
           ? '댓글을 기록하려면 Jira 쓰기 권한을 연결해 주세요.'
           : historyErrorMessage(err, 'jira'));
       }

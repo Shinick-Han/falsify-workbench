@@ -117,13 +117,13 @@ check('human and imported edits may change numbers and citations',()=>{
   assert.equal(s.snapshot().edits.length,0);
 });
 
-check('drafts bind the file hash and a 12 hour TTL',()=>{
+check('drafts bind the file hash and never expire',()=>{
   const marker='SEGMENT-ONLY-MARKER';
   const s=session([seg('s0','unique claim '+marker,0)]);
   const id=s.add(edit({anchor:{occurrence:0}}));
   const env=E.draft({snapshot:s.snapshot(),now:NOW});
   assert.equal(env.schema,E.DRAFT_SCHEMA);assert.equal(env.fileHash,HASH);
-  assert.equal(env.expiresAt-env.savedAt,E.TTL_MS);assert.equal(E.TTL_MS,12*60*60*1000);
+  assert.equal(env.savedAt,NOW);assert.equal(env.expiresAt,E.LIMITS.maxTime);assert.equal(E.TTL_MS,undefined);
   assert.equal(JSON.stringify(env).includes(marker),false);
   assert.equal(JSON.stringify(env).includes('token'),false);
   const copy=JSON.parse(JSON.stringify(env));
@@ -131,21 +131,23 @@ check('drafts bind the file hash and a 12 hour TTL',()=>{
   assert.equal(s.snapshot().edits[0].after,'altered claim');
   assert.equal(copy.snapshot.edits[0].after,'altered claim');
   assert.throws(()=>E.restoreDraft(env,{fileHash:HASH,now:NOW+1}),e=>e.code==='malformed');
-  const restored=E.restoreDraft(copy,{fileHash:HASH,now:NOW+E.TTL_MS-1});
+  const restored=E.restoreDraft(copy,{fileHash:HASH,now:NOW+365*24*60*60*1000});
   assert.equal(restored.edits[0].id,id);assert.equal(restored.revision,1);
   restored.edits[0].before='tamper';
   assert.equal(E.restoreDraft(JSON.stringify(copy),{fileHash:HASH,now:NOW+1}).edits[0].before,'unique claim');
   assert.throws(()=>E.restoreDraft(copy,{fileHash:OTHER,now:NOW+1}),e=>e.code==='hash-mismatch');
   const wrong=JSON.parse(JSON.stringify(copy));wrong.fileHash=OTHER;
   assert.throws(()=>E.restoreDraft(wrong,{fileHash:HASH,now:NOW+1}),e=>e.code==='hash-mismatch');
-  assert.throws(()=>E.restoreDraft(copy,{fileHash:HASH,now:NOW+E.TTL_MS}),e=>e.code==='expired');
+  assert.equal(E.restoreDraft(copy,{fileHash:HASH,now:NOW-60*60*1000}).edits[0].id,id,'a clock set back keeps the draft');
+  const old=JSON.parse(JSON.stringify(copy));old.expiresAt=old.savedAt+12*60*60*1000;
+  assert.equal(E.restoreDraft(old,{fileHash:HASH,now:NOW+13*60*60*1000}).edits[0].id,id,'a draft saved with the old 12 hour stamp still opens');
   assert.throws(()=>E.restoreDraft('{',{fileHash:HASH,now:NOW}),e=>e.code==='malformed');
   assert.throws(()=>E.restoreDraft(null,{fileHash:HASH,now:NOW}),e=>e.code==='malformed');
   const cred=JSON.parse(JSON.stringify(copy));cred.snapshot.token='sekret';
   assert.throws(()=>E.restoreDraft(cred,{fileHash:HASH,now:NOW+1}),e=>e.code==='malformed');
   const extra=JSON.parse(JSON.stringify(copy));extra.password='nope';
   assert.throws(()=>E.restoreDraft(extra,{fileHash:HASH,now:NOW+1}),e=>e.code==='malformed');
-  const badTime=JSON.parse(JSON.stringify(copy));badTime.expiresAt=badTime.savedAt+1000;
+  const badTime=JSON.parse(JSON.stringify(copy));badTime.expiresAt='soon';
   assert.throws(()=>E.restoreDraft(badTime,{fileHash:HASH,now:NOW+1}),e=>e.code==='malformed');
   const resumed=session([seg('s0','unique claim '+marker,0)],{resume:E.restoreDraft(copy,{fileHash:HASH,now:NOW+5})});
   assert.equal(resumed.snapshot().edits[0].id,id);assert.equal(resumed.snapshot().canUndo,false);
@@ -194,10 +196,11 @@ check('non-finite, unknown and unbounded input is rejected',()=>{
   assert.throws(()=>s.update(id,{after:'unique claim'}));
   assert.throws(()=>s.update(id,{anchor:{start:0,end:1}}));
   assert.throws(()=>s.setEnabled(id,'false'));
-  const many=Array.from({length:E.LIMITS.maxEdits+1},(_,i)=>seg('s'+i,'word'+i+' tail',i));
+  const many=Array.from({length:40},(_,i)=>seg('s'+i,'word'+i+' tail',i));
   const full=session(many);
-  for(let i=0;i<E.LIMITS.maxEdits;i++)full.add({pageIndex:i,segmentId:'s'+i,before:'word'+i,after:'WORD'+i,origin:'human'});
-  assert.throws(()=>full.add({pageIndex:E.LIMITS.maxEdits,segmentId:'s'+E.LIMITS.maxEdits,before:'word'+E.LIMITS.maxEdits,after:'WORD',origin:'human'}));
+  for(let i=0;i<40;i++)full.add({pageIndex:i,segmentId:'s'+i,before:'word'+i,after:'WORD'+i,origin:'human'});
+  assert.equal(full.snapshot().edits.length,40,'more than 32 edits are kept');
+  assert.equal(E.restoreDraft(E.draft({snapshot:full.snapshot(),now:NOW}),{fileHash:HASH}).edits.length,40);
 });
 
 check('empty After deletes the quote and still round-trips',()=>{

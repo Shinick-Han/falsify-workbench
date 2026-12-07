@@ -268,7 +268,6 @@ function createFakeEnv(opts = {}) {
     browserPdf: opts.browserPdf === undefined ? browserPdf : opts.browserPdf,
     storage,
     sourceBlobs,
-    ttlMs: opts.ttlMs,
     now: opts.now || (() => Date.now()),
     triggerDownload(file, art) { downloads.push({file, art}); },
   });
@@ -496,25 +495,21 @@ test('automatic local persistence and resume() restore source PDF, edits, and la
   assert.equal(envDay7.adapter.recent().length, 1);
   envDay7.adapter.dispose();
 
-  // Explicit short TTL still expires deterministically when injected.
-  const envExpired = createFakeEnv({
-    storageMap: new Map(),
-    blobMap: new Map(),
-    ttlMs: 10_000,
-    now: () => clock,
-  });
-  await envExpired.adapter.open(new File([pdfBytes], 'short-ttl.pdf', {type: 'application/pdf'}));
-  envExpired.adapter.dispose();
-  const envAfterShort = createFakeEnv({
-    storageMap: envExpired.storageMap,
-    blobMap: envExpired.blobMap,
-    ttlMs: 10_000,
-    now: () => clock + 20_000,
-  });
-  assert.equal(envAfterShort.adapter.state().resumable, null);
-  assert.equal(envAfterShort.adapter.recent().length, 0);
-  assert.equal(await envAfterShort.adapter.resume(), null);
-  envAfterShort.adapter.dispose();
+  // A device clock set back an hour (timezone change, clock correction) keeps the saved draft.
+  const envBack = createFakeEnv({storageMap, blobMap, now: () => clock - 60 * 60 * 1000});
+  assert.ok(envBack.adapter.state().resumable, 'draft must survive a clock that moved backward');
+  assert.equal(envBack.adapter.recent().length, 1);
+  assert.equal((await envBack.adapter.resume()).editCount, 1);
+  envBack.adapter.dispose();
+
+  // A draft stored with an old finite expiry stamp still opens after that time.
+  for (const [key, raw] of storageMap) {
+    if (raw.includes('"expiresAt"')) storageMap.set(key, JSON.stringify({...JSON.parse(raw), expiresAt: clock + 10_000}));
+  }
+  const envOld = createFakeEnv({storageMap, blobMap, now: () => clock + 20_000});
+  assert.ok(envOld.adapter.state().resumable, 'old expiry stamp must not drop the draft');
+  assert.equal(envOld.adapter.recent().length, 1);
+  envOld.adapter.dispose();
 });
 
 test('recent() lists multiple drafts with summary shape, keyed resume(fileHash|{fileHash}) restores exact draft, and edits are never truncated', async () => {

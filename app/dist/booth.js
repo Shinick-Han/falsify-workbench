@@ -738,14 +738,28 @@
   function capMessage(cap){
     return '기회 '+cap+'번을 모두 썼어요. 「내 기록」에서 결과를 볼 수 있어요.';
   }
-  function paperSearchPath(query, page){
+  function paperSearchPath(query, page, maxPage=5){
     const q=typeof query==='string'?query.trim():'';
     const n=Number(page);
-    if(!q||q.length>200||!Number.isSafeInteger(n)||n<1||n>5) return '';
+    if(!q||q.length>200||!Number.isSafeInteger(n)||n<1||n>maxPage) return '';
     const params=new URLSearchParams();
     params.set('q',q);
     params.set('page',String(n));
     return '/v1/papers/search?'+params.toString();
+  }
+  /* Same shapes as the server's idFromUrl: a bare id, arXiv:id, or an arxiv.org / doi.org address. */
+  function arxivIdFrom(text){
+    const raw=String(text||'').trim().replace(/^arxiv:\s*/i,'');
+    if(ARXIV_ID.test(raw)) return raw;
+    let url;
+    try{url=new URL(raw);}catch{return '';}
+    if(!/^(?:(?:www\.|export\.)?arxiv\.org|(?:dx\.)?doi\.org)$/i.test(url.hostname)) return '';
+    const pieces=url.pathname.split('/').filter(Boolean);
+    for(let n=1;n<=2&&n<=pieces.length;n+=1){
+      const id=pieces.slice(-n).join('/').replace(/\.pdf$/i,'').replace(/^arxiv\./i,'');
+      if(ARXIV_ID.test(id)) return id;
+    }
+    return '';
   }
   function paperPdfPath(id){
     if(typeof id!=='string'||!ARXIV_ID.test(id)) return '';
@@ -1031,7 +1045,7 @@
       return el('details',{id:'booth-search-box',className:'booth-more'},
         el('summary',{textContent:workbench?'arXiv 논문 검색':'다른 공개 논문 직접 찾기'}),
         el('form',{id:'booth-search',className:'booth-search',hidden:!workbench},
-          el('label',{for:'booth-search-q',className:'booth-field'},el('span',{className:'booth-klab',textContent:'논문 검색 · CC BY, CC BY-SA, CC0만'}),
+          el('label',{for:'booth-search-q',className:'booth-field'},el('span',{className:'booth-klab',textContent:workbench?'논문 검색 · 제목, arXiv ID 또는 주소':'논문 검색 · CC BY, CC BY-SA, CC0만'}),
             el('input',{id:'booth-search-q',type:'search',maxlength:'200',placeholder:'영어 제목 또는 주제',autocomplete:'off'})),
           el('button',{id:'booth-search-go',type:'submit',className:'booth-btn line',textContent:'검색'}),
           el('p',{id:'booth-search-status',className:'booth-feedback',role:'status','aria-live':'polite'}),
@@ -1069,7 +1083,7 @@
         prev.addEventListener('click',()=>{searchPage-=1;void runSearch();});
         pages.append(prev);
       }
-      if(payload&&payload.hasMore&&searchPage<5){
+      if(payload&&payload.hasMore&&(workbench||searchPage<5)){
         const next=el('button',{type:'button',className:'booth-btn line',textContent:'다음'});
         next.addEventListener('click',()=>{searchPage+=1;void runSearch();});
         pages.append(next);
@@ -1088,18 +1102,18 @@
       box.textContent='';
       pages.textContent='';
       const results=payload&&Array.isArray(payload.results)?payload.results:[];
-      const eligible=results.filter(item=>item&&ARXIV_ID.test(item.id)&&item.licenseVerified===true&&LICENSE_RE.test(licenseId(item)));
+      const eligible=results.filter(item=>item&&ARXIV_ID.test(item.id)&&(workbench||(item.licenseVerified===true&&LICENSE_RE.test(licenseId(item)))));
       say('booth-search-status',eligible.length?'':emptySearchLine());
       for(const item of eligible) box.append(searchResultCard(item));
       searchPager(pages, payload);
     }
     async function runSearch(){
       const generation=++searchGeneration;
-      const path=paperSearchPath(searchQuery,searchPage);
+      const path=paperSearchPath(searchQuery,searchPage,workbench?Infinity:5);
       if(!path){say('booth-search-status',errorMessage('invalid_request'));return;}
       say('booth-search-status','검색 중…');
       try{
-        const result=await request(path,{method:'GET',auth:true});
+        const result=await request(path,{method:'GET',auth:!workbench});
         if(generation===searchGeneration) renderSearch(result);
       }
       catch(error){
@@ -1123,6 +1137,8 @@
         const input=byId('booth-search-q');
         searchQuery=input?input.value:'';
         searchPage=1;
+        const direct=workbench?arxivIdFrom(searchQuery):'';
+        if(direct){void chooseSearchResult({id:direct});return;}
         void runSearch();
       });
       on(deskQuery,'change',applyDesk);
@@ -1133,29 +1149,18 @@
   function mountWorkbenchSearch(container,open){
     const doc=container.ownerDocument;
     const base=parseBase(container.dataset.apiBase);
-    const session=root.FalsifyHostedSession?.forBase(base);
-    const request=createRequest({
-      config:{apiBase:base},fetchImpl:root.fetch.bind(root),sessionFn:()=>session,...timerServices({})
-    });
-    async function read(path,spec){
-      try{return await request(path,spec);}
-      catch(error){
-        if(error.status!==401) throw error;
-        session.invalidate();
-        return request(path,spec);
-      }
-    }
+    const request=createRequest({config:{apiBase:base},fetchImpl:root.fetch.bind(root),...timerServices({})});
     async function load(item){
       const id=typeof item==='string'?item.trim():(item&&typeof item.id==='string'?item.id.trim():'');
       const path=paperPdfPath(id);
       if(!path) throw new Error(errorMessage('invalid_request'));
       let payload;
-      try{payload=await read(path,{auth:true,pdf:true});}
+      try{payload=await request(path,{pdf:true});}
       catch(error){throw new Error(errorMessage(error.code,error));}
       return new File([payload.bytes],'arxiv-'+id.replaceAll('/','-')+'.pdf',{type:'application/pdf'});
     }
     const search=createPaperSearch({
-      doc,widgets:paperWidgets(doc,'열기 →'),request:read,deskQuery:deskMedia(root.matchMedia.bind(root)),
+      doc,widgets:paperWidgets(doc,'열기 →'),request,deskQuery:deskMedia(root.matchMedia.bind(root)),
       chooseSearchResult:item=>open(()=>load(item),{id:item.id,title:sanitizePaperTitle(item.title),license:licenseId(item)}),
       say:(id,text)=>{doc.getElementById(id).textContent=text;},workbench:true
     });
@@ -3763,7 +3768,7 @@
   if(boothConfigured(readConfig())) mount();
   root.FalsifyBooth={
     mountWorkbenchSearch,normalizeClaimKey,normalizeReceipt,buildSubmission,submissionForm,errorMessage,
-    readReceipts,rememberReceipt,recentReceipts,receiptRecord,paperSearchPath,paperPdfPath,
+    readReceipts,rememberReceipt,recentReceipts,receiptRecord,paperSearchPath,arxivIdFrom,paperPdfPath,
     nextPollDelay,retryAfterMs,resultView,capMessage,
     parsePublicNote,diffParts,ENGINE_UNAVAILABLE,chancesLeft,formatClock,formatDuration,noteReceiptOutcome,licenseLabel,licenseUrl,arxivUrl,shortTitle,
     queueLabel,featuresOf,passRateText,defectLabel,STAFF_EXAMPLE_ENTRY,
