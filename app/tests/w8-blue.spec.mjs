@@ -1094,7 +1094,7 @@ test('static hygiene for w8-paper-links.js: no innerHTML, no modal confirm/alert
   assert.doesNotMatch(w8PaperLinksSource, /createElement\s*\(\s*['"]style['"]/i);
 });
 
-test('FalsifyW8PaperLinks: #w8-search base, forBase auth + 401 retry, PUT raw PDF, dedup, base+sha sessionStorage expiry, revoke, and DOM events', async () => {
+test('FalsifyW8PaperLinks: #w8-search base, unsigned PUT raw PDF, dedup, base+sha sessionStorage expiry, 401 error without retry, revoke, and DOM events', async () => {
   const doc = makeDoc();
   const searchEl = new El('div', doc);
   searchEl.id = 'w8-search';
@@ -1227,10 +1227,11 @@ test('FalsifyW8PaperLinks: #w8-search base, forBase auth + 401 retry, PUT raw PD
   assert.equal(url1, expectedUrl1);
   assert.equal(url2, expectedUrl1);
   assert.equal(putCalls, 1);
-  assert.deepEqual(forBaseCalls, ['https://event-a.falsify.test']);
+  assert.deepEqual(forBaseCalls, []);
+  assert.equal(tokenSeq, 0);
   assert.equal(seenRequests[0].path, '/v1/w8/paper-links/' + PDF_V1_SHA);
   assert.equal(seenRequests[0].headers['Content-Type'], 'application/pdf');
-  assert.match(seenRequests[0].headers.Authorization, /^Bearer fsg_01/);
+  assert.equal(seenRequests[0].headers.Authorization, undefined);
   assert.ok(ArrayBuffer.isView(seenRequests[0].body));
   assert.equal(Buffer.from(seenRequests[0].body).equals(PDF_V1_BYTES), true);
   assert.equal(links.url(PDF_V1_SHA), expectedUrl1);
@@ -1255,20 +1256,23 @@ test('FalsifyW8PaperLinks: #w8-search base, forBase auth + 401 retry, PUT raw PD
   assert.equal(links.url(PDF_V1_SHA), '');
   const urlBaseB = await links.ensure(fileV1, PDF_V1_SHA);
   assert.equal(urlBaseB, 'https://event-b.falsify.test/v1/w8/paper-links/' + LINK_TOKEN_3 + '.pdf');
-  assert.equal(forBaseCalls.at(-1), 'https://event-b.falsify.test');
+  assert.deepEqual(forBaseCalls, []);
+  assert.equal(seenRequests.at(-1).headers.Authorization, undefined);
 
   // Switch back to event-a -> original cached entry still valid until expiry
   searchEl.dataset.apiBase = 'https://event-a.falsify.test';
   assert.equal(links.url(PDF_V1_SHA), expectedUrl1);
 
-  // Advance clock past expiresAt -> url() returns '' and ensure() refreshes (also tests 401 retry!)
+  // Advance clock past expiresAt -> url() returns ''; 401 fails once without guest refresh, then next call refreshes
   clock += 61_000;
   assert.equal(links.url(PDF_V1_SHA), '');
   failNextPutWith401 = true;
+  await assert.rejects(() => links.ensure(fileV1, PDF_V1_SHA));
+  assert.equal(invalidated, 0);
+  assert.equal(tokenSeq, 0);
   const refreshedUrl = await links.ensure(fileV1, PDF_V1_SHA);
   assert.equal(refreshedUrl, 'https://event-a.falsify.test/v1/w8/paper-links/' + LINK_TOKEN_2 + '.pdf');
-  assert.equal(invalidated, 1);
-  assert.match(seenRequests.at(-1).headers.Authorization, /^Bearer fsg_03/);
+  assert.equal(seenRequests.at(-1).headers.Authorization, undefined);
 
   // Protocol validation rejects uppercase/bad token or mismatched sha256
   overridePutResp = { status: 200, body: { token: 'UPPERCASE0123456789ABCDEF0123456', sha256: PDF_V2_SHA, expiresAt: new Date(clock + 60_000).toISOString() } };

@@ -48,7 +48,6 @@ async function check() {
     assert.equal(await page.locator('#w8-blue-hosted-run').isVisible(),false);
     await page.locator('#w8-blue-launcher-summary').click();
     await page.locator('#w8-blue-tab-hosted').click();
-    const guestBeforeAi = guestCalls;
     await page.locator('#w8-blue-hosted-run').click();
     await page.waitForFunction(() => window.FalsifyW8Blue.runs().filter(r => r.findings.length === 5).length === 2);
     assert.equal(await page.locator('#w8-blue-findings-list article').count(), 10);
@@ -81,7 +80,7 @@ async function check() {
     assert.equal(await page.locator('#w8-blue-external-force-new').count(), 0);
     await page.getByRole('button', {name:'전체 실행 (3)',exact:true}).waitFor();
     assert.equal(await page.locator('#w8-blue-findings-list article').count(), 15);
-    assert.equal(guestCalls, guestBeforeAi, 'the hosted BLUE run, reload resume and re-import issue no guest token');
+    assert.equal(guestCalls, 0, 'the full workbench session issues zero guest token calls');
     assert.equal(aiAuthHeaders, 0, 'open-mode AI calls carry no Authorization header');
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }

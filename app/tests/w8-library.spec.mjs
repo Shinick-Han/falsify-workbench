@@ -320,7 +320,7 @@ test('static hygiene, regenerated workbench.html, attachments section, and local
   assert.match(WORKBENCH_JS_SRC, /loadArxiv:\s*item\s*=>\s*search\.load\(item\)/);
 });
 
-test('booth.js mountWorkbenchSearch exports current arXiv load reusing mounted session and base', async () => {
+test('booth.js mountWorkbenchSearch exports current arXiv load without guest session auth', async () => {
   const doc = new EventTarget();
   const container = new El('div', 'w8-search');
   container.ownerDocument = doc;
@@ -380,10 +380,10 @@ test('booth.js mountWorkbenchSearch exports current arXiv load reusing mounted s
   assert.equal(typeof mounted.load, 'function');
   const file = await mounted.load({ id: '1706.03762' });
   assert.equal(file.name, 'arxiv-1706.03762.pdf');
-  assert.equal(tokenCount, 1);
+  assert.equal(tokenCount, 0);
   assert.equal(fetched.length, 1);
   assert.equal(fetched[0].url, SEARCH_API_BASE + '/v1/papers/pdf?id=1706.03762');
-  assert.equal(fetched[0].auth, 'Bearer guest-token-for-' + SEARCH_API_BASE);
+  assert.equal(fetched[0].auth, undefined);
   await assert.rejects(() => mounted.load({ id: '../bad' }));
 });
 

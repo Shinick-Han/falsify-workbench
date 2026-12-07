@@ -29,10 +29,11 @@ const server=http.createServer((req,res)=>{
     send(res,200,({'.html':'text/html','.js':'text/javascript','.mjs':'text/javascript','.css':'text/css','.json':'application/json','.wasm':'application/wasm'}[ext]||'application/octet-stream'),body);
   }catch{send(res,404,'text/plain','');}
 });
-async function mockApi(page,guests,capsSeen){
+async function mockApi(page,guests,capsSeen,jobs,authHeaders){
   await page.route('**/*',async route=>{
     const req=route.request(),url=new URL(req.url());
     if(url.hostname==='127.0.0.1'||url.hostname==='localhost') return route.continue();
+    if(authHeaders&&req.headers().authorization) authHeaders.push({path:url.pathname,auth:req.headers().authorization});
     if(url.pathname==='/v1/ai/guest'&&req.method()==='POST'){
       guests.push({url:req.url(),body:req.postData()||''});
       return route.fulfill({status:201,contentType:'application/json',headers:{'cache-control':'no-store'},body:JSON.stringify({guest:{token:guestToken,expiresAt:new Date(Date.now()+3600_000).toISOString()}})});
@@ -46,7 +47,10 @@ async function mockApi(page,guests,capsSeen){
       const raw=req.postDataBuffer()||Buffer.alloc(0),sha=createHash('sha256').update(raw).digest('hex');
       return route.fulfill({status:201,contentType:'application/json',body:JSON.stringify({upload:{id:'up-1',sha256:sha,name:'synthetic.pdf',mime:'application/pdf',bytes:raw.length,deduplicated:false}})});
     }
-    if(url.pathname==='/v1/ai/jobs'&&req.method()==='POST') return route.fulfill({status:202,contentType:'application/json',body:JSON.stringify({job:job('queued'),replayed:false})});
+    if(url.pathname==='/v1/ai/jobs'&&req.method()==='POST'){
+      if(jobs) jobs.push(req.postDataJSON());
+      return route.fulfill({status:202,contentType:'application/json',body:JSON.stringify({job:job('queued'),replayed:false})});
+    }
     if(/^\/v1\/ai\/jobs\/[^/]+$/.test(url.pathname)) return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({job:job('completed')})});
     return route.fulfill({status:404,contentType:'application/json',body:'{}'});
   });
@@ -62,10 +66,10 @@ async function untilCount(list,count,label){
   let browser;
   try{
     browser=await chromium.launch({channel:process.platform==='win32'?'msedge':undefined,headless:true});
-    const context=await browser.newContext({viewport:{width:1280,height:900}}),page=await context.newPage(),errors=[],requests=[],guests=[],capsSeen=[];
+    const context=await browser.newContext({viewport:{width:1280,height:900}}),page=await context.newPage(),errors=[],requests=[],guests=[],capsSeen=[],jobs=[],authHeaders=[];
     page.on('pageerror',error=>errors.push(error.message));
     page.on('request',request=>requests.push(request.url()));
-    await mockApi(page,guests,capsSeen);
+    await mockApi(page,guests,capsSeen,jobs,authHeaders);
     await page.goto(origin+'/index.html#k='+encodeURIComponent(key));
     await page.waitForFunction(()=>(document.querySelector('#hosted-ai-status')?.textContent||'').includes('웹 실행 준비됨'));
     assert.equal(guests.length,0,'load does not mint a guest');
@@ -84,22 +88,19 @@ async function untilCount(list,count,label){
     assert.equal(guests.length,0,'choosing a file does not mint a guest');
     await page.locator('#hosted-ai-prompt').fill('Check the methods section only.');
     await page.locator('#hosted-ai-run').click();
-    await untilCount(guests,1,'the first run mints one guest');
-    assert.deepEqual(JSON.parse(guests[0].body),{accessKey:key});
-    assert.equal(guests[0].url.includes(key),false);
-    assert.equal(guests[0].url.includes('k='),false);
-    await new Promise(resolve=>setTimeout(resolve,400));
-    assert.equal(guests.length,1,'a later upload does not mint again');
+    await untilCount(jobs,1,'the first run submits a job without minting a guest');
+    assert.equal(guests.length,0,'open mode issues zero guest token calls');
+    assert.deepEqual(authHeaders,[],'open mode attaches no Authorization header');
     assert.equal(page.url().includes('k='),false);
     assert.deepEqual(errors,[]);
     await context.close();
 
     configMode='shipped';
     const shippedContext=await browser.newContext({viewport:{width:1280,height:900}});
-    const shipped=await shippedContext.newPage(),shippedErrors=[],shippedRequests=[],shippedGuests=[],shippedCaps=[];
+    const shipped=await shippedContext.newPage(),shippedErrors=[],shippedRequests=[],shippedGuests=[],shippedCaps=[],shippedJobs=[],shippedAuth=[];
     shipped.on('pageerror',error=>shippedErrors.push(error.message));
     shipped.on('request',request=>shippedRequests.push(request.url()));
-    await mockApi(shipped,shippedGuests,shippedCaps);
+    await mockApi(shipped,shippedGuests,shippedCaps,shippedJobs,shippedAuth);
     await shipped.goto(origin+'/index.html');
     const servedConfig=await shipped.evaluate(async()=>(await fetch('cloud-config.js')).text());
     assert.equal(servedConfig,fs.readFileSync(path.join(dist,'cloud-config.js'),'utf8'));
@@ -124,11 +125,9 @@ async function untilCount(list,count,label){
     assert.equal(shippedGuests.length,0,'choosing a file does not mint a guest');
     await shipped.locator('#hosted-ai-prompt').fill('Check the methods section only.');
     await shipped.locator('#hosted-ai-run').click();
-    await untilCount(shippedGuests,1,'the first run on the shipped page mints one guest');
-    assert.equal(shippedGuests[0].body,'{}');
-    assert.equal(shippedGuests[0].url.includes('accessKey'),false);
-    await new Promise(resolve=>setTimeout(resolve,400));
-    assert.equal(shippedGuests.length,1,'a later upload does not mint again');
+    await untilCount(shippedJobs,1,'the first run on the shipped page submits a job without minting a guest');
+    assert.equal(shippedGuests.length,0,'shipped open mode issues zero guest token calls');
+    assert.deepEqual(shippedAuth,[],'shipped open mode attaches no Authorization header');
     assert.deepEqual(shippedErrors,[]);
     await shippedContext.close();
 
@@ -184,7 +183,7 @@ async function untilCount(list,count,label){
     assert.deepEqual(visiblePc,[]);
     assert.deepEqual(paperErrors,[]);
     await paperContext.close();
-    console.log('PASS open-access browser: keyed guest, shipped page hides login and bridge and mints {}, login config stays closed, paper tools hide PC connect copy');
+    console.log('PASS open-access browser: open pages hide login and bridge and submit unsigned with zero guest calls, login config stays closed, paper tools hide PC connect copy');
     await loginContext.close();
   }finally{await browser?.close();server.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;server.close();});
