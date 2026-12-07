@@ -229,6 +229,21 @@ class OfflineV036Tests(unittest.TestCase):
                 self.assertEqual(exited.exception.code, expected)
                 self.assertEqual(out.getvalue(), '')
 
+    def test_running_footer_doi_is_not_a_reference(self):
+        footer = 'Journal of Tests | https://doi.org/10.9999/self-paper'
+        refs = ['[1] Real A. Legit cited trial outcomes. J Trials. 2020. doi:10.1234/legit.5',
+                '[2] Other B. Second cohort study. Lancet. 2019.',
+                '[3] Third C. Third registry analysis. Nature. 2018. doi:10.5555/third']
+        pages = ['Introduction\nPrior work reported a 12% effect (doi:10.1234/legit.5).',
+                 'Methods\nWe followed the earlier protocol (doi:10.1234/legit.5).',
+                 'Results\nThe effect was 14% in our cohort.',
+                 'References\n' + refs[0] + '\n' + refs[1],
+                 refs[2]]
+        pages = [page + '\n' + footer for page in pages]
+        self.assertEqual(runner.extract_prompt_references('\n'.join(pages[:3])), [])    # body only
+        self.assertEqual(runner.extract_prompt_references('\n'.join(pages[3:])), refs)  # multi-page References
+        self.assertEqual(runner.extract_prompt_references('\n'.join(pages)), refs)      # cited DOI kept
+
     def test_profile_build_and_settings_contract_drift(self):
         with tempfile.TemporaryDirectory() as folder:
             profile = build_profile.build(Path(folder) / 'profile.json')

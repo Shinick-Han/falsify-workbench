@@ -1,6 +1,7 @@
 """Bounded, text-only Codex review. No automatic retry or safeguard bypass."""
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -166,6 +167,34 @@ def evidence_check(items, source, max_quote=2000):
         if e['segmentId'] not in source or not e['quote'].strip() or len(e['quote']) > max_quote or e['quote'] not in source[e['segmentId']]:
             raise ValueError('모델이 원문에 없는 근거를 반환했습니다. 응답을 적용하지 않습니다.')
         if not e['relation'].strip() or len(e['relation']) > 1500: raise ValueError('근거 설명 제한 초과')
+
+
+MIN_NORMALIZED = 24  # same lower bound as evidence_blue_v033/reanchor.py
+_ZERO_WIDTH = '\u200b\u200c\u200d\ufeff'
+_LINE_END_HYPHEN = re.compile(r'(?<=[A-Za-z])-(?=\r?\n[A-Za-z])')
+
+
+def _fold_quote(text):
+    """Drop whitespace, zero-width marks and ASCII line-end hyphens; offsets[k] is the source index of kept char k."""
+    hyphens = {m.start() for m in _LINE_END_HYPHEN.finditer(text)}
+    kept = [i for i, ch in enumerate(text) if not (ch.isspace() or ch in _ZERO_WIDTH or i in hyphens)]
+    return ''.join(text[i] for i in kept), kept
+
+
+def reanchor_unique_quote(quote, text):
+    """The exact source span for a quote that differs from text only by formatting, or None unless it is unique."""
+    if quote in text:
+        return quote
+    needle, _ = _fold_quote(quote)
+    if len(needle) < MIN_NORMALIZED:
+        return None
+    folded, offsets = _fold_quote(text)
+    at = folded.find(needle)
+    if at < 0 or folded.find(needle, at + 1) >= 0:
+        return None
+    span = text[offsets[at]:offsets[at + len(needle) - 1] + 1]
+    return span if _fold_quote(span)[0] == needle else None
+
 
 def _validate_candidate_rationale(c):
     if not c['rationale'].strip() or len(c['rationale']) > 3000 or (c.get('uncertainty') is not None and (not isinstance(c['uncertainty'], str) or len(c['uncertainty']) > 1500)):

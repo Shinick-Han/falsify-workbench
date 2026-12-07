@@ -5,7 +5,7 @@ from harness_adapter import cli_failure
 from harness import resolve, guidance, backend, model_label, builtin, record, selection
 from red_service import (CodexBackend, ClaudeBackend, strict_object, STRING, EVIDENCE, SCAN,
                          evidence_check, validate_request as validate_document, _match_offsets,
-                         ReviewCancelled)
+                         reanchor_unique_quote, ReviewCancelled)
 from blue_visual import validate_visual, infer_visual, HEX
 from blue_evidence_refs import build_evidence_refs, is_evidence_ref_id, resolve_evidence_ref
 from blue_structured_reread import (
@@ -43,8 +43,8 @@ KEYS = {'schema', 'revision', 'requestId', 'sourceHash', 'segments', 'maxCalls',
 # Multi-chunk evidence reread: N scans -> 1 target selection -> 1 final pass over raw windows.
 MAX_PROMPT = 100000          # backend max_prompt_chars; selection/final prompts incl. harness guidance stay within it
 MAX_CONTEXT = 48000          # raw supplied text re-delivered to the final pass
-MAX_TARGETS, MAX_ANCHOR, MAX_REASON = 8, 300, 600
-WINDOW = MAX_CONTEXT // MAX_TARGETS
+MAX_TARGETS, MAX_ANCHOR, MAX_REASON = 12, 300, 600
+WINDOW = 6000                # per-target raw window; 9-12 targets share MAX_CONTEXT instead
 INDEX_BUDGET, INDEX_PART = 30000, 6000
 TARGET = strict_object({'segmentId': STRING, 'anchor': STRING, 'reason': STRING})
 SELECTION = strict_object({'status': STATUS, 'targets': {'type': 'array', 'items': TARGET, 'maxItems': MAX_TARGETS}})
@@ -75,7 +75,8 @@ def paper_context(data):
     try: return context_for_review(handle['paperId'], handle['fileHash'])
     except KeyError: raise ValueError('paper_evidence_expired_or_missing') from None
 
-_EXTERNAL_PROVIDERS = (['crossref', 'europepmc'], ['crossref', 'europepmc', 'clinicaltrials'])
+_EXTERNAL_PROVIDERS = (['crossref', 'europepmc'], ['crossref', 'europepmc', 'clinicaltrials'],
+                       ['crossref', 'europepmc', 'clinicaltrials', 'osf', 'ncbi_geo', 'rcsb_pdb'])
 _BLUE_EXTRA_KEYS = {'harness', 'harnessCanonical', 'executionConsent', 'visualEvidence', 'visualConsent',
                     'fileHash', 'paperEvidence', 'paperEvidenceConsent', 'autoVisualReread', 'allowOccurrenceTargeting'}
 _DOC_STRIP_KEYS = _BLUE_EXTRA_KEYS - {'executionConsent'}
@@ -319,6 +320,9 @@ def _resolve_finding_span(f, source, allow_occurrence=False):
     text = source[f['segmentId']]
     offsets = _match_offsets(text, f['quote'])
     if not offsets:
+        f['quote'] = reanchor_unique_quote(f['quote'], text) or f['quote']
+        offsets = _match_offsets(text, f['quote'])
+    if not offsets:
         raise ValueError('BLUE 지적 위치가 원문에 없거나 중복됩니다.')
     occurrence = f.get('occurrence')
     if occurrence is not None and (type(occurrence) is not int or not 0 <= occurrence < len(offsets)):
@@ -340,8 +344,16 @@ def _validate_finding(f, source, ids, delivered, allow_occurrence=False):
     uncertainty = f.get('uncertainty')
     if not f['rationale'].strip() or len(f['rationale']) > 3000 or (uncertainty is not None and (not isinstance(uncertainty, str) or len(uncertainty) > 1500)):
         raise ValueError('BLUE 설명/한계 제한 초과')
+    _reanchor_quotes(f['evidence'], source)
     evidence_check(f['evidence'], source)
     _validate_delivered_finding(f, delivered)
+
+
+def _reanchor_quotes(items, source):
+    """Replace a formatting-only alias quote with its unique exact source span, in place."""
+    for e in items:
+        if e['segmentId'] in source and isinstance(e['quote'], str):
+            e['quote'] = reanchor_unique_quote(e['quote'], source[e['segmentId']]) or e['quote']
 
 
 def validate_findings(response, segments, delivered=None, allow_occurrence=False):
@@ -563,6 +575,9 @@ def _selection_prompt(policy, notes, data, structured=None, limits=None):
     head = (policy + 'Evidence reread selection. Chunk notes are lossy and may omit qualifiers. '
         f'Choose up to {max_targets} places whose RAW supplied text must be reread before the final judgment, '
         'including cross-section conditions (Methods/Results qualifiers, limitations) the notes may have omitted. '
+        'When allChunkNotes span several defect categories (numerical/table, formula/algorithm, reference, '
+        'terminology/conclusion), do not let one category take every slot; spread targets across them. '
+        'For a cross-page inconsistency, select both the claim and the corresponding table or reference page. '
         'evidenceRefs lists only exact text already in this prompt. Each id binds one source span [start,end) '
         'and before/after context from that delivered text. A repeated literal has one id per offset; '
         'set anchor to the id of the intended span and segmentId to the ref segmentId. '
@@ -628,7 +643,8 @@ def _reread_prompt(policy, final, targets, data, notes, reread_items=(), visual_
     items_list = list(reread_items)
     budget = limits['blue_max_context']
     limit = limits['blue_max_prompt'] - visual_reserve
-    window = max(1, budget // limits['blue_max_targets'])
+    cap = WINDOW if not limits['hosted'] else max(1, budget // limits['blue_max_targets'])
+    window = min(cap, max(1, budget // max(1, len(targets))))
     while True:
         windows, truncated = reread_windows(targets, data['segments'], budget, window)
         if not windows and not items_list:
@@ -722,26 +738,35 @@ def _scan_chunks(first, source, invoke, hosted=False):
         note = invoke(prompt, scan_schema, 'reviewing')
         if note['status'] != 'ok':
             return None, note['status'], i + 1
-        if hosted:
-            summary = note['summary']
-            if len(summary) > 2500:
-                summary = summary[:2499].rstrip() + '…'
-            valid_evidence = []
-            for item in note.get('evidence') or []:
-                if len(valid_evidence) >= 4:
-                    break
-                try:
-                    evidence_check([item], source, 600)
-                except (KeyError, TypeError, ValueError):
-                    continue
-                valid_evidence.append(item)
-            notes.append({**note, 'summary': summary, 'evidence': valid_evidence})
-        else:
-            if len(note['summary']) > 2500:
+        summary = note['summary']
+        if len(summary) > 2500:
+            if not hosted:
                 raise ValueError('BLUE 요약 제한 초과')
-            evidence_check(note['evidence'], source, 600)
-            notes.append(note)
+            summary = summary[:2499].rstrip() + '…'
+        notes.append({**note, 'summary': summary, 'evidence': _valid_scan_evidence(note.get('evidence'), source)})
     return notes, 'ok', len(first)
+
+
+def _valid_scan_evidence(items, source):
+    """Keep each scan quote that is (or uniquely re-anchors to) exact source text; drop only the invalid ones."""
+    valid = []
+    for item in items or []:
+        if len(valid) >= 4:
+            break
+        try:
+            _reanchor_quotes([item], source)
+            evidence_check([item], source, 600)
+        except (KeyError, TypeError, ValueError):
+            continue
+        valid.append(item)
+    return valid
+
+
+def _final_partition(response, segments, delivered, allow_occ, limits):
+    """Keep every valid final finding; a local status/findings protocol violation still fails the run."""
+    if not limits['hosted'] and response['status'] != 'ok' and response['findings']:
+        raise ValueError('유보/거절 응답에는 지적이 없어야 합니다.')
+    return partition_findings(response, segments, delivered, allow_occurrence=allow_occ)
 
 
 def _selected_item_ids(targets):
@@ -751,11 +776,8 @@ def _selected_item_ids(targets):
 def _run_single_chunk(data, structured, images, initial_refs, first, invoke, finish, visual_observations, limits, schema):
     call_images, call_refs, auto_crops = _prepare_visual_call(data, structured, images, initial_refs, None, limits)
     response = invoke(first[0], schema, 'reviewing', call_images, call_refs)
-    accepted, rejected, unresolved = partition_findings(
-        response, data['segments'], allow_occurrence=data.get('allowOccurrenceTargeting') is True) if limits['hosted'] else (None, None, None)
-    if not limits['hosted']:
-        validate_findings(response, data['segments'])
-        accepted, rejected, unresolved = response['findings'], [], []
+    accepted, rejected, unresolved = _final_partition(
+        response, data['segments'], None, data.get('allowOccurrenceTargeting') is True, limits)
     if call_images:
         visual_observations.extend(response.get('visualObservations') or [])
     model_status = response['status']
@@ -816,12 +838,7 @@ def _selection_schema(limits):
 def _multi_finish(data, response, windows, notes, targets, truncated, limits, allow_occ, chunks,
                   structured, selected_items, auto_crops, call_images, finish, visual_observations):
     delivered = _final_delivered(windows, notes)
-    if limits['hosted']:
-        accepted, rejected, unresolved = partition_findings(
-            response, data['segments'], delivered, allow_occurrence=allow_occ)
-    else:
-        validate_findings(response, data['segments'], delivered)
-        accepted, rejected, unresolved = response['findings'], [], []
+    accepted, rejected, unresolved = _final_partition(response, data['segments'], delivered, allow_occ, limits)
     if call_images:
         visual_observations.extend(response.get('visualObservations') or [])
     model_status = response['status']

@@ -356,12 +356,13 @@ class SelectionFlowTests(unittest.TestCase):
         for name, item in cases.items():
             with self.subTest(name):
                 Fake, _ = fake(select, lambda _p, item=item: ok(findings=[item]))
+                result = run(data, Fake)
                 if name == 'inside-window':
-                    result = run(data, Fake)
                     self.assertEqual(result['findings'][0]['quote'], NEAR2)
                 else:
-                    with self.assertRaises(ValueError):
-                        run(data, Fake)
+                    rc = result['coverage']['resultCoverage']
+                    self.assertEqual((result['status'], result['findings'], rc['rejected'] + rc['unresolved']),
+                                     ('abstain', [], 1))
 
     def test_bad_ids_and_repeated_literals_do_not_reach_final(self):
         data, _ = repeated_document()
