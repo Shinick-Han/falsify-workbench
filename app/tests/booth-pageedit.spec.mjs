@@ -420,3 +420,106 @@ test('booth-pageedit.css never uses a CSS-wide keyword as a grid-area name', asy
   const css = await readFile(fileURLToPath(new URL('../dist/booth-pageedit.css', import.meta.url)), 'utf8');
   assert.doesNotMatch(css, /grid-area\s*:\s*(revert|revert-layer|initial|inherit|unset)\b/);
 });
+
+
+/* Undo/redo and 수정 목록 wiring, on a small fake DOM: buttons sit in the tools, the list panel before
+   the stage, store changes repaint them, and Ctrl/Cmd+Z / Shift+Z / Y step history only when no field has the keyboard. */
+test('history buttons, edit list and undo/redo keys drive FalsifyBoothEdits', async () => {
+  const editsSource = await readFile(fileURLToPath(new URL('../dist/booth-edits.js', import.meta.url)), 'utf8');
+  const nodes = [];
+  const docListeners = {};
+  const beforeStage = [];
+  const shown = [];
+  function node(tag) {
+    const n = {
+      tagName: tag.toUpperCase(), className: '', style: {}, dataset: {}, hidden: false, disabled: false, children: [], attrs: {}, on: {}, text: '',
+      get textContent() { return this.text + this.children.map(c => (typeof c === 'string' ? c : c.textContent)).join(''); },
+      set textContent(v) { this.text = String(v); this.children = []; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+      append(...kids) { this.children.push(...kids); },
+      prepend(...kids) { this.children.unshift(...kids); },
+      replaceChildren(...kids) { this.children = kids; },
+      addEventListener(type, fn) { (this.on[type] ||= []).push(fn); },
+      click() { for (const fn of this.on.click || []) fn({}); },
+      classList: {toggle() {}, add() {}, remove() {}, contains: () => false},
+      querySelector: () => null, querySelectorAll: () => [], contains: () => false, closest: () => null, remove() {}, focus() {},
+      getBoundingClientRect: () => ({left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0}),
+    };
+    nodes.push(n);
+    return n;
+  }
+  const html = {dataset: {boothStep: 'edit'}, classList: {toggle() {}, add() {}, remove() {}}};
+  const stage = Object.assign(node('div'), {before: (...kids) => beforeStage.push(...kids)});
+  const doc = {
+    readyState: 'complete', documentElement: html, body: node('body'), activeElement: null,
+    getElementById: id => (id === 'paper-before-stage' ? stage : nodes.find(n => n.id === id && n !== stage) || null),
+    querySelector: () => null, querySelectorAll: () => [],
+    createElement: node,
+    addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+  };
+  const ctx = vm.createContext({console, setTimeout: () => 0, clearTimeout() {}, addEventListener() {}, matchMedia: () => ({matches: true}),
+    FalsifyPaperWorkspace: {showPage: n => { shown.push(n); return true; }, getZoom: () => 1, getPageIndex: () => 0}});
+  ctx.window = ctx;
+  vm.runInContext(editsSource, ctx, {filename: 'booth-edits.js'});
+  vm.runInContext(source, ctx, {filename: 'booth-pageedit.js'});
+  assert.equal(ctx.FalsifyBoothPageEdit.mount(doc, {force: true}), true);
+  const store = ctx.FalsifyBoothEdits;
+  const byId = id => nodes.find(n => n.id === id);
+  const [undo, redo, toggle, panel] = ['booth-pe-undo', 'booth-pe-redo', 'booth-pe-list-btn', 'booth-pe-list'].map(byId);
+  const tools = nodes.find(n => n.className === 'booth-pe-tools');
+  assert.deepEqual(tools.children.slice(-3), [undo, redo, toggle], 'buttons live in the tools');
+  assert.deepEqual(beforeStage.map(n => n.id), ['booth-pe-bar', 'booth-pe-list'], 'the panel sits outside the tools, before the page');
+  assert.equal(panel.hidden, true);
+  assert.equal(undo.disabled && redo.disabled, true);
+  assert.equal(toggle.textContent, '수정 목록');
+
+  const a = store.add({pageIndex: 4, rects: [{x: 0.2, y: 0.2, w: 0.05, h: 0.01}], originalText: '0.95', newText: '0.50'});
+  store.add({pageIndex: 0, rects: [{x: 0.5, y: 0.5, w: 0.05, h: 0.01}], originalText: 'Ragas', newText: ''});
+  assert.equal(undo.disabled, false);
+  assert.equal(toggle.textContent, '수정 목록2');
+  toggle.click();
+  assert.equal(panel.hidden, false);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  const rows = () => panel.children[0].children[0].children;
+  assert.deepEqual(rows().map(r => r.textContent), ['p.50.95 → 0.50원래대로', 'p.1Ragas → (지움)원래대로']);
+  rows()[0].children[0].click();
+  assert.deepEqual(shown, [5], 'a row jumps with showPage(pageIndex + 1)');
+  rows()[0].children[1].click();
+  assert.deepEqual([...store.list().map(e => e.originalText)], ['Ragas'], '원래대로 removes that edit');
+  assert.equal(rows().length, 1);
+
+  const key = (init, active = null) => {
+    let prevented = false;
+    doc.activeElement = active;
+    const event = {key: 'z', ctrlKey: true, metaKey: false, shiftKey: false, isComposing: false, keyCode: 90, ...init, preventDefault() { prevented = true; }};
+    for (const fn of docListeners.keydown) fn(event);
+    return prevented;
+  };
+  assert.equal(key({}), true);
+  assert.equal(store.list().length, 2, 'Ctrl+Z brings the removed edit back');
+  assert.equal(store.list()[0].id, a.id);
+  assert.equal(key({shiftKey: true, key: 'Z'}), true);
+  assert.equal(store.list().length, 1, 'Ctrl+Shift+Z redoes');
+  key({});
+  assert.equal(key({ctrlKey: false, metaKey: true, key: 'y'}), true);
+  assert.equal(store.list().length, 1, 'Cmd+Y redoes');
+  const ignored = [
+    [{isComposing: true}], [{keyCode: 229}], [{ctrlKey: false}], [{key: 'x'}],
+    [{}, {tagName: 'INPUT'}], [{}, {tagName: 'TEXTAREA'}], [{}, {tagName: 'DIV', isContentEditable: true}],
+  ];
+  for (const [init, active] of ignored) {
+    assert.equal(key(init, active), false, JSON.stringify(init) + ' ' + JSON.stringify(active));
+    assert.equal(store.list().length, 1);
+  }
+  byId('booth-pe-pop').hidden = false;
+  assert.equal(key({}), false, 'not while the word editor is open');
+  byId('booth-pe-pop').hidden = true;
+  html.dataset.boothStep = 'submit';
+  assert.equal(key({}), false, 'not outside the edit step');
+  html.dataset.boothStep = 'edit';
+  undo.click();
+  assert.equal(store.list().length, 2, 'the undo button undoes');
+  redo.click();
+  assert.equal(store.list().length, 1, 'the redo button redoes');
+});

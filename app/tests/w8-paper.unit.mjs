@@ -703,3 +703,24 @@ test('booth-pageedit.js mount predicate stays off on plain index.html and mounts
   const booth = runPageEdit({withBoothStep: true});
   assert.equal(booth.isMounted(), true);
 });
+
+
+test('a find spanning two lines exports cleanly; a line break in replace is drawn as a space (why the workbench keeps replace on one line)', async () => {
+  const bytes = makeSyntheticPdf({pages: 1});
+  const exportText = async (rects, originalText, newText) => {
+    const env = createFakeEnv();
+    await env.adapter.open(new File([bytes], 'study.pdf', {type: 'application/pdf'}));
+    env.boothEdits.add({pageIndex: 0, rects, originalText, newText, source: 'myai'});
+    const art = await env.adapter.artifact();
+    env.adapter.dispose();
+    return extractPageText(new Uint8Array(await art.file.arrayBuffer()), 0);
+  };
+  const twoLines = [findWordFractionRect(bytes, 0, 'stays clear'), findWordFractionRect(bytes, 0, 'Beta metric')];
+  const spanned = await exportText(twoLines, 'stays clear\nBeta metric', 'is unclear. Gamma metric');
+  assert.match(spanned, /is unclear\.\s+Gamma metric/);
+  assert.doesNotMatch(spanned, /stays|clear\s*\n|Beta/);
+  assert.match(spanned, /Alpha score 0\.85/);
+  assert.match(spanned, /0\.42 remains fixed/);
+  const broken = await exportText([findWordFractionRect(bytes, 0, 'stays clear')], 'stays clear', 'goes\nunclear');
+  assert.match(broken, /goes unclear/, 'the requested line break became a space');
+});

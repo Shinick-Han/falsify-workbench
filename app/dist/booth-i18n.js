@@ -109,6 +109,10 @@
     '원래대로':'Revert',
     '앞 단어':'Previous word',
     '다음 단어':'Next word',
+    '되돌리기':'Undo',
+    '다시 실행':'Redo',
+    '수정 목록':'Edits',
+    '아직 고친 곳이 없어요.':'No edits yet.',
 
     // Recipe & Find-and-replace (booth-recipe.js)
     '직접 고치기':'Edit it myself',
@@ -178,8 +182,10 @@
     '수정은 5개까지만 받을 수 있어요.':'At most 5 edits are allowed.',
     'agent 항목이 올바르지 않아요.':'Invalid "agent" field.',
     'reason이 500자를 넘거나 올바르지 않아요.':'Invalid "reason" (must be at most 500 characters).',
+    'reason이 2000자를 넘거나 올바르지 않아요.':'Invalid "reason" (must be at most 2000 characters).',
     'JSON 객체가 아니에요.':'Expected a JSON object.',
     '답이 8KB를 넘어요. 수정을 줄여 주세요.':'Reply exceeds 8 KB. Reduce the number of edits.',
+    '답이 512KB를 넘어요. 수정을 줄여 주세요.':'Reply exceeds 512 KB. Reduce the number of edits.',
     'paperId가 arXiv 번호 모양이 아니에요.':'paperId is not a valid arXiv ID.',
     'source 값이 올바르지 않아요.':'Invalid "source" value.',
     '알 수 없는 문제':'Unknown error',

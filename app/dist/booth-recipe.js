@@ -64,21 +64,28 @@
     if(page===undefined) return;
     if(!Number.isInteger(page)||page<1||page>500) errors.push({field,code:'page'});
   }
-  function checkEdit(errors, edit, i){
+  /* The event booth keeps the contest rules. The workbench (a local PDF, no contest) takes long recipes;
+     its PDF export redraws a line break in replace as a space, so only find may span lines there. */
+  const EVENT_LIMITS={edits:5,bytes:MAX_BYTES,text:300,context:600,reason:500,findNewline:false};
+  const WORKBENCH_LIMITS={edits:Infinity,bytes:512*1024,text:4000,context:4000,reason:2000,findNewline:true};
+  function limits(){
+    return isWorkbench()?WORKBENCH_LIMITS:EVENT_LIMITS;
+  }
+  function checkEdit(errors, edit, i, lim){
     const at='edits['+i+']';
     if(!isPlain(edit)){errors.push({field:at,code:'type'});return;}
     for(const key of Object.keys(edit)){
       if(!EDIT_KEYS.has(key)) errors.push({field:at+'.'+key,code:'unknown'});
     }
     checkPage(errors,at+'.page',edit.page);
-    checkText(errors,at+'.find',edit.find,{max:300,min:1,trim:true});
-    checkText(errors,at+'.replace',edit.replace,{max:300});
-    checkText(errors,at+'.context',edit.context,{max:600,newline:true,optional:true});
+    checkText(errors,at+'.find',edit.find,{max:lim.text,min:1,trim:true,newline:lim.findNewline});
+    checkText(errors,at+'.replace',edit.replace,{max:lim.text});
+    checkText(errors,at+'.context',edit.context,{max:lim.context,newline:true,optional:true});
     if(typeof edit.find==='string'&&edit.replace===edit.find) errors.push({field:at+'.replace',code:'unchanged'});
   }
-  function checkEdits(errors, edits){
-    if(!Array.isArray(edits)||edits.length<1||edits.length>5){errors.push({field:'edits',code:'count'});return;}
-    edits.forEach((edit,i)=>checkEdit(errors,edit,i));
+  function checkEdits(errors, edits, lim){
+    if(!Array.isArray(edits)||edits.length<1||edits.length>lim.edits){errors.push({field:'edits',code:'count'});return;}
+    edits.forEach((edit,i)=>checkEdit(errors,edit,i,lim));
   }
   function checkAgent(errors, agent){
     if(agent===undefined) return;
@@ -94,7 +101,7 @@
       if(!id || id!==localPaper()?.id) errors.push({field:'paperId',code:'different_paper'});
     }else if(typeof id!=='string'||!PAPER_ID.test(id)) errors.push({field:'paperId',code:'paper'});
   }
-  function checkTop(errors, obj){
+  function checkTop(errors, obj, lim){
     for(const key of Object.keys(obj)){
       if(!TOP_KEYS.has(key)) errors.push({field:key,code:'unknown'});
     }
@@ -102,14 +109,15 @@
     checkPaperId(errors,obj.paperId);
     if(!SOURCES.includes(obj.source)) errors.push({field:'source',code:'source'});
     if(obj.defectType!==undefined&&!DEFECT_IDS.includes(obj.defectType)) errors.push({field:'defectType',code:'defect_type'});
-    checkText(errors,'reason',obj.reason,{max:500,newline:true,optional:true});
+    checkText(errors,'reason',obj.reason,{max:lim.reason,newline:true,optional:true});
   }
   function validate(obj){
     const errors=[];
     if(!isPlain(obj)) return {ok:false,errors:[{field:'',code:'type'}]};
-    if(jsonSize(obj)>MAX_BYTES) return {ok:false,errors:[{field:'',code:'too_large'}]};
-    checkTop(errors,obj);
-    checkEdits(errors,obj.edits);
+    const lim=limits();
+    if(jsonSize(obj)>lim.bytes) return {ok:false,errors:[{field:'',code:'too_large'}]};
+    checkTop(errors,obj,lim);
+    checkEdits(errors,obj.edits,lim);
     checkAgent(errors,obj.agent);
     return {ok:errors.length===0,errors};
   }
@@ -964,8 +972,8 @@
       ui.seq+=1;
       const id='booth-find-'+ui.seq;
       const state={chosen:null,armed:false,busy:false,notFound:false,timer:0,list:{total:0,more:0,items:[]}};
-      const find=el('input',{id:id+'-q',type:'text',maxlength:'300',autocomplete:'off',spellcheck:'false',value:o.find||''});
-      const repl=el('input',{id:id+'-r',type:'text',maxlength:'300',autocomplete:'off',spellcheck:'false',value:o.replace||''});
+      const find=el('input',{id:id+'-q',type:'text',maxlength:String(limits().text),autocomplete:'off',spellcheck:'false',value:o.find||''});
+      const repl=el('input',{id:id+'-r',type:'text',maxlength:String(limits().text),autocomplete:'off',spellcheck:'false',value:o.replace||''});
       const hits=el('div',{className:'booth-find-hits',role:'listbox','aria-label':'찾은 곳'});
       const ask=el('p',{className:'booth-find-ask',role:'status','aria-live':'polite',hidden:true});
       const more=el('p',{className:'booth-find-more',hidden:true});

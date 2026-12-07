@@ -595,3 +595,24 @@ test('pre-edit notice and excluded verdict / all-excluded invalid copy translate
     assert.doesNotMatch(en, /[가-힣]/, `Hangul leaked: ${ko} -> ${en}`);
   }
 });
+
+
+test('workbench rule sentences (4000 characters, reason 2000, 512 KB) translate cleanly to English', () => {
+  const {i18n} = loadI18n();
+  i18n.setLang('en');
+  const ctx = vm.createContext({console, URL, URLSearchParams, CustomEvent});
+  vm.runInContext(myaiSource, ctx, {filename: 'booth-myai.js'});
+  const M = ctx.FalsifyBoothMyAI;
+  const parseCtx = {paperId: 'local:' + 'a'.repeat(64), segments: []};
+  const expected = [
+    [{code: 'too_long', field: 'edits[0].find'}, 'edits[0].find exceeds 4000 characters. Please shorten it.'],
+    [{code: 'too_long', field: 'edits[1].context'}, 'Edit #2 context is too long or invalid.'],
+    [{code: 'too_long', field: 'reason'}, 'Invalid "reason" (must be at most 2000 characters).'],
+    [{code: 'too_large', field: ''}, 'Reply exceeds 512 KB. Reduce the number of edits.'],
+  ];
+  for (const [error, en] of expected) {
+    ctx.FalsifyBoothRecipe = {validate: () => ({ok: false, errors: [error]})};
+    const [rule] = M.parseAnswer(JSON.stringify({edits: [{find: '0.95', replace: '0.50'}]}), parseCtx).diagnostics.filter(d => d.code === 'rule');
+    assert.equal(i18n.t(rule.message), en, rule.message);
+  }
+});

@@ -830,11 +830,13 @@
     const zoomIn=button('booth-pe-fit booth-pe-zoom','+','확대');
     zoomIn.id='booth-pe-zoom-in';
     const tools=el('div','booth-pe-tools');
-    tools.append(zoomOut,zoomIn,fit);
+    const hist=historyUi();
+    tools.append(zoomOut,zoomIn,fit,hist.undo,hist.redo,hist.toggle);
     const bar=el('div','booth-pe-bar');
     bar.id='booth-pe-bar';
     bar.append(tip,tools);
     stage.before(bar);
+    stage.before(hist.panel);
     const pane=doc.getElementById('booth-pane-find');
     if(pane){
       const deskTip=el('div','booth-pe-desk-tip');
@@ -881,6 +883,90 @@
     }
     zoomOut.addEventListener('click',()=>zoomStep(-1));
     zoomIn.addEventListener('click',()=>zoomStep(1));
+
+    /* Undo/redo and the edit list. The buttons live in the tools (desktop: the paper toolbar); the list
+       panel sits between the bar and the page so it shows on desktop, where the bar is hidden, too. */
+    function storeCall(name, ...args){
+      const api=store();
+      return api&&typeof api[name]==='function'?api[name](...args):null;
+    }
+    function clip(text){
+      const flat=String(text).replace(/\s+/g,' ').trim();
+      return flat.length>32?flat.slice(0,31)+'…':flat;
+    }
+    function editSummary(edit){
+      const box=el('span','booth-pe-list-text');
+      const from=el('span','booth-pe-list-from',clip(edit.originalText));
+      from.setAttribute('translate','no');
+      const to=el('span','booth-pe-list-to',edit.newText?clip(edit.newText):'(지움)');
+      if(edit.newText) to.setAttribute('translate','no');
+      box.append(from,' → ',to);
+      return box;
+    }
+    function editRow(edit){
+      const row=el('li','booth-pe-list-row');
+      const jump=button('booth-pe-list-jump');
+      jump.append(el('span','booth-pe-list-page','p.'+(edit.pageIndex+1)),editSummary(edit));
+      jump.addEventListener('click',()=>call('showPage',edit.pageIndex+1));
+      const revertOne=button('booth-pe-list-revert','원래대로');
+      revertOne.addEventListener('click',()=>storeCall('remove',edit.id));
+      row.append(jump,revertOne);
+      return row;
+    }
+    function historyUi(){
+      const undo=button('booth-pe-fit booth-pe-zoom','↶','되돌리기');
+      undo.id='booth-pe-undo';
+      undo.title='되돌리기';
+      const redo=button('booth-pe-fit booth-pe-zoom','↷','다시 실행');
+      redo.id='booth-pe-redo';
+      redo.title='다시 실행';
+      const count=el('span','booth-pe-count');
+      const toggle=button('booth-pe-fit booth-pe-list-btn');
+      toggle.id='booth-pe-list-btn';
+      toggle.append(el('span','','수정 목록'),count);
+      toggle.setAttribute('aria-controls','booth-pe-list');
+      toggle.setAttribute('aria-expanded','false');
+      const panel=el('div','booth-pe-list');
+      panel.id='booth-pe-list';
+      panel.hidden=true;
+      const card=el('div','booth-pe-list-card');
+      const items=el('ol','booth-pe-list-items');
+      const empty=el('p','booth-pe-list-empty','아직 고친 곳이 없어요.');
+      card.append(items,empty);
+      panel.append(card);
+      function render(){
+        const edits=storeCall('list')||[];
+        undo.disabled=!storeCall('canUndo');
+        redo.disabled=!storeCall('canRedo');
+        count.textContent=edits.length?String(edits.length):'';
+        empty.hidden=edits.length>0;
+        if(!panel.hidden) items.replaceChildren(...edits.map(editRow));
+      }
+      function setOpen(open){
+        panel.hidden=!open;
+        toggle.setAttribute('aria-expanded',String(open));
+        render();
+      }
+      undo.addEventListener('click',()=>storeCall('undo'));
+      redo.addEventListener('click',()=>storeCall('redo'));
+      toggle.addEventListener('click',()=>setOpen(panel.hidden));
+      return {undo,redo,toggle,panel,render,close:()=>setOpen(false)};
+    }
+    function typingIn(node){
+      return !!node&&(node.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(node.tagName));
+    }
+    function historyKeyReady(event){
+      if(!(event.ctrlKey||event.metaKey)||!editing()) return false;
+      if(event.isComposing||st.composing||event.keyCode===229) return false;
+      return pop.hidden&&sheet.hidden&&!typingIn(doc.activeElement);
+    }
+    /* Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y redoes, while no text field has the keyboard. */
+    function onHistoryKey(event){
+      const key=String(event.key||'').toLowerCase();
+      if((key!=='z'&&key!=='y')||!historyKeyReady(event)) return;
+      event.preventDefault();
+      storeCall(key==='y'||event.shiftKey?'redo':'undo');
+    }
 
     /* Word editor: anchored popover on desktop, bottom bar above the soft keyboard on touch. */
     const pop=el('div','booth-pe-pop');
@@ -1540,6 +1626,7 @@
       st.pendingClick=null;
       closePop(false);
       closeSheet(false);
+      hist.close();
       if(zoomed()) setZoom(1);
     }
     function onDown(event){
@@ -1586,6 +1673,7 @@
     doc.addEventListener('pointerdown',onDown,true);
     for(const kind of ['pointerdown','keydown','wheel']) doc.addEventListener(kind,cancelAutoZoom,{capture:true,passive:true});
     doc.addEventListener('mousemove',onMove,{passive:true});
+    doc.addEventListener('keydown',onHistoryKey);
     doc.addEventListener('focusin',syncTyping);
     doc.addEventListener('focusout',()=>root.setTimeout(syncTyping,0));
     doc.addEventListener('falsify:paper-workspace-source',onSource);
@@ -1598,7 +1686,7 @@
       root.visualViewport.addEventListener('scroll',placePop);
     }
     const api=store();
-    if(api&&typeof api.subscribe==='function') api.subscribe(()=>repaintCurrent());
+    if(api&&typeof api.subscribe==='function') api.subscribe(()=>{repaintCurrent();hist.render();});
     const Observer=root.MutationObserver;
     if(typeof Observer==='function'){
       new Observer(onMutate).observe(stage,{childList:true,subtree:true});
@@ -1606,6 +1694,7 @@
     }
     placeTools();
     syncBar();
+    hist.render();
     onMutate();
     return true;
   }

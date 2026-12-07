@@ -41,6 +41,31 @@ html[data-booth-step] .paper-text-layer span[data-i]{
 .booth-pe-desk-tip>p{margin:0}
 .booth-pe-desk-tip>.booth-pe-keys{margin-top:2px;font-size:12px;color:var(--ev-muted,#6b717a)}
 
+/* Undo/redo icons and the 수정 목록 toggle sit in the tools; the list panel sits between the bar and the page. */
+.booth-pe-list-btn{display:inline-flex;align-items:center;gap:6px}
+.booth-pe-count{min-width:18px;padding:2px 6px;border-radius:9px;background:var(--ev-ink,#16191e);color:#fff;font-size:11.5px;line-height:1.2;text-align:center}
+.booth-pe-count:empty{display:none}
+.booth-pe-list-btn[aria-expanded="true"]{background:var(--ev-ink,#16191e);color:#fff}
+.booth-pe-list-btn[aria-expanded="true"] .booth-pe-count{background:#fff;color:var(--ev-ink,#16191e)}
+.booth-pe-list{margin:0 0 8px}
+.booth-pe-list-card{box-sizing:border-box;max-height:min(40vh,320px);overflow:auto;padding:6px;border:1px solid var(--ev-hair,#d6d9dd);border-radius:8px;background:var(--ev-card,#fff);font-family:var(--ev-sans,sans-serif)}
+.booth-pe-list-items{display:grid;gap:2px;margin:0;padding:0;list-style:none}
+.booth-pe-list-row{display:flex;align-items:center;gap:6px;min-width:0}
+.booth-pe-list-jump{flex:1 1 auto;min-width:0;min-height:44px;display:flex;align-items:center;gap:8px;margin:0;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--ev-ink,#16191e);font:400 13.5px/1.3 var(--ev-sans,sans-serif);text-align:left;cursor:pointer}
+.booth-pe-list-jump:hover{background:var(--ev-mark,#e3e9f1)}
+.booth-pe-list-page{flex:none;padding:2px 6px;border-radius:4px;background:var(--ev-mark,#e3e9f1);color:var(--ev-ink-2,#3a3f47);font-size:11.5px;font-weight:500}
+.booth-pe-list-text{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.booth-pe-list-from{color:var(--ev-muted,#6b717a);text-decoration:line-through}
+.booth-pe-list-revert{flex:none;min-width:44px;min-height:44px;margin:0;padding:0 12px;border:1px solid var(--ev-hair,#d6d9dd);border-radius:8px;background:transparent;color:var(--ev-ink-2,#3a3f47);font:500 13px/1.2 var(--ev-sans,sans-serif);white-space:nowrap;cursor:pointer}
+.booth-pe-list-empty{margin:0;padding:6px 8px;font-size:12.5px;color:var(--ev-muted,#6b717a)}
+.booth-pe-list button:focus-visible{outline:2px solid var(--ev-ink,#16191e);outline-offset:1px}
+/* Phones: the tools drop below the tip instead of pushing the bar wider than the screen. */
+@media (max-width:1023.98px){
+  .booth-pe-bar{flex-wrap:wrap;row-gap:6px}
+  .booth-pe-tip{flex-basis:160px}
+  .booth-pe-tools{flex:0 1 auto;flex-wrap:wrap;justify-content:flex-end;min-width:0;margin-left:auto}
+}
+
 /* Touch model (any width): while a text field, the edit bar or the paragraph sheet is open, the dock steps aside. */
 html.booth-pe-typing .booth-dock{display:none}
 
@@ -136,6 +161,11 @@ html.booth-pe-typing .booth-dock{display:none}
   .booth-pe-bar{display:none}
   #paper-workspace .paper-toolbar:has(>.booth-pe-tools){grid-template-columns:auto 1fr auto auto}
   .booth-pe-desk-tip{display:block}
+  /* The stage fills every row of the page column, so the open list drops down over the top of the
+     page under the 수정 목록 button and adds no height to the grid rows beside it. */
+  .booth-pe-list{grid-column:1;grid-row:1;align-self:start;position:relative;z-index:3;width:var(--dk-page,100%);height:0;margin:0}
+  .booth-pe-list-card{position:absolute;top:8px;right:0;width:min(440px,100%);box-shadow:0 10px 28px rgba(22,25,30,.16)}
+  .booth-pe-list+#paper-before-stage{grid-column:1}
   .booth-pe-sheet{place-items:center}
   .booth-pe-sheet-card{width:min(540px,calc(100vw - 32px));padding:18px;border:1px solid var(--ev-hair,#d6d9dd);border-radius:12px;box-shadow:0 16px 36px rgba(22,25,30,.18)}
   .booth-pe-sheet-actions{display:flex;justify-content:flex-end}
