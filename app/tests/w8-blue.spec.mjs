@@ -727,7 +727,7 @@ test('W8 private team prompt JSON works with native 내장 BLUE without persisti
   assert.equal(JSON.stringify([...ls.map.entries()]).includes('SECRET_NATIVE_W8_V6_PROMPT'), false);
 });
 
-test('bridges legacy experiment-ledger BLUE runs and falsify:hosted-blue-result without duplicates', async () => {
+test('ignores legacy experiment-ledger BLUE runs and deduplicates falsify:hosted-blue-result', async () => {
   const legacyLedger = {
     schema: 'falsify.experiment-ledger.v1',
     harnesses: [],
@@ -763,12 +763,9 @@ test('bridges legacy experiment-ledger BLUE runs and falsify:hosted-blue-result 
   const h = createHarness({ ls, config: { hostedAi: { enabled: false } } });
   await h.handle.ready;
 
-  // Legacy run appears immediately
+  // Legacy experiment-ledger runs are no longer bridged into W8 BLUE
   let runs = h.handle.runs();
-  assert.equal(runs.length, 1);
-  assert.equal(runs[0].detector, '로컬 BLUE');
-  assert.equal(runs[0].model, 'gpt-6.1-sol');
-  assert.equal(runs[0].findings[0].pageIndex, 1);
+  assert.equal(runs.length, 0);
 
   // Dispatch falsify:hosted-blue-result twice for same job -> records ONCE (deduped!)
   const jobEvent = new CustomEvent('falsify:hosted-blue-result', {
@@ -790,10 +787,10 @@ test('bridges legacy experiment-ledger BLUE runs and falsify:hosted-blue-result 
   await new Promise(r => setTimeout(r, 30));
 
   runs = h.handle.runs();
-  assert.equal(runs.length, 2);
-  assert.equal(runs[1].detector, '내장 BLUE');
-  assert.equal(runs[1].findings.length, 1);
-  assert.equal(h.api.runs().length, 2); // window.FalsifyW8Blue.runs() matches!
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].detector, '내장 BLUE');
+  assert.equal(runs[0].findings.length, 1);
+  assert.equal(h.api.runs().length, 1); // window.FalsifyW8Blue.runs() matches!
 });
 
 test('network failure on hosted submit keeps the idempotencyKey for the next run click, with no guest token', async () => {

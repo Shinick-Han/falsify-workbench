@@ -12,7 +12,6 @@
   const VERSION = '1';
   const RUNS_STORE_KEY = 'falsify.w8-blue.runs.v1';
   const PENDING_STORE_KEY = 'falsify.w8-blue.pending.v1';
-  const LEDGER_KEY = 'falsify.experiment-ledger.v1';
   const PROMPT_VERSIONS_KEY = 'falsify.prompt-versions.v1.blue';
   const HOSTED_SESSION_KEY = 'falsify.hosted-ai.session.v1';
   const HOSTED_UPLOAD_KEY = 'falsify.hosted-ai.upload.v1';
@@ -31,8 +30,6 @@
 
   const DETECTOR_HOSTED = '내장 BLUE';
   const DETECTOR_EXTERNAL = '내 AI';
-  const DETECTOR_LOCAL = '로컬 BLUE';
-  const DETECTOR_MANUAL = '수동 BLUE';
   const W8_TEAM_PROMPT_URL = 'https://falsify.atlassian.net/rest/api/3/attachment/content/10077';
   const W8_TEAM_PROMPT_LINK_TEXT = '공통 프롬프트 v6 받기';
   const W8_TEAM_PROMPT_V6_CONDITION = '공통 프롬프트 v6';
@@ -364,11 +361,6 @@
     }
     return out;
   }
-  function stripLegacyHbPrefix(text){
-    const s = cleanStr(text);
-    const m = /^\[hb-\d+\]\s+([\s\S]+)$/.exec(s);
-    return m ? m[1] : s;
-  }
   function isInternalFindingId(rawId){
     return !rawId || UUID_RE.test(rawId) || /^external-/.test(rawId) || /^p\d+$/.test(rawId);
   }
@@ -487,126 +479,9 @@
     return writeJson(ls, PENDING_STORE_KEY, { schema: PENDING_STORE_KEY, jobs });
   }
 
-  /* ---------- legacy experiment-ledger read bridge ---------- */
-  function convertLedgerFinding(f, idx, segments, hosted){
-    const rawQuote = cleanStr(f?.quote);
-    const quote = hosted ? stripLegacyHbPrefix(rawQuote) : rawQuote;
-    const ev = normalizeEvidence(f?.evidence, segments).map(e => ({
-      ...e,
-      quote: hosted ? stripLegacyHbPrefix(e.quote) : e.quote,
-      relation: e.relation
-    }));
-    const pageIndex = resolvePageIndex(f, segments);
-    return {
-      id: cleanFindingId(f, idx),
-      pageIndex,
-      locationLabel: resolveLocationLabel(f, segments),
-      findingType: cleanStr(f?.findingType || f?.defectFamily, 120),
-      verdictLabel: cleanStr(f?.verdictLabel, 80),
-      severity: cleanStr(f?.severity, 80),
-      quote,
-      rationale: cleanStr(f?.rationale),
-      evidence: ev,
-      confidence: cleanStr(f?.confidence, 80),
-      uncertainty: cleanStr(f?.uncertainty),
-      status: cleanStr(f?.status || f?.state, 40),
-      matchStatus: pageIndex !== null ? 'matched' : 'missing',
-      segmentId: cleanStr(f?.segmentId) || null,
-      matches: []
-    };
-  }
-  function ledgerDetector(r, hosted){
-    if(hosted) return DETECTOR_HOSTED;
-    return r.provenance === 'local-codex' ? DETECTOR_LOCAL : DETECTOR_MANUAL;
-  }
-  function convertLedgerRun(r){
-    const segments = Array.isArray(r.segments) ? r.segments : [];
-    const hosted = typeof r.requestId === 'string' && r.requestId.startsWith('hosted:');
-    const rawFindings = Array.isArray(r.response?.findings) ? r.response.findings : [];
-    const customHarness = r.harness?.id !== 'builtin-blue' ? r.harness?.name : '';
-    return {
-      id: r.id,
-      fileHash: r.fileHash,
-      revision: cleanStr(r.revision, 160),
-      fileName: safeName(r.sourceName || ''),
-      detector: ledgerDetector(r, hosted),
-      sourceKind: hosted ? 'hosted' : 'ledger',
-      jobId: hosted ? r.requestId.slice('hosted:'.length) : '',
-      requestId: cleanStr(r.requestId, 200),
-      ledgerRunId: r.id,
-      model: cleanModel(r.model),
-      condition: cleanStr(customHarness, 160),
-      status: cleanStr(r.response?.status, 32) || 'ok',
-      createdAt: r.createdAt || new Date(0).toISOString(),
-      updatedAt: r.createdAt || new Date(0).toISOString(),
-      findings: rawFindings.map((f, idx) => convertLedgerFinding(f, idx, segments, hosted)),
-      readOnlyLegacy: true
-    };
-  }
-  function convertExternalLedgerRecord(r){
-    const snap = r.snapshot;
-    if(!isObj(snap) || snap.role !== 'blue') return null;
-    const segments = Array.isArray(r.segments) ? r.segments : [];
-    const batches = Array.isArray(snap.batches) ? snap.batches : [];
-    const first = batches[0] || {};
-    const items = Array.isArray(snap.items) ? snap.items : [];
-    return {
-      id: r.id,
-      fileHash: r.fileHash,
-      revision: cleanStr(r.revision, 160),
-      fileName: safeName(r.sourceName || ''),
-      detector: DETECTOR_EXTERNAL,
-      sourceKind: 'external',
-      externalRecordId: r.id,
-      model: cleanModel(first.model),
-      condition: cleanStr(first.condition, 160),
-      status: cleanStr(first.status, 32) || 'ok',
-      report: batches.map(b => cleanStr(b.report)).filter(Boolean).join('\n\n'),
-      zeroDropSummary: batches.find(b => b.zeroDropSummary)?.zeroDropSummary || null,
-      createdAt: r.createdAt || new Date(0).toISOString(),
-      updatedAt: r.createdAt || new Date(0).toISOString(),
-      findings: items.map((item, idx) => normalizeExternalFinding(item, idx, segments)),
-      readOnlyLegacy: true
-    };
-  }
-  function buildKnownSets(w8){
-    return {
-      ids: new Set(w8.map(r => r.id)),
-      jobs: new Set(w8.map(r => r.jobId).filter(Boolean)),
-      ledger: new Set(w8.map(r => r.ledgerRunId).filter(Boolean)),
-      external: new Set(w8.map(r => r.externalRecordId).filter(Boolean))
-    };
-  }
-  function appendLegacyRuns(out, ledger, fileHash, known){
-    if(!Array.isArray(ledger?.runs)) return;
-    for(const r of ledger.runs){
-      if(!isObj(r) || r.role !== 'blue') continue;
-      if(fileHash && r.fileHash !== fileHash) continue;
-      const jobId = typeof r.requestId === 'string' && r.requestId.startsWith('hosted:') ? r.requestId.slice(7) : '';
-      if(known.ids.has(r.id) || known.ledger.has(r.id) || (jobId && known.jobs.has(jobId))) continue;
-      out.push(convertLedgerRun(r));
-    }
-  }
-  function appendLegacyExternal(out, ledger, fileHash, known){
-    if(!Array.isArray(ledger?.externalResponses)) return;
-    for(const r of ledger.externalResponses){
-      if(!isObj(r) || r.snapshot?.role !== 'blue') continue;
-      if(fileHash && r.fileHash !== fileHash) continue;
-      if(known.ids.has(r.id) || known.external.has(r.id)) continue;
-      const converted = convertExternalLedgerRecord(r);
-      if(converted) out.push(converted);
-    }
-  }
-  function readMergedRuns(ls, fileHash){
+  function readRunsForFile(ls, fileHash){
     const w8 = readW8Runs(ls).filter(r => !fileHash || r.fileHash === fileHash);
-    const out = w8.slice();
-    const ledger = readJson(ls, LEDGER_KEY);
-    if(ledger){
-      const known = buildKnownSets(w8);
-      appendLegacyRuns(out, ledger, fileHash, known);
-      appendLegacyExternal(out, ledger, fileHash, known);
-    }
-    return sortRunsChronologically(out);
+    return sortRunsChronologically(w8);
   }
 
   /* ---------- normalizing hosted & external findings (zero silent dropping) ---------- */
@@ -1257,11 +1132,11 @@
     /* ---------- durable auto-record (no fabricated provenance or silent truncation) ---------- */
     function currentRunsRaw(fileHash){
       const hash = fileHash ?? st.artifact?.sha256;
-      return hash ? readMergedRuns(d.ls, hash) : [];
+      return hash ? readRunsForFile(d.ls, hash) : [];
     }
     function currentProjectedRuns(fileHash){
       const hash = fileHash ?? st.artifact?.sha256;
-      return hash ? projectRuns(readMergedRuns(d.ls, hash), hash) : [];
+      return hash ? projectRuns(readRunsForFile(d.ls, hash), hash) : [];
     }
     function notifyRunsChange(force){
       const hash = st.artifact?.sha256 || '';
@@ -1747,11 +1622,7 @@
     function ensureMutableRun(runId){
       const all = readW8Runs(d.ls);
       const idx = all.findIndex(r => r.id === runId);
-      if(idx >= 0) return { all, idx };
-      const legacy = currentRunsRaw().find(r => r.id === runId);
-      if(!legacy) return null;
-      all.push(Object.assign({}, clone(legacy), { readOnlyLegacy: false, updatedAt: new Date(d.nowFn()).toISOString() }));
-      return { all, idx: all.length - 1 };
+      return idx >= 0 ? { all, idx } : null;
     }
     function updateRunMeta(runId, patch){
       const found = ensureMutableRun(runId);
@@ -2381,11 +2252,9 @@
       const saveBtn = createEl(d.doc, 'button', { type: 'button', className: 'button secondary', textContent: '메타 저장' });
       saveBtn.addEventListener('click', () => updateRunMeta(run.id, { model: modelInput.value, condition: condInput.value }));
       const row = createEl(d.doc, 'div', { className: 'button-row' }, saveBtn);
-      if(!run.readOnlyLegacy){
-        const delBtn = createEl(d.doc, 'button', { type: 'button', className: 'text-button', textContent: '이 실행 삭제' });
-        delBtn.addEventListener('click', () => deleteRun(run.id));
-        row.append(delBtn);
-      }
+      const delBtn = createEl(d.doc, 'button', { type: 'button', className: 'text-button', textContent: '이 실행 삭제' });
+      delBtn.addEventListener('click', () => deleteRun(run.id));
+      row.append(delBtn);
       card.append(createEl(d.doc, 'details', { className: 'red-help' },
         createEl(d.doc, 'summary', { textContent: '모델·조건 보완' }),
         createEl(d.doc, 'div', { className: 'hosted-ai-grid' },
@@ -2979,7 +2848,7 @@
     return createController(host, isObj(options) ? options : {});
   }
   function runs(fileHash){
-    if(fileHash && HEX_64.test(fileHash)) return projectRuns(readMergedRuns(getLocalStorage(), fileHash), fileHash);
+    if(fileHash && HEX_64.test(fileHash)) return projectRuns(readRunsForFile(getLocalStorage(), fileHash), fileHash);
     return activeInstance ? activeInstance.runs() : [];
   }
   function refresh(){
