@@ -324,7 +324,8 @@ async function verifyPaperSync(page, mobile) {
   await page.locator('#w8-sync-connect').click();
   await page.locator('#w8-sync-disconnect').waitFor();
   assert.equal(await page.evaluate(() => window.__w8PopupCount), 1);
-  assert.equal(await page.evaluate(tok => localStorage.getItem('falsify.w8-session.v1')?.includes(tok), sealedToken), false);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('falsify.w8-session.v1') || 'null')?.session), sealedToken);
+  assert.equal(await page.evaluate(() => localStorage.getItem('falsify.w8-session-key.v1')), null);
 
   // Open a fresh PDF while authenticated -> auto-syncs original with NO submit button.
   await page.locator('#w8-choose').click();

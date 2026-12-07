@@ -127,7 +127,7 @@ test('Shared source bus, prompt presets, BLUE finding cards and ledger bridge wo
 
   $('hosted-ai-run').click();
   for(let i=0;i<80&&recorded.length===0;i++) await new Promise(r=>setTimeout(r,10));
-  assert.equal(guestsMinted,1);
+  assert.equal(guestsMinted,0,'open mode runs without minting a guest token');
   assert.equal($('hosted-ai-findings').hidden,false,'accepted BLUE findings card section is visible');
   assert.match($('hosted-ai-findings').textContent,/The reported p-value was 0\.040\./);
   assert.match($('hosted-ai-findings').textContent,/Degrees of freedom imply p = 0\.004/);
