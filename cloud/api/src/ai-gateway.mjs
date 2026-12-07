@@ -4,7 +4,7 @@
 // is stored here. Owner-paid policy is a pre-flight gate over recorded usage, never a spend balance.
 import { timingSafeEqual } from 'node:crypto';
 import { SESSION_HEADER } from './confluence.mjs';
-import { AiError, PUBLIC_OWNER_ID, aiFail, hostingEnabled, openAccessEnabled, ownerRateKey, resolveAiOwner, resolveGuestOwner, resolveOperatorOwner, sha256Hex } from './ai-identity.mjs';
+import { AiError, OPERATOR_OWNER_ID, PUBLIC_OWNER_ID, aiFail, hostingEnabled, openAccessEnabled, ownerRateKey, resolveAiOwner, resolveGuestOwner, resolveOperatorOwner, sha256Hex } from './ai-identity.mjs';
 import {
   cancelRuntimeJob,
   createRuntimeJob,
@@ -621,7 +621,7 @@ function capabilitiesResponse(settings, operatorView = false) {
     execution: 'server',
     models: settings.models,
     efforts: settings.efforts,
-    limits: { maxUploadBytes: settings.maxUploadBytes, maxPromptChars: settings.maxPromptChars },
+    limits: { maxUploadBytes: settings.maxUploadBytes, maxPromptChars: settings.maxPromptChars, maxCallsPerJob: settings.maxCallsPerJob },
     openAccess: {
       enabled: settings.openAccess,
       accessKeyRequired: settings.openAccess === true && settings.openAccessKey.length > 0,
@@ -1736,10 +1736,12 @@ async function optionalGuestOwner(ctx, settings) {
 async function publicCapabilities(ctx, settings) {
   if (ctx.request.method !== 'GET') aiFail(405, 'method_not_allowed', { Allow: 'GET' });
   // The operator page must still see that BLUE and model jobs exist for the operator.
-  if (await optionalOperator(ctx)) return capabilitiesResponse(settings, true);
+  if (await optionalOperator(ctx)) return capabilitiesResponse(effectiveAiSettings(settings, OPERATOR_OWNER_ID), true);
   const guest = await optionalGuestOwner(ctx, settings);
-  const view = guest ? effectiveAiSettings(settings, guest.ownerId) : settings;
-  return capabilitiesResponse(view);
+  if (guest) return capabilitiesResponse(effectiveAiSettings(settings, guest.ownerId));
+  // An unsigned open-access caller runs as pub:open, so it sees that owner's call cap.
+  const unsigned = settings.openAccess === true && !bearerToken(ctx.request);
+  return capabilitiesResponse(unsigned ? effectiveAiSettings(settings, PUBLIC_OWNER_ID) : settings);
 }
 
 function aiHandler(ctx, settings, requestId, owner) {

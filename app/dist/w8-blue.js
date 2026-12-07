@@ -13,6 +13,7 @@
   const RUNS_STORE_KEY = 'falsify.w8-blue.runs.v1';
   const PENDING_STORE_KEY = 'falsify.w8-blue.pending.v1';
   const PROMPT_VERSIONS_KEY = 'falsify.prompt-versions.v1.blue';
+  const PROMPT_DRAFT_KEY = 'falsify.w8-blue.prompt-draft.v1';
   const HOSTED_SESSION_KEY = 'falsify.hosted-ai.session.v1';
   const HOSTED_UPLOAD_KEY = 'falsify.hosted-ai.upload.v1';
   const HOSTED_RUNS_KEY = 'falsify.hosted-ai.runs.v1';
@@ -30,9 +31,8 @@
 
   const DETECTOR_HOSTED = '내장 BLUE';
   const DETECTOR_EXTERNAL = '내 AI';
-  const W8_TEAM_PROMPT_URL = 'https://falsify.atlassian.net/rest/api/3/attachment/content/10077';
-  const W8_TEAM_PROMPT_LINK_TEXT = '공통 프롬프트 v6 받기';
   const W8_TEAM_PROMPT_V6_CONDITION = '공통 프롬프트 v6';
+  const CUSTOM_PROMPT_LABEL = '직접 입력 (커스텀)';
 
   const DEFAULT_BLUE_P0_PROMPT = '첨부한 PDF만 사용해 독립·맹검 2단계 검증을 수행하세요. 웹 검색이나 외부 기억 없이 D1(수치·표·통계 불일치), D2(참고문헌·링크 오류), D3/D4-1/S1(논리 모순·지위 오표기·기전 역전) 의심 지점을 원문 인용과 근거로 빠짐없이 보고하세요.';
   const DEFAULT_BLUE_P2_PROMPT = '첨부한 PDF와 구조화 표·그림 근거를 교차 대조해 독립 검증을 수행하세요. 본문-표-그림 수치 불일치, 참고문헌·등록부 왜곡, 논리 비약을 원문 인용과 근거로 구분해 보고하세요.';
@@ -597,6 +597,7 @@
       blueDefaultEffort,
       maxUploadBytes: positiveInt(limits.maxUploadBytes) || MAX_UPLOAD_FALLBACK,
       maxPromptChars: positiveInt(limits.maxPromptChars) || MAX_PROMPT_FALLBACK,
+      maxCallsPerJob: positiveInt(limits.maxCallsPerJob) || 32,
       blueJobs: data.blueJobs !== false,
       modelJobs: data.modelJobs !== false
     };
@@ -890,7 +891,55 @@
       }
       if(nodes.promptText) nodes.promptText.value = st.promptText;
       if(nodes.conditionInput) nodes.conditionInput.value = st.condition;
+      renderPromptOptions();
+      savePromptDraft();
       render();
+    }
+    // A private team prompt stays in memory; every other prompt choice survives a reload.
+    function savePromptDraft(){
+      if(st.privatePrompt) return;
+      writeJson(d.ls, PROMPT_DRAFT_KEY, { source: st.promptSource, text: st.promptText, condition: st.condition });
+    }
+    function restorePromptDraft(){
+      const draft = readJson(d.ls, PROMPT_DRAFT_KEY);
+      const source = typeof draft?.source === 'string' ? draft.source : '';
+      const choice = source === 'custom' ? { format: st.promptFormat, label: CUSTOM_PROMPT_LABEL } : resolvePromptChoice(source);
+      if(!choice || typeof draft.text !== 'string') return;
+      Object.assign(st, { promptSource: source, promptText: draft.text, promptFormat: choice.format, promptLabel: choice.label, condition: cleanStr(draft.condition, 160) });
+    }
+    function editPromptText(){
+      st.promptText = nodes.promptText.value;
+      if(st.promptSource !== 'team-file' && st.promptSource !== 'custom'){
+        st.promptSource = 'custom';
+        st.promptLabel = CUSTOM_PROMPT_LABEL;
+        renderPromptOptions();
+      }
+      savePromptDraft();
+      renderHostedControls();
+      renderExternalControls();
+    }
+    function savePromptVersion(){
+      const name = cleanStr(nodes.promptName.value);
+      if(!name){
+        nodes.promptFeedback.textContent = '저장할 프롬프트 이름을 입력하세요.';
+        nodes.promptName.focus();
+        return;
+      }
+      const id = makeId('prompt', d.cryptoApi);
+      const saved = writeJson(d.ls, PROMPT_VERSIONS_KEY, loadSavedPrompts().concat({ id, name, text: st.promptText, format: st.promptFormat }));
+      if(!saved.ok){ nodes.promptFeedback.textContent = saved.error; return; }
+      st.savedPrompts = loadSavedPrompts();
+      nodes.promptName.value = '';
+      applyPromptSelection('saved:' + id);
+      nodes.promptFeedback.textContent = '「' + name + '」 프롬프트를 저장했습니다.';
+    }
+    function deleteSavedPrompt(){
+      const id = st.promptSource.slice('saved:'.length);
+      const removed = writeJson(d.ls, PROMPT_VERSIONS_KEY, loadSavedPrompts().filter(v => v.id !== id));
+      if(!removed.ok){ nodes.promptFeedback.textContent = removed.error; return; }
+      st.savedPrompts = loadSavedPrompts();
+      applyPromptSelection('preset:p0');
+      nodes.promptFeedback.textContent = '저장한 프롬프트를 삭제했습니다.';
     }
     async function readFileText(file){
       if(typeof file.text === 'function') return file.text();
@@ -1038,6 +1087,8 @@
         ? GEMINI_BLUE_EFFORT
         : (caps.efforts.includes(st.effort) ? st.effort : defaultBlueEffort(caps, st.model));
       fillHostedSelects();
+      nodes.hostedMaxCalls.max = caps.maxCallsPerJob;
+      nodes.hostedBudgetLabel.textContent = '최대 호출 수 (1–' + caps.maxCallsPerJob + ')';
       if(!caps.modelJobs || !caps.blueJobs) st.hostedStatus = '내장 BLUE 실행이 제한되어 있습니다.';
       else st.hostedStatus = (openMode() || st.session) ? '내장 BLUE 준비됨' : '로그인하면 내장 BLUE를 실행할 수 있습니다.';
     }
@@ -1369,7 +1420,8 @@
       if(codePoints(prompt) > maxPrompt) return '검수 지시문이 서버 한도(' + maxPrompt + '자)를 넘습니다.';
       if(st.maxCalls !== ''){
         const n = Number(st.maxCalls);
-        if(!Number.isInteger(n) || n < 1 || n > 32) return '최대 호출 수는 1–32 사이 정수여야 합니다.';
+        const maxCalls = st.capabilities.maxCallsPerJob;
+        if(!Number.isInteger(n) || n < 1 || n > maxCalls) return '최대 호출 수는 1–' + maxCalls + ' 사이 정수여야 합니다.';
       }
       return '';
     }
@@ -1851,44 +1903,48 @@
         createEl(d.doc, 'option', { value: 'preset:p0', textContent: '기본 BLUE (P0 · 맹검 2단계)' }),
         createEl(d.doc, 'option', { value: 'preset:p2', textContent: '교차 검증 BLUE (P2 · 표·그림 근거)' })
       );
+      if(st.promptSource === 'custom') nodes.promptSelect.append(createEl(d.doc, 'option', { value: 'custom', textContent: CUSTOM_PROMPT_LABEL }));
       if(st.teamPromptFile){
         nodes.promptSelect.append(createEl(d.doc, 'option', { value: 'team-file', textContent: 'W8 팀 프롬프트 · ' + st.teamPromptFile.name }));
       }
       appendOptionGroup(nodes.promptSelect, '저장한 BLUE 지시문', st.savedPrompts, v => ({ value: 'saved:' + v.id, text: v.name || '저장 지시문' }));
       nodes.promptSelect.value = st.promptSource;
+      nodes.promptDeleteBtn.hidden = !st.promptSource.startsWith('saved:');
+      nodes.promptSaveBtn.disabled = st.privatePrompt;
     }
 
     function buildPromptDetails(){
       nodes.promptSelect = createEl(d.doc, 'select', { id: 'w8-blue-prompt-select', 'aria-label': '검수 지시문 선택' });
       nodes.promptSelect.addEventListener('change', () => applyPromptSelection(nodes.promptSelect.value));
       nodes.conditionInput = createEl(d.doc, 'input', { id: 'w8-blue-condition', type: 'text', maxLength: 160, placeholder: '예: P0, W8-v6', 'aria-label': '실행 조건' });
-      nodes.conditionInput.addEventListener('input', () => { st.condition = nodes.conditionInput.value; });
-      nodes.teamPromptLink = createEl(d.doc, 'a', {
-        id: 'w8-blue-team-prompt-link',
-        className: 'text-link',
-        href: W8_TEAM_PROMPT_URL,
-        target: '_blank',
-        rel: 'noopener noreferrer',
-        textContent: W8_TEAM_PROMPT_LINK_TEXT
-      });
-      nodes.teamPromptFile = createEl(d.doc, 'input', { id: 'w8-blue-team-prompt-file', type: 'file', accept: '.txt,.md,.json,text/plain,text/markdown,application/json', 'aria-label': 'W8 팀 프롬프트 파일 불러오기' });
+      nodes.conditionInput.addEventListener('input', () => { st.condition = nodes.conditionInput.value; savePromptDraft(); });
+      nodes.teamPromptFile = createEl(d.doc, 'input', { id: 'w8-blue-team-prompt-file', type: 'file', accept: '.txt,.md,.json,text/plain,text/markdown,application/json', 'aria-label': '프롬프트 파일 불러오기' });
       nodes.teamPromptFile.addEventListener('change', () => { if(nodes.teamPromptFile.files?.[0]) void loadTeamPromptFile(nodes.teamPromptFile.files[0]); });
       nodes.promptText = createEl(d.doc, 'textarea', { id: 'w8-blue-prompt-text', rows: 4, spellcheck: false, 'aria-label': 'BLUE 검수 지시문' });
-      nodes.promptText.addEventListener('input', () => { st.promptText = nodes.promptText.value; renderHostedControls(); renderExternalControls(); });
+      nodes.promptText.addEventListener('input', editPromptText);
+      nodes.promptName = createEl(d.doc, 'input', { id: 'w8-blue-prompt-name', className: 'w8-blue-prompt-name', type: 'text', placeholder: '저장할 프롬프트 이름', 'aria-label': '저장할 프롬프트 이름' });
+      nodes.promptSaveBtn = createEl(d.doc, 'button', { id: 'w8-blue-prompt-save', type: 'button', className: 'button secondary', textContent: '저장' });
+      nodes.promptSaveBtn.addEventListener('click', savePromptVersion);
+      nodes.promptDeleteBtn = createEl(d.doc, 'button', { id: 'w8-blue-prompt-delete', type: 'button', className: 'button text-button', textContent: '삭제', hidden: true });
+      nodes.promptDeleteBtn.addEventListener('click', deleteSavedPrompt);
+      nodes.promptFeedback = createEl(d.doc, 'p', { id: 'w8-blue-prompt-feedback', className: 'form-feedback', role: 'status', 'aria-live': 'polite' });
 
       return createEl(d.doc, 'details', { className: 'red-help', id: 'w8-blue-prompt-details' },
         createEl(d.doc, 'summary', { textContent: '프롬프트 · 실행 조건 설정 (선택)' }), nodes.docMeta,
         createEl(d.doc, 'div', { className: 'hosted-ai-grid' },
           createEl(d.doc, 'label', { for: 'w8-blue-prompt-select' }, '검수 프롬프트', nodes.promptSelect),
           createEl(d.doc, 'label', { for: 'w8-blue-condition' }, '실행 조건 (CSV 기록)', nodes.conditionInput)),
-        createEl(d.doc, 'div', { className: 'button-row' }, nodes.teamPromptLink),
-        createEl(d.doc, 'label', { for: 'w8-blue-team-prompt-file' }, 'W8 팀 프롬프트 파일 (비공개 로컬 파일)', nodes.teamPromptFile),
-        createEl(d.doc, 'label', { for: 'w8-blue-prompt-text' }, '검수 지시문 내용', nodes.promptText));
+        createEl(d.doc, 'label', { for: 'w8-blue-team-prompt-file' }, '프롬프트 파일 불러오기 (.txt · .md · .json, 로컬 전용)', nodes.teamPromptFile),
+        createEl(d.doc, 'label', { for: 'w8-blue-prompt-text' }, '검수 지시문 내용', nodes.promptText),
+        createEl(d.doc, 'div', { className: 'w8-blue-prompt-bar' }, nodes.promptName, nodes.promptSaveBtn, nodes.promptDeleteBtn),
+        nodes.promptFeedback);
     }
     function buildHostedPanel(){
       nodes.hostedStatus = createEl(d.doc, 'p', { id: 'w8-blue-hosted-status', className: 'form-feedback', role: 'status', 'aria-live': 'polite' });
       nodes.hostedError = createEl(d.doc, 'p', { id: 'w8-blue-hosted-error', className: 'form-feedback error', role: 'alert', hidden: true });
       nodes.hostedDisabled = createEl(d.doc, 'p', { id: 'w8-blue-hosted-disabled', className: 'muted', hidden: true });
+      nodes.hostedRetryCapBtn = createEl(d.doc, 'button', { id: 'w8-blue-hosted-retry-cap', type: 'button', className: 'button secondary booth-btn line slim', textContent: '다시 연결', hidden: true });
+      nodes.hostedRetryCapBtn.addEventListener('click', () => { void probeCapabilities(); });
 
       nodes.loginUser = createEl(d.doc, 'input', { id: 'w8-blue-login-user', type: 'text', autocomplete: 'username', maxLength: 200, spellcheck: false });
       nodes.loginPass = createEl(d.doc, 'input', { id: 'w8-blue-login-pass', type: 'password', autocomplete: 'current-password', maxLength: 256 });
@@ -1920,6 +1976,7 @@
       nodes.hostedEffort.addEventListener('change', () => { st.effort = isLocalGeminiModel(st.model, st.capabilities) ? GEMINI_BLUE_EFFORT : nodes.hostedEffort.value; });
       nodes.hostedMaxCalls = createEl(d.doc, 'input', { id: 'w8-blue-hosted-budget', type: 'number', min: 1, max: 32, step: 1, placeholder: '서버 기본값', 'aria-label': '최대 모델 호출 수' });
       nodes.hostedMaxCalls.addEventListener('input', () => { st.maxCalls = nodes.hostedMaxCalls.value.trim(); });
+      nodes.hostedBudgetLabel = createEl(d.doc, 'span', { textContent: '최대 호출 수 (1–32)' });
       nodes.hostedUseEvidence = createEl(d.doc, 'input', { id: 'w8-blue-hosted-evidence', type: 'checkbox', checked: true });
       nodes.hostedUseEvidence.addEventListener('change', () => { st.useEvidence = nodes.hostedUseEvidence.checked === true; });
 
@@ -1928,14 +1985,14 @@
         createEl(d.doc, 'div', { className: 'hosted-ai-grid' },
           createEl(d.doc, 'label', { for: 'w8-blue-hosted-model' }, '모델', nodes.hostedModel),
           createEl(d.doc, 'label', { for: 'w8-blue-hosted-effort' }, '추론 강도', nodes.hostedEffort),
-          createEl(d.doc, 'label', { for: 'w8-blue-hosted-budget' }, '최대 호출 수 (1–32)', nodes.hostedMaxCalls)),
+          createEl(d.doc, 'label', { for: 'w8-blue-hosted-budget' }, nodes.hostedBudgetLabel, nodes.hostedMaxCalls)),
         createEl(d.doc, 'label', { className: 'check-row', for: 'w8-blue-hosted-evidence' },
           nodes.hostedUseEvidence, createEl(d.doc, 'span', { textContent: '표·그림 구조화 근거 사용' })));
 
       nodes.hostedPanel = createEl(d.doc, 'div', { id: 'w8-blue-hosted-panel', className: 'hosted-ai' },
         createEl(d.doc, 'div', { className: 'button-row' },
           nodes.hostedRunBtn, nodes.hostedSendNote, nodes.hostedCancelBtn, nodes.hostedRefreshBtn),
-        nodes.hostedStatus, nodes.hostedError, nodes.hostedDisabled, nodes.sessionRow, nodes.loginForm, nodes.hostedAdvanced);
+        nodes.hostedStatus, nodes.hostedError, nodes.hostedDisabled, nodes.hostedRetryCapBtn, nodes.sessionRow, nodes.loginForm, nodes.hostedAdvanced);
       return nodes.hostedPanel;
     }
     function buildExternalPanel(){
@@ -2076,8 +2133,8 @@
       nodes.docMeta = createEl(d.doc, 'p', { id: 'w8-blue-doc-meta', className: 'muted', textContent: '검수할 PDF를 먼저 열어 주세요.' });
       nodes.tabHosted = createEl(d.doc, 'button', { id: 'w8-blue-tab-hosted', type: 'button', className: 'booth-tab is-active', 'aria-pressed': 'true', textContent: '내장 BLUE' });
       nodes.tabExternal = createEl(d.doc, 'button', { id: 'w8-blue-tab-external', type: 'button', className: 'booth-tab', 'aria-pressed': 'false', textContent: '내 AI' });
-      nodes.tabHosted.addEventListener('click', () => { st.mode = 'hosted'; if(nodes.launcherDetails) nodes.launcherDetails.open = true; render(); });
-      nodes.tabExternal.addEventListener('click', () => { st.mode = 'external'; if(nodes.launcherDetails) nodes.launcherDetails.open = true; render(); });
+      nodes.tabHosted.addEventListener('click', () => { st.mode = 'hosted'; st.lastTerminalState = st.hostedError = ''; if(nodes.launcherDetails) nodes.launcherDetails.open = true; render(); });
+      nodes.tabExternal.addEventListener('click', () => { st.mode = 'external'; st.lastTerminalState = st.hostedError = ''; if(nodes.launcherDetails) nodes.launcherDetails.open = true; render(); });
 
       nodes.launcherTitle = createEl(d.doc, 'h2', { id: 'w8-blue-title', className: 'booth-myai-title', tabindex: '-1', textContent: 'BLUE 검수' });
       nodes.launcherSummary = createEl(d.doc, 'summary', { id: 'w8-blue-launcher-summary', className: 'w8-blue-launcher-summary' },
@@ -2153,6 +2210,7 @@
     }
     function renderHostedButtonsUI(f){
       nodes.hostedAdvanced.hidden = f.disabled || !f.allowed;
+      nodes.hostedRetryCapBtn.hidden = !f.disabled;
       nodes.hostedRunBtn.disabled = !f.canRun;
       nodes.hostedRunBtn.textContent = st.busy === 'submit' ? '접수 중…' : (f.activeJob ? '검수 중…' : '내장 BLUE 실행');
       nodes.hostedCancelBtn.hidden = !f.activeJob;
@@ -2317,7 +2375,7 @@
       let segSelect = null;
       if(segments.length){
         segSelect = createEl(d.doc, 'select', { 'aria-label': '원문 구간 선택' }, createEl(d.doc, 'option', { value: '', textContent: '원문 구간 선택 (선택)' }));
-        segments.slice(0, 200).forEach((s, si) => {
+        segments.forEach((s, si) => {
           const pIdx = Number.isInteger(s.pageIndex) ? s.pageIndex : si;
           segSelect.append(createEl(d.doc, 'option', { value: s.id, textContent: (pIdx + 1) + '쪽 · ' + (s.label || s.id) }));
         });
@@ -2544,8 +2602,8 @@
       paintVerdictHeading(copy.lead, copy.strong);
       nodes.verdictSub.textContent = copy.sub;
       nodes.verdictSub.hidden = false;
-      nodes.verdictMeta.textContent = allRuns.length ? '이전 완료 실행 ' + allRuns.length + '건의 결과는 아래에 그대로 유지됩니다.' : '';
-      nodes.verdictMeta.hidden = !allRuns.length;
+      nodes.verdictMeta.textContent = '';
+      nodes.verdictMeta.hidden = true;
     }
     function renderResultTicket(allRuns){
       stopClock();
@@ -2635,10 +2693,8 @@
       const state = launcherState(count);
       const attention = st.externalError || st.hostedError;
       const changedPaper = hash !== layout.hash;
-      if (changedPaper || !count) {
-        nodes.findingsDetails.open = false;
-        nodes.runsDetails.open = false;
-      }
+      if (changedPaper || count !== layout.completedRuns) nodes.findingsDetails.open = count > 0;
+      if (changedPaper || !count) nodes.runsDetails.open = false;
       nodes.launcherTitle.textContent = count ? '다시 검수 · 내 AI' : 'BLUE 검수';
       if (attention && attention !== layout.attention) nodes.launcherDetails.open = true;
       else if (changedPaper || state !== layout.state || count !== layout.completedRuns) {
@@ -2809,6 +2865,8 @@
     buildDom();
     const p0 = presetEntry('p0');
     st.promptText = p0.prompt; st.promptFormat = p0.format; st.promptLabel = p0.label; st.condition = p0.condition;
+    st.savedPrompts = loadSavedPrompts();
+    restorePromptDraft();
     renderPromptOptions();
     if(nodes.promptText) nodes.promptText.value = st.promptText;
     if(nodes.conditionInput) nodes.conditionInput.value = st.condition;
@@ -2823,7 +2881,7 @@
       ready,
       runs: fileHash => currentProjectedRuns(fileHash),
       refresh,
-      setMode: mode => { st.mode = mode === 'external' ? 'external' : 'hosted'; render(); },
+      setMode: mode => { st.mode = mode === 'external' ? 'external' : 'hosted'; st.lastTerminalState = st.hostedError = ''; render(); },
       state: () => ({
         mode: st.mode,
         fileHash: st.artifact?.sha256 || '',
