@@ -97,14 +97,28 @@ async function verifyMyAi(page, mobile) {
 
 // 원문에서 보기 opens the blinded BLUE PDF beside the results, renders the quoted page and highlights it.
 async function verifyBlueReader(page) {
-  await page.locator('#w8-blue-findings-list').getByRole('button', {name:'원문에서 보기'}).first().waitFor();
+  const locateButton = page.locator('#w8-blue-findings-list').getByRole('button', {name:'원문에서 보기'}).first();
+  await locateButton.waitFor();
   assert.equal(await page.locator('#w8-blue-findings-details').evaluate(node => node.open), true, 'completed findings open by default');
-  await page.locator('#w8-blue-findings-list').getByRole('button', {name:'원문에서 보기'}).first().click();
+  await locateButton.scrollIntoViewIfNeeded();
+  const windowY = () => page.evaluate(() => window.scrollY);
+  const scrollY = await windowY();
+  await locateButton.click();
   const viewer = page.locator('#blue-paper-viewer');
   await viewer.locator('.blue-quote-highlight').first().waitFor();
+  await page.waitForTimeout(600);
+  assert.equal(await windowY(), scrollY, 'split view scrolls inside the viewer, not the page');
   assert.ok(await viewer.isVisible());
   assert.equal(await page.locator('#blue-page-label').textContent(), '1 / 1쪽');
   assert.equal(await page.locator('#blue-highlight-text').textContent(), '1쪽에서 인용 구간을 강조했습니다.');
+  const collapse = page.locator('#blue-viewer-collapse');
+  assert.equal(await collapse.isVisible(), false, 'desktop split view always shows the PDF');
+  assert.ok((await page.locator('.blue-reader-toolbar').boundingBox()).height < 60, 'page and zoom controls share one row');
+  const stageFits = () => page.waitForFunction(() => {
+    const stage = document.querySelector('#blue-reader-stage');
+    return stage.clientWidth > 0 && stage.scrollWidth <= stage.clientWidth + 2;
+  });
+  await stageFits();
   const main = page.locator('#w8-review-main');
   const noOverflow = () => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
   let [paper, results] = [await viewer.boundingBox(), await main.boundingBox()];
@@ -112,9 +126,18 @@ async function verifyBlueReader(page) {
   assert.ok(await noOverflow(), 'desktop split view has no horizontal overflow');
   const size = page.viewportSize();
   await page.setViewportSize({width:390, height:844});
+  await stageFits();
   [paper, results] = [await viewer.boundingBox(), await main.boundingBox()];
   assert.ok(paper.y + paper.height <= results.y, 'narrow screens stack the PDF above the results');
   assert.ok(await noOverflow(), 'mobile stacked view has no horizontal overflow');
+  await collapse.click();
+  assert.equal(await collapse.getAttribute('aria-expanded'), 'false');
+  assert.equal(await page.locator('#blue-reader-stage').isVisible(), false);
+  [paper, results] = [await viewer.boundingBox(), await main.boundingBox()];
+  assert.ok(paper.y + paper.height <= results.y, 'the collapsed PDF stays above the results');
+  await collapse.click();
+  assert.equal(await collapse.getAttribute('aria-expanded'), 'true');
+  await stageFits();
   await page.setViewportSize(size);
 }
 
