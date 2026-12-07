@@ -19,8 +19,9 @@
   <link rel="stylesheet" href="booth.css?v=5b2f7ebed98f">
   <link rel="stylesheet" href="booth-recipe.css?v=48521bcbaba1">
   <link rel="stylesheet" href="booth-myai.css?v=393b8d5c8085">
-  <link rel="stylesheet" href="booth-pageedit.css?v=58900e3b9f5c">
-  <link rel="stylesheet" href="w8-workbench.css?v=fbc09c687182">
+  <link rel="stylesheet" href="booth-pageedit.css?v=244eccd03a6b">
+  <link rel="stylesheet" href="blue-paper-reader.css?v=72a2c0afbef0">
+  <link rel="stylesheet" href="w8-workbench.css?v=9a52a68e8682">
   <script src="cloud-config.js?v=b1a06cde794c" defer></script>
   <script src="document-import.js?v=bb03ce21ee2e" defer></script>
   <script src="document-preview.js?v=e318ad391104" defer></script>
@@ -35,23 +36,24 @@
   <script src="paragraph-pdf.js?v=694df0cd36f4" defer></script>
   <script src="paper-workspace.js?v=ea9f7b49656a" defer></script>
   <script src="prompt-instructions.js?v=bb0b3d5cce9f" defer></script>
-  <script src="booth-edits.js?v=7a243036c297" defer></script>
+  <script src="booth-edits.js?v=acf9c6456c3f" defer></script>
   <script src="booth.js?v=cb36db35759c" defer></script>
-  <script src="booth-recipe.js?v=f5642f09c738" defer></script>
-  <script src="booth-myai.js?v=75f0eeb0d598" defer></script>
-  <script src="booth-pageedit.js?v=b2a7bf77a69a" defer></script>
+  <script src="booth-recipe.js?v=4d1e0b7af86b" defer></script>
+  <script src="booth-myai.js?v=55a18601ec1d" defer></script>
+  <script src="booth-pageedit.js?v=55c0d15f07df" defer></script>
   <script src="w8-paper.js?v=9b3f2401e30b" defer></script>
   <script src="w8-paper-links.js?v=13322be79fbb" defer></script>
   <script src="w8-matcher.js?v=3e7a507a2959" defer></script>
-  <script src="w8-blue.js?v=350e05a03d9f" defer></script>
-  <script src="w8-csv.js?v=bcffb7896f36" defer></script>
+  <script src="w8-blue.js?v=c3f1bc509567" defer></script>
+  <script src="w8-csv.js?v=f9b26a001765" defer></script>
   <script src="w8-red-key.js?v=96a958efe858" defer></script>
   <script src="w8-team.js?v=e7b0e6144fb5" defer></script>
-  <script src="w8-paper-sync.js?v=b235abab364d" defer></script>
+  <script src="w8-paper-sync.js?v=2600f22cdd89" defer></script>
   <script src="w8-library.js?v=acf79f18fa56" defer></script>
   <script src="w8-history.js?v=6968b11f02b6" defer></script>
   <script src="w8-grading.js?v=d33d1ba28f9d" defer></script>
-  <script src="w8-workbench.js?v=697254a25431" defer></script>
+  <script src="blue-paper-reader.js?v=2ec39137ec92" defer></script>
+  <script src="w8-workbench.js?v=1da1bb1d0ae4" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#w8-main">작업 영역으로 건너뛰기</a>
@@ -105,7 +107,6 @@
     </div>
     <div class="booth-landing-list">
       <div class="booth-mhead booth-desk"><span class="booth-klab">논문 고르기</span></div>
-      <p class="booth-small">「공유 링크 만들기」를 누르면 원문과 수정본이 프로젝트의 Google Drive에 저장되고, 링크를 받은 사람은 24시간 동안 해당 PDF를 열 수 있어요.</p>
       <div id="w8-drop" class="booth-missions">
         <div class="w8-intake-primary">
           <button type="button" id="w8-open" class="booth-tk booth-tk-h">
@@ -208,8 +209,10 @@
     </section>
     <section id="w8-review" aria-label="BLUE 검수와 결과" tabindex="-1" hidden>
       <p class="w8-review-progress booth-feedback" role="status">검수할 PDF를 준비하는 중…</p>
-      <div id="w8-blue"></div>
-      <div id="w8-csv"></div>
+      <div id="w8-review-main">
+        <div id="w8-blue"></div>
+        <div id="w8-csv"></div>
+      </div>
     </section>
   </section>
 </main>
