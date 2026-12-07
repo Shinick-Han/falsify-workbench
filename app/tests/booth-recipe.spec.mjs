@@ -537,3 +537,60 @@ test('recipe indexing skips active-page cleanup, survives per-page failures, avo
   assert.ok(openedMeta[0].title.length > 0 && openedMeta[0].title.length <= 300, '>300-char title truncated at searchMeta boundary');
   assert.equal(openedMeta[0].title, openedMeta[0].title.trim(), 'truncated title has no trailing whitespace');
 });
+
+
+/* Workbench (data-w8-workbench, a local PDF): no contest, so long multi-edit recipes; the event rules above stay. */
+const LOCAL_ID = 'local:' + 'a'.repeat(64);
+function loadWorkbench(pages = PAGES) {
+  return load({document: {documentElement: {dataset: {w8Workbench: ''}}}, FalsifyPaperWorkspace: stubWorkspace(pages)});
+}
+function wbRecipe(overrides = {}) {
+  return good({paperId: LOCAL_ID, source: 'my-ai', ...overrides});
+}
+
+test('workbench validate lifts the edit count, size and length caps but keeps their new ceilings', () => {
+  const {recipe} = loadWorkbench();
+  const astral = '\u{1D400}';
+  const many = Array.from({length: 40}, (_, i) => ({find: 'find ' + i, replace: 'replace ' + i, context: 'c'.repeat(1000)}));
+  assert.ok(JSON.stringify(wbRecipe({edits: many})).length > 8192);
+  assert.equal(recipe.validate(wbRecipe({edits: many})).ok, true, '40 edits over 8 KB');
+  assert.equal(recipe.validate(wbRecipe({
+    edits: [{find: astral.repeat(4000), replace: '\u{1D401}'.repeat(4000), context: astral.repeat(4000)}],
+    reason: astral.repeat(2000),
+  })).ok, true, 'find/replace/context 4000 and reason 2000 code points fit');
+  const cases = [
+    [wbRecipe({edits: []}), 'edits:count'],
+    [wbRecipe({edits: [{find: 'x'.repeat(4001), replace: 'b'}]}), 'edits[0].find:too_long'],
+    [wbRecipe({edits: [{find: 'a', replace: 'x'.repeat(4001)}]}), 'edits[0].replace:too_long'],
+    [wbRecipe({edits: [{find: 'a', replace: 'b', context: 'x'.repeat(4001)}]}), 'edits[0].context:too_long'],
+    [wbRecipe({reason: 'x'.repeat(2001)}), 'reason:too_long'],
+    [wbRecipe({paperId: '2309.15217'}), 'paperId:different_paper'],
+  ];
+  for (const [input, expected] of cases) {
+    assert.ok(codes(recipe.validate(input)).includes(expected), expected + ' in ' + codes(recipe.validate(input)).join(','));
+  }
+  const huge = wbRecipe({edits: Array.from({length: 140}, () => ({find: 'f', replace: 'r', context: '가'.repeat(1300)}))});
+  assert.ok(JSON.stringify(huge).length < 512 * 1024 / 2, 'under 512K characters, over 512 KB of UTF-8');
+  assert.deepEqual(codes(recipe.validate(huge)), [':too_large']);
+});
+
+test('workbench find may span lines; replace stays one line because PDF export draws its line breaks as spaces', () => {
+  const {recipe} = loadWorkbench();
+  assert.equal(recipe.validate(wbRecipe({edits: [{find: 'Ragas 0.95\nGPT Score', replace: 'Ragas 0.59 GPT Score'}]})).ok, true);
+  assert.deepEqual(codes(recipe.validate(wbRecipe({edits: [{find: 'Ragas 0.95\r\nGPT Score', replace: 'x'}]}))), ['edits[0].find:control'], 'only \\n, as in context');
+  assert.deepEqual(codes(recipe.validate(wbRecipe({edits: [{find: '0.95', replace: '0.59\nrevised'}]}))), ['edits[0].replace:control']);
+  assert.deepEqual(codes(recipe.validate(wbRecipe({edits: [{find: 'a\tb', replace: 'x'}]}))), ['edits[0].find:control'], 'other controls stay out');
+  const event = load().recipe;
+  assert.deepEqual(codes(event.validate(good({edits: [{find: 'Ragas 0.95\nGPT Score', replace: 'x'}]}))), ['edits[0].find:control'], 'the event keeps one-line finds');
+});
+
+test('workbench apply places a multi-line find as one edit covering both lines', async () => {
+  const {recipe, edits} = loadWorkbench();
+  const result = await recipe.apply(wbRecipe({edits: [{page: 3, find: '0.70\nGPT Score', replace: '0.07 GPT Score'}]}));
+  assert.equal(result.applied.length, 1, JSON.stringify(plain(result.unresolved)));
+  const [stored] = plain(edits.list());
+  assert.equal(stored.pageIndex, 2);
+  assert.equal(stored.newText, '0.07 GPT Score');
+  assert.match(stored.originalText, /^0\.70\s+GPT Score$/);
+  assert.deepEqual(stored.rects.map(r => r.y), [0.15, 0.20], 'one rect on each line');
+});

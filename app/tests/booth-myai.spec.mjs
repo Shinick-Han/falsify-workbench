@@ -360,3 +360,70 @@ test('B-01 tests under the real validator', () => withRecipe(() => {
   const curly = M.parseAnswer(JSON.stringify({...good, edits: [{find: '0.95', replace: '0.50'}, {find: L + 'Mayer' + R, replace: L + 'Meyer' + R}]}), ctx);
   assert.equal(curly.recipe.edits.length, 2);
 }));
+
+
+/* Workbench (data-w8-workbench, paperId local:<sha256>): the booth's 5-edit / 300-character contest rules are lifted. */
+const LOCAL = 'local:' + 'a'.repeat(64);
+const wbCtx = {...ctx, paperId: LOCAL};
+function withWorkbench(fn) {
+  globalThis.document = {documentElement: {dataset: {w8Workbench: ''}}};
+  globalThis.FalsifyPaperWorkspace = {getSource: () => ({file: {name: 'study.pdf'}, fileHash: 'a'.repeat(64)})};
+  globalThis.FalsifyBoothRecipe = RecipeAPI;
+  try { return fn(); } finally {
+    delete globalThis.document;
+    delete globalThis.FalsifyPaperWorkspace;
+    delete globalThis.FalsifyBoothRecipe;
+  }
+}
+
+test('the workbench prompt drops the booth-only 1-5 edit and character limits in both languages', () => {
+  for (const lang of ['ko', 'en']) {
+    const p = M.buildPrompt({paperId: LOCAL, title: 'study.pdf'}, {lang});
+    assert.match(p, new RegExp('"paperId":"' + LOCAL + '"'));
+    assert.doesNotMatch(p, /1~5|1–5|1 to 5|300|600|500/, lang);
+    assert.match(p, lang === 'ko' ? /replace는 바꿀 글자입니다\(한 줄로\)/ : /replace \(on one line\)/, lang);
+  }
+});
+
+test('workbench JSON answers keep every edit, long contexts, long reasons and multi-line finds', () => {
+  const edits = Array.from({length: 8}, (_, i) => ({page: 5, find: 'Ragas 0.95 0.78 0.70', replace: 'Ragas 0.' + i + '9 0.78 0.70', context: 'c'.repeat(3000)}));
+  edits[7] = {page: 5, find: 'Ragas agrees best with the human annota-\ntors on faithfulness.', replace: 'Ragas agrees least with the human annotators.'};
+  const {recipe, diagnostics} = withWorkbench(() => M.parseAnswer(JSON.stringify({paperId: LOCAL, edits, reason: 'r'.repeat(1500)}), wbCtx));
+  assert.ok(recipe, JSON.stringify(diagnostics));
+  assert.equal(recipe.edits.length, 8);
+  assert.equal(recipe.edits[0].context.length, 3000);
+  assert.equal(recipe.reason.length, 1500);
+  assert.equal(recipe.edits[7].find, edits[7].find);
+  assert.ok(!diagnostics.some(d => d.code === 'rule' || d.code === 'edits_trimmed'));
+  const event = withRecipe(() => M.parseAnswer(JSON.stringify({edits: edits.slice(0, 1), reason: 'r'.repeat(1500)}), ctx));
+  assert.equal(event.recipe.edits[0].context.length, 600, 'the event still trims context');
+  assert.equal(event.recipe.reason.length, 500, 'the event still trims reason');
+  assert.deepEqual(withRecipe(() => M.parseAnswer(JSON.stringify({edits}), ctx)).diagnostics.filter(d => d.code === 'rule').map(d => d.message), ['수정은 5개까지만 받을 수 있어요.']);
+});
+
+test('workbench Before/After answers keep every pair with no trimming note', () => withWorkbench(() => {
+  const pairs = ['Ragas 0.95 0.78 0.70', 'GPT Score 0.72 0.52 0.63', 'Faithfulness Answer Relevance Context Relevance',
+    'Table 1: Agreement with human annotators.', 'We use the WikiEval dataset with 50 questions.', 'tors on faithfulness.'];
+  const raw = pairs.map((text, i) => 'Before: ' + text + '\nAfter: ' + text.replace(/\w+/, 'Changed' + i) + '\n').join('---\n');
+  const wb = M.parseAnswer(raw, wbCtx);
+  assert.equal(wb.recipe.edits.length, 6, JSON.stringify(wb.diagnostics));
+  assert.ok(!wb.diagnostics.some(d => d.code === 'edits_trimmed'));
+  delete globalThis.document;
+  const event = M.parseAnswer(raw, ctx);
+  assert.equal(event.recipe.edits.length, 5);
+  assert.ok(event.diagnostics.some(d => d.code === 'edits_trimmed' && d.message === '수정이 6개라 앞의 5개만 썼어요.'));
+}));
+
+test('workbench rule sentences name the workbench ceilings; the event sentences are unchanged', () => {
+  const sentence = (errors, c) => {
+    globalThis.FalsifyBoothRecipe = {validate: () => ({ok: false, errors})};
+    try { return M.parseAnswer(JSON.stringify({edits: [{find: '0.95', replace: '0.50'}]}), c).diagnostics.filter(d => d.code === 'rule').map(d => d.message); }
+    finally { delete globalThis.FalsifyBoothRecipe; }
+  };
+  assert.deepEqual(sentence([{code: 'too_long', field: 'edits[0].find'}], wbCtx), ['edits[0].find가 4000자를 넘어요. 더 짧게 잘라 주세요.']);
+  assert.deepEqual(sentence([{code: 'too_long', field: 'reason'}], wbCtx), ['reason이 2000자를 넘거나 올바르지 않아요.']);
+  assert.deepEqual(sentence([{code: 'too_large', field: ''}], wbCtx), ['답이 512KB를 넘어요. 수정을 줄여 주세요.']);
+  assert.deepEqual(sentence([{code: 'too_long', field: 'edits[0].find'}], ctx), ['edits[0].find가 300자를 넘어요. 더 짧게 잘라 주세요.']);
+  assert.deepEqual(sentence([{code: 'too_long', field: 'reason'}], ctx), ['reason이 500자를 넘거나 올바르지 않아요.']);
+  assert.deepEqual(sentence([{code: 'too_large', field: ''}], ctx), ['답이 8KB를 넘어요. 수정을 줄여 주세요.']);
+});
