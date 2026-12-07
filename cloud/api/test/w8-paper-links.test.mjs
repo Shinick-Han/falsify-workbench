@@ -364,7 +364,17 @@ describe('W8 paper-links unauthorized writes and CORS boundaries', () => {
     setW8PaperLinksFetchForTests(store.fn);
     const env = makeEnv();
 
-    for (const token of [null, 'bad', 'fsi_' + 'X'.repeat(43), REVOKED_TOKEN, EXPIRED_TOKEN]) {
+    // A missing header is 401 only where pub:open does not exist: the booth, or open access off.
+    for (const closed of [makeEnv({ BOOTH_ENABLED: 'true' }), makeEnv({ AI_OPEN_ACCESS: 'false' })]) {
+      const putRes = await worker.fetch(pdfReq(`/v1/w8/paper-links/${SAMPLE_SHA}`, { token: null }), closed);
+      assert.equal(putRes.status, 401);
+      const delRes = await worker.fetch(pdfReq(`/v1/w8/paper-links/${LINK_TOKEN}.pdf`, { method: 'DELETE', token: null }), closed);
+      assert.equal(delRes.status, 401);
+      const delShaRes = await worker.fetch(pdfReq(`/v1/w8/paper-links/${SAMPLE_SHA}`, { method: 'DELETE', token: null }), closed);
+      assert.equal(delShaRes.status, 401);
+    }
+
+    for (const token of ['bad', 'fsi_' + 'X'.repeat(43), REVOKED_TOKEN, EXPIRED_TOKEN]) {
       const putRes = await worker.fetch(pdfReq(`/v1/w8/paper-links/${SAMPLE_SHA}`, { token }), env);
       assert.equal(putRes.status, 401);
       const delRes = await worker.fetch(pdfReq(`/v1/w8/paper-links/${LINK_TOKEN}.pdf`, { method: 'DELETE', token }), env);
@@ -387,6 +397,28 @@ describe('W8 paper-links unauthorized writes and CORS boundaries', () => {
     assert.equal(delClosed.status, 403);
     assert.equal((await delClosed.json()).error.code, 'open_access_disabled');
     assert.equal(store.calls.length, 0);
+  });
+
+  test('with no Authorization header an open deployment writes as pub:open on a per-IP bucket under the guest global cap', async () => {
+    const store = makeStoreStub();
+    setW8PaperLinksFetchForTests(store.fn);
+    const env = makeEnv({ W8_PDF_LINKS_PER_OWNER_HOUR: '1', W8_PDF_LINKS_GUEST_PER_HOUR: '2' });
+    const from = ip => ({ token: null, headers: { 'CF-Connecting-IP': ip } });
+
+    const put = await worker.fetch(pdfReq(`/v1/w8/paper-links/${SAMPLE_SHA}`, from('203.0.113.80')), env);
+    assert.equal(put.status, 201);
+    assert.equal(store.calls.at(-1).headers.get('X-Falsify-Owner'), 'pub:open');
+    const sameIp = await worker.fetch(pdfReq(`/v1/w8/paper-links/${SAMPLE_SHA}`, from('203.0.113.80')), env);
+    assert.equal(sameIp.status, 429);
+    const otherIp = await worker.fetch(pdfReq(`/v1/w8/paper-links/${SAMPLE_SHA}`, from('203.0.113.81')), env);
+    assert.equal(otherIp.status, 201, 'another IP has its own bucket');
+    const overGlobal = await worker.fetch(pdfReq(`/v1/w8/paper-links/${SAMPLE_SHA}`, from('203.0.113.82')), env);
+    assert.equal(overGlobal.status, 429, 'the guest global cap bounds every unsigned caller together');
+    assert.equal([...env.DB.counters.keys()].some(key => key.includes('203.0.113.')), false);
+
+    const del = await worker.fetch(pdfReq(`/v1/w8/paper-links/${LINK_TOKEN}.pdf`, { method: 'DELETE', ...from('203.0.113.80') }), env);
+    assert.equal(del.status, 200);
+    assert.equal(store.calls.at(-1).headers.get('X-Falsify-Owner'), 'pub:open');
   });
 
   test('CORS allows anonymous read preflight and rejects unallowed origins on write preflight and writes', async () => {

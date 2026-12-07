@@ -4,7 +4,7 @@
 // is stored here. Owner-paid policy is a pre-flight gate over recorded usage, never a spend balance.
 import { timingSafeEqual } from 'node:crypto';
 import { SESSION_HEADER } from './confluence.mjs';
-import { AiError, aiFail, hostingEnabled, openAccessEnabled, resolveAiOwner, resolveGuestOwner, resolveOperatorOwner, sha256Hex } from './ai-identity.mjs';
+import { AiError, PUBLIC_OWNER_ID, aiFail, hostingEnabled, openAccessEnabled, ownerRateKey, resolveAiOwner, resolveGuestOwner, resolveOperatorOwner, sha256Hex } from './ai-identity.mjs';
 import {
   cancelRuntimeJob,
   createRuntimeJob,
@@ -310,8 +310,20 @@ function effectiveAiSettings(settings, ownerId) {
       ownerTokenBudget: settings.operatorTokenBudget,
     };
   }
-  if (!isGuestOwner(ownerId)) return settings;
   const maxCallsPerJob = Math.min(settings.guestMaxCallsPerJob, settings.maxCallsPerJob);
+  // pub:open pays with the guest call cap and token budget. Its hourly job bucket is per client IP,
+  // and the deployment active-job cap bounds all unsigned callers together.
+  if (ownerId === PUBLIC_OWNER_ID) {
+    return {
+      ...settings,
+      publicScope: true,
+      maxCallsPerJob,
+      defaultCalls: Math.min(settings.defaultCalls, maxCallsPerJob),
+      jobsPerOwnerHour: settings.guestJobsPerOwnerHour,
+      ownerTokenBudget: settings.guestTokenBudget,
+    };
+  }
+  if (!isGuestOwner(ownerId)) return settings;
   return {
     ...settings,
     guestScope: true,
@@ -589,7 +601,7 @@ async function createUpload(ctx) {
   const bytes = await readBoundedBytes(request, settings.maxUploadBytes);
   if (bytes.byteLength === 0) aiFail(400, 'invalid_request');
   const sha256 = await sha256Bytes(bytes);
-  const bucket = await bucketKey('ai-upload:', ctx.ownerId);
+  const bucket = await bucketKey('ai-upload:', ctx.rateKey);
   const slot = await deps.rateLimit(db, bucket, settings.uploadsPerOwnerHour);
   // Same owner + same bytes reuses the stored upload and never forwards the file again.
   const existing = await db
@@ -1217,7 +1229,8 @@ function jobHashParts(job) {
 // The unique (owner, idempotency key) insert is the reservation: a duplicate never reaches the
 // runtime, and a distinct key on an active-heavy owner is rolled back before it can count.
 async function claimGuestJobSlot(db, deps, settings, job) {
-  if (settings.guestScope !== true) return null;
+  const publicPaid = settings.publicScope === true && !job.applyOnly;
+  if (settings.guestScope !== true && !publicPaid) return null;
   const separated = settings.guestApplyJobsSeparated === true && job.applyOnly === true;
   const bucket = separated ? GUEST_APPLY_JOB_BUCKET : GUEST_JOB_BUCKET;
   const limit = separated ? settings.guestApplyJobsPerHour : settings.guestJobsPerHour;
@@ -1239,13 +1252,15 @@ async function reserveJob(db, env, ctx, deps, settings, job) {
     .bind(ctx.ownerId, job.idempotencyKey)
     .first();
   if (prior) return { replay: await replayJob(db, env, deps, settings, ctx.ownerId, prior, requestHash) };
-  const bucket = await bucketKey('ai-job:', ctx.ownerId);
-  const slot = await deps.rateLimit(db, bucket, settings.jobsPerOwnerHour);
+  const bucket = await bucketKey('ai-job:', ctx.rateKey);
+  // An apply-only job from pub:open makes no model call and takes no hourly slot (slot stays null).
+  const free = settings.publicScope === true && job.applyOnly;
+  const slot = free ? null : await deps.rateLimit(db, bucket, settings.jobsPerOwnerHour);
   let guestSlot = null;
   try {
     guestSlot = await claimGuestJobSlot(db, deps, settings, job);
   } catch (error) {
-    await deps.releaseSlot(db, bucket, slot);
+    await releaseGuestCounter(db, deps, bucket, slot);
     throw error;
   }
   const reservation = {
@@ -1278,7 +1293,7 @@ async function reserveJob(db, env, ctx, deps, settings, job) {
     )
     .run();
   if (reserved.meta.changes === 1) return { reservation };
-  await deps.releaseSlot(db, bucket, slot);
+  await releaseGuestCounter(db, deps, bucket, slot);
   await releaseGuestJobSlot(db, deps, guestSlot);
   const row = await db
     .prepare('SELECT id, role, request_hash, snapshot FROM ai_jobs WHERE owner_id = ?1 AND idempotency_key = ?2')
@@ -1291,7 +1306,7 @@ async function rollbackReservation(db, deps, ownerId, reservation) {
   try {
     await db.prepare('DELETE FROM ai_jobs WHERE id = ?1 AND owner_id = ?2').bind(reservation.jobId, ownerId).run();
   } catch { /* the row is inert until a runtime snapshot confirms it */ }
-  await deps.releaseSlot(db, reservation.bucket, reservation.slot);
+  await releaseGuestCounter(db, deps, reservation.bucket, reservation.slot);
   await releaseGuestJobSlot(db, deps, reservation.guestSlot);
 }
 
@@ -1307,6 +1322,7 @@ async function activeJobCount(db, ownerId) {
 // blocked. Refresh this owner's active rows first so an unpolled but finished job cannot hide its
 // recorded usage. Apply-only makes no model calls and skips the gate entirely.
 async function applyJobPolicy(db, env, ctx, deps, settings, job, reservation) {
+  if (settings.publicScope === true && job.applyOnly) return;
   if (!job.applyOnly && settings.ownerTokenBudget > 0) {
     await reconcileActiveJobs(db, env, ctx.ownerId, reservation.jobId, settings.activeJobsPerOwner + 5);
   }
@@ -1642,7 +1658,7 @@ function paperFailure(status, text, requestId) {
 async function createPaper(ctx) {
   const envelope = paperRequest(await readJsonBody(ctx.request, ctx.settings.paperMaxBodyBytes));
   assertPrepareSize(envelope.path, envelope.body, ctx.settings.maxUploadBytes);
-  await reservePaper(ctx.deps.getDb(), ctx.deps, ctx.settings, ctx.ownerId, paperPrepare(envelope.path));
+  await reservePaper(ctx.deps.getDb(), ctx.deps, ctx.settings, ctx.rateKey, paperPrepare(envelope.path));
   const result = await postRuntimePaper(ctx.env, {
     ownerId: ctx.ownerId,
     path: envelope.path,
@@ -1732,7 +1748,8 @@ function aiHandler(ctx, settings, requestId, owner) {
   const handler = route[ctx.request.method];
   if (!handler) aiFail(405, 'method_not_allowed', { Allow: Object.keys(route).join(', ') });
   const bound = owner ? effectiveAiSettings(settings, owner.ownerId) : settings;
-  return handler({ ...ctx, settings: bound, ownerId: owner ? owner.ownerId : undefined, requestId });
+  const ownerId = owner ? owner.ownerId : undefined;
+  return handler({ ...ctx, settings: bound, ownerId, rateKey: ownerRateKey(ownerId, ctx.deps), requestId });
 }
 
 // ctx: { request, env, url, match, fetchImpl, deps: { getDb, rateLimit, releaseSlot, authenticatePassword, clientIp } }

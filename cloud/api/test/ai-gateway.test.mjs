@@ -2491,21 +2491,22 @@ test('paper forwards guest and member bodies verbatim and does not spend the tok
     assert.equal(paperFlight.headers.get('Access-Control-Max-Age'), uploadFlight.headers.get('Access-Control-Max-Age'));
     assert.equal(paperFlight.headers.get('Cache-Control'), 'no-store');
 
+    // No Authorization header on an open deployment is the shared public owner, not a 401.
     const missing = await postPaper(call, undefined, { path: PAPER_QUERY, body: null });
-    assert.equal(missing.status, 401);
-    assert.equal(missing.body.error.code, 'unauthorized');
+    assert.equal(missing.status, 200);
+    assert.equal((await stubPaper(mf)).at(-1).ownerHeader, 'pub:open');
     const garbage = await postPaper(call, 'fss_' + 'a'.repeat(43), { path: PAPER_QUERY, body: null });
     assert.equal(garbage.status, 401);
     assert.equal(garbage.body.error.code, 'unauthorized');
     const unknownGuest = await postPaper(call, 'fsg_' + 'b'.repeat(43), { path: PAPER_QUERY, body: null });
     assert.equal(unknownGuest.status, 401);
     assert.equal(unknownGuest.body.error.code, 'unauthorized');
-    assert.equal(await stubCalls(mf, '/internal/v1/paper', 'POST'), 0);
+    assert.equal(await stubCalls(mf, '/internal/v1/paper', 'POST'), 1, 'a rejected bearer never reaches the runtime');
 
     const ada = await register(mf, call, 'papermember');
     const memberBody = { path: PAPER_QUERY, body: { operation: 'status' } };
     const member = await postPaper(call, ada.body.token, memberBody);
-    const memberRows = await stubPaper(mf);
+    const memberRows = (await stubPaper(mf)).slice(1);
     assert.equal(member.status, 200);
     assert.equal(member.text, JSON.stringify({ marker: 'PAPER-OK', echoed: memberRows[0].payload }));
     assert.deepEqual(memberRows[0].payload, { ownerId: memberRows[0].ownerHeader, path: memberBody.path, body: memberBody.body });
@@ -2949,4 +2950,113 @@ test('optional exact WORKBENCH_PREVIEW_ORIGIN / AI_PREVIEW_ORIGIN allows only /v
     assert.equal(blocked.status, 403);
     assert.equal(blocked.body.error.code, 'origin_not_allowed');
   });
+});
+
+// ---- pub:open: unsigned callers on an open, non-booth deployment ----------------------------
+
+const PUBLIC_OWNER = 'pub:open';
+const IP_A = fromIp('203.0.113.70');
+const IP_B = fromIp('203.0.113.71');
+const publicUpload = (c, bytes, headers) => upload(c, undefined, bytes, { headers });
+const publicJob = (c, body, headers) => c('POST', '/v1/ai/jobs', { body, headers });
+
+async function rateBuckets(instance) {
+  const d1 = await instance.getD1Database('DB');
+  return (await d1.prepare('SELECT bucket FROM rate_counters WHERE count > 0').all()).results.map(row => row.bucket);
+}
+
+test('an unsigned caller runs as pub:open with per-IP job buckets, the guest call cap and free follow-up routes', async () => {
+  await withApp({
+    ...GUEST_OPEN,
+    AI_MAX_CALLS_PER_JOB: '24',
+    AI_GUEST_MAX_CALLS_PER_JOB: '8',
+    AI_GUEST_JOBS_PER_OWNER_HOUR: '1',
+    AI_GUEST_JOBS_PER_HOUR: '10',
+    AI_GUEST_ACTIVE_JOBS_PER_OWNER: '1',
+    AI_ACTIVE_JOBS_PER_OWNER: '5',
+  }, async (mf, call) => {
+    const up = await publicUpload(call, pdfBytes('public-round-trip'), IP_A);
+    assert.equal(up.status, 201);
+    const d1 = await mf.getD1Database('DB');
+    const stored = await d1.prepare('SELECT owner_id FROM ai_uploads WHERE id = ?1').bind(up.body.upload.id).first();
+    assert.equal(stored.owner_id, PUBLIC_OWNER);
+
+    const paid = await publicJob(call, jobBody(up.body.upload.id, { idempotencyKey: 'op-public-paid-a1', budget: { maxCalls: 20 } }), IP_A);
+    assert.equal(paid.status, 202);
+    assert.equal(paid.body.job.progress.requiredCalls, 8);
+    const stub = await d1.prepare('SELECT owner_id, max_calls FROM ai_stub_jobs WHERE id = ?1').bind(paid.body.job.id).first();
+    assert.equal(stub.owner_id, PUBLIC_OWNER);
+    assert.equal(stub.max_calls, 8);
+
+    const sameIp = await publicJob(call, jobBody(up.body.upload.id, { idempotencyKey: 'op-public-paid-a2' }), IP_A);
+    assert.equal(sameIp.status, 429);
+    assert.equal(sameIp.body.error.code, 'rate_limited');
+    const otherIp = await publicJob(call, jobBody(up.body.upload.id, { idempotencyKey: 'op-public-paid-b1' }), IP_B);
+    assert.equal(otherIp.status, 202, 'another IP has its own hourly bucket and the guest active cap of 1 does not apply');
+
+    const before = (await rateBuckets(mf)).sort();
+    const applied = await publicJob(call, applyOnlyBody(up.body.upload.id, 'op-public-apply-a1'), IP_A);
+    assert.equal(applied.status, 202, 'apply-only is free for an IP whose paid bucket is spent');
+    const read = await call('GET', `/v1/ai/jobs/${paid.body.job.id}`, { headers: IP_A });
+    assert.equal(read.status, 200);
+    const cancelled = await call('POST', `/v1/ai/jobs/${paid.body.job.id}/cancel`, { headers: IP_A });
+    assert.equal(cancelled.status, 202);
+    assert.deepEqual((await rateBuckets(mf)).sort(), before, 'apply-only, status and cancel take no rate bucket');
+    assert.equal(before.some(bucket => bucket.startsWith('ai-guest-read')), false);
+  });
+});
+
+test('pub:open stops at the global paid-job cap and the shared active cap, and apply-only passes both', async () => {
+  await withApp({ ...GUEST_OPEN, AI_GUEST_JOBS_PER_OWNER_HOUR: '6', AI_GUEST_JOBS_PER_HOUR: '1', AI_ACTIVE_JOBS_PER_OWNER: '5' }, async (mf, call) => {
+    const up = await publicUpload(call, pdfBytes('public-global'), IP_A);
+    assert.equal((await publicJob(call, jobBody(up.body.upload.id, { idempotencyKey: 'op-public-global-1' }), IP_A)).status, 202);
+    const blocked = await publicJob(call, jobBody(up.body.upload.id, { idempotencyKey: 'op-public-global-2' }), IP_B);
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.body.error.code, 'rate_limited');
+    assert.equal((await publicJob(call, applyOnlyBody(up.body.upload.id, 'op-public-global-3'), IP_B)).status, 202);
+  });
+
+  await withApp({ ...GUEST_OPEN, AI_GUEST_JOBS_PER_OWNER_HOUR: '6', AI_GUEST_JOBS_PER_HOUR: '10', AI_ACTIVE_JOBS_PER_OWNER: '1' }, async (mf, call) => {
+    const up = await publicUpload(call, pdfBytes('public-active'), IP_A);
+    assert.equal((await publicJob(call, jobBody(up.body.upload.id, { idempotencyKey: 'op-public-active-1' }), IP_A)).status, 202);
+    const busy = await publicJob(call, jobBody(up.body.upload.id, { idempotencyKey: 'op-public-active-2' }), IP_B);
+    assert.equal(busy.status, 429, 'AI_ACTIVE_JOBS_PER_OWNER bounds every unsigned caller together');
+    assert.equal((await publicJob(call, applyOnlyBody(up.body.upload.id, 'op-public-active-3'), IP_B)).status, 202);
+  });
+});
+
+test('pub:open paid jobs stop at the guest token budget and apply-only does not', async () => {
+  await withApp({ ...GUEST_OPEN, AI_GUEST_TOKEN_BUDGET: '10', AI_OWNER_TOKEN_BUDGET: '0', AI_TOKEN_WINDOW_SECONDS: '86400' }, async (mf, call) => {
+    await seedUsageJob(mf, { id: '44444444-4444-4444-8444-444444444444', ownerId: PUBLIC_OWNER, input: 10 });
+    const up = await publicUpload(call, pdfBytes('public-budget'), IP_A);
+    const blocked = await publicJob(call, jobBody(up.body.upload.id, { idempotencyKey: 'op-public-budget-1' }), IP_A);
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.body.error.code, 'owner_budget_exhausted');
+    assert.match(blocked.headers.get('Retry-After'), /^[1-9][0-9]*$/);
+    assert.equal((await publicJob(call, applyOnlyBody(up.body.upload.id, 'op-public-budget-2'), IP_A)).status, 202);
+  });
+});
+
+test('pub:open uploads use the deployment byte cap and a per-IP hourly bucket', async () => {
+  await withApp({ ...GUEST_OPEN, AI_GUEST_MAX_UPLOAD_BYTES: '8', AI_UPLOADS_PER_OWNER_HOUR: '1', AI_GUEST_UPLOADS_PER_HOUR: '1' }, async (mf, call) => {
+    const first = await publicUpload(call, pdfBytes('public-upload-a1'), IP_A);
+    assert.equal(first.status, 201, 'the 8-byte guest cap does not apply');
+    const second = await publicUpload(call, pdfBytes('public-upload-a2'), IP_A);
+    assert.equal(second.status, 429);
+    const other = await publicUpload(call, pdfBytes('public-upload-b1'), IP_B);
+    assert.equal(other.status, 201, 'another IP has its own bucket and the guest global upload cap is not shared');
+  });
+});
+
+test('an unsigned caller is still 401 on a booth deployment and when open access is off', async () => {
+  for (const bindings of [{ ...GUEST_OPEN, BOOTH_ENABLED: 'true' }, { ...GUEST_OPEN, AI_OPEN_ACCESS: 'false' }]) {
+    await withApp(bindings, async (mf, call) => {
+      const up = await publicUpload(call, pdfBytes('public-closed'), IP_A);
+      assert.equal(up.status, 401);
+      assert.equal(up.body.error.code, 'unauthorized');
+      const job = await publicJob(call, jobBody(UUID_A), IP_A);
+      assert.equal(job.status, 401);
+      assert.equal(await stubCalls(mf, '/internal/v1/uploads', 'POST'), 0);
+    });
+  }
 });

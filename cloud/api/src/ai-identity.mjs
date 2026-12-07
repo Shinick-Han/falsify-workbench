@@ -1,7 +1,8 @@
 // Stable owner identity for hosted AI execution.
 // A site cloudId is never an owner by itself: password sessions map to the D1 author row,
 // Confluence sessions map to the hash of (cloudId, Atlassian accountId), and an open guest
-// session maps to gst:<uuid>. Unknown or ambiguous identity is always a 401, never a fallback.
+// session maps to gst:<uuid>. A request with no Authorization header on an open, non-booth
+// deployment is the shared public owner pub:open. Any other unknown identity is a 401.
 import { timingSafeEqual } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { currentUserIdentity } from './confluence.mjs';
@@ -23,11 +24,17 @@ const CLOUD = /^[0-9a-f-]{8,64}$/i;
 // Atlassian accountIds are opaque; classic ones are 24 hex chars and current ones may carry a colon.
 const ACCOUNT_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 // usr: password author, atl: Confluence account, gst: one open guest session, opr: the booth operator.
-export const OWNER_ID = new RegExp(`^(?:usr:${UUID_BODY}|atl:[a-f0-9]{64}|gst:${UUID_BODY}|opr:booth)$`);
+export const OWNER_ID = new RegExp(`^(?:usr:${UUID_BODY}|atl:[a-f0-9]{64}|gst:${UUID_BODY}|opr:booth|pub:open)$`);
 export const GUEST_TOKEN = /^fsg_[A-Za-z0-9_-]{43}$/;
 // 32 random bytes, base64url, prefixed. The Worker secret must match this shape too.
 export const OPERATOR_TOKEN = /^fso_[A-Za-z0-9_-]{43}$/;
 export const OPERATOR_OWNER_ID = 'opr:booth';
+export const PUBLIC_OWNER_ID = 'pub:open';
+
+// pub:open is every unsigned caller at once, so its hourly buckets are keyed by client IP.
+export function ownerRateKey(ownerId, deps) {
+  return ownerId === PUBLIC_OWNER_ID ? `ip:${deps.clientIp()}` : ownerId;
+}
 
 export function hostingEnabled(env) {
   return env?.AI_HOSTING_ENABLED === true || env?.AI_HOSTING_ENABLED === 'true';
@@ -98,7 +105,11 @@ function identityFailure(error) {
 // getDb resolves an fsg_ session. While open access is off every fsg_ bearer is 403.
 export async function resolveAiOwner({ request, env, authenticatePassword, getDb, fetchImpl, now = Date.now }) {
   const header = request.headers.get('Authorization');
-  if (header === null) aiFail(401, 'unauthorized');
+  if (header === null) {
+    const booth = env?.BOOTH_ENABLED === true || env?.BOOTH_ENABLED === 'true';
+    if (!openAccessEnabled(env) || booth) aiFail(401, 'unauthorized');
+    return { ownerId: PUBLIC_OWNER_ID, kind: 'public', refreshed: null };
+  }
   const match = /^Bearer (\S+)$/.exec(header);
   if (!match) aiFail(401, 'unauthorized');
   const token = match[1];

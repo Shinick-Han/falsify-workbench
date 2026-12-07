@@ -333,8 +333,6 @@ describe('mounted paper search', { concurrency: false }, () => {
         authors: ['Ada Example', 'Bo Example'],
         year: 2024,
         abstract: 'Synthetic mount abstract',
-        license: { id: 'cc-by-4.0', url: 'https://creativecommons.org/licenses/by/4.0/' },
-        licenseVerified: true,
         landingUrl: `https://arxiv.org/abs/${SEARCH_ID}`,
       }]);
       const openAlex = calls.filter(item => item.host === 'api.openalex.org');
@@ -343,7 +341,7 @@ describe('mounted paper search', { concurrency: false }, () => {
       assert.equal(openAlex[0].path, '/works');
       assert.equal(openAlex[0].search, QUERY);
       assert.equal(openAlex[0].filter.includes('S4306400194'), true);
-      assert.equal(openAlex[0].filter.includes('cc-by'), true);
+      assert.equal(openAlex[0].filter.includes('cc-by'), false, 'outside the booth the search is not limited to CC licenses');
       assert.equal(openAlex[0].apiKey, null);
       assert.equal(openAlex[0].href.includes('api_key'), false);
       assert.equal(openAlex[0].href.includes('mailto'), false);
@@ -352,9 +350,32 @@ describe('mounted paper search', { concurrency: false }, () => {
       assert.equal(openAlex[0].authorization, null);
       assert.equal(openAlex[0].ua, USER_AGENT);
       assert.equal(openAlex[0].ua.includes('@'), false);
-      assert.equal(calls.some(item => item.host === 'oaipmh.arxiv.org'), true);
+      assert.equal(calls.some(item => item.host === 'oaipmh.arxiv.org'), false);
       assert.equal(calls.some(item => item.host === 'export.arxiv.org'), false);
       assert.equal(calls.some(item => item.host === 'arxiv.org'), false);
+    });
+  });
+
+  test('with no bearer an open non-booth Worker searches past page 5 and opens a PDF without a license check', async () => {
+    await withApp({ PAPER_SEARCH_ENABLED: 'true' }, async ({ call, calls }) => {
+      const found = await call('GET', `/v1/papers/search?q=${QUERY}&page=6`);
+      assert.equal(found.status, 200, found.text);
+      assert.equal(found.headers.get('access-control-allow-origin'), ORIGIN);
+      assert.equal(found.body.page, 6);
+      assert.deepEqual(found.body.results.map(item => item.id), [SEARCH_ID]);
+      calls.length = 0;
+      const opened = await call('GET', `/v1/papers/pdf?id=${SEARCH_ID}`);
+      assert.equal(opened.status, 200, opened.text);
+      assert.equal(opened.headers.get('content-type'), 'application/pdf');
+      assert.equal(opened.headers.get('x-falsify-paper-license'), null);
+      assert.equal(opened.text.startsWith('%PDF-'), true);
+      assert.deepEqual(calls.map(item => item.host), ['arxiv.org']);
+      assert.equal(calls[0].authorization, null);
+    });
+    await withApp({ PAPER_SEARCH_ENABLED: 'true', BOOTH_ENABLED: 'true' }, async ({ call, calls }) => {
+      const denied = await call('GET', `/v1/papers/search?q=${QUERY}`);
+      assert.equal(denied.status, 401);
+      assert.equal(calls.length, 0);
     });
   });
 
@@ -396,7 +417,7 @@ describe('mounted paper search', { concurrency: false }, () => {
   });
 
   test('a non-CC PDF id is 403 license_not_allowed and never fetches arxiv.org', async () => {
-    await withApp({ PAPER_SEARCH_ENABLED: 'true' }, async ({ call, calls }) => {
+    await withApp({ PAPER_SEARCH_ENABLED: 'true', BOOTH_ENABLED: 'true' }, async ({ call, calls }) => {
       const token = await mintGuest(call);
       const denied = await call('GET', `/v1/papers/pdf?id=${PDF_ID}`, { token });
       assert.equal(denied.status, 403, denied.text);
@@ -414,7 +435,7 @@ describe('mounted paper search', { concurrency: false }, () => {
   });
 
   test('an allowed PDF exposes X-Falsify-Paper-License without exposing Content-Disposition', async () => {
-    await withApp({ PAPER_SEARCH_ENABLED: 'true' }, async ({ call }) => {
+    await withApp({ PAPER_SEARCH_ENABLED: 'true', BOOTH_ENABLED: 'true' }, async ({ call }) => {
       const token = await mintGuest(call);
       const opened = await call('GET', `/v1/papers/pdf?id=${SEARCH_ID}`, { token });
       assert.equal(opened.status, 200, opened.text);

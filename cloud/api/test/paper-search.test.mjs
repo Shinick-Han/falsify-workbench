@@ -203,17 +203,29 @@ function assertUpstreamIdentity(calls) {
   }
 }
 
+// License checks, the five-page cap and the 401 for an unsigned caller belong to the booth deployment,
+// so booth is the default here. A test that sets BOOTH_ENABLED itself drives the PDF size probe;
+// for the others the probe is answered here and stays out of their upstream call lists.
+function answerSizeProbe(fetchImpl) {
+  return async (url, init = {}) => {
+    const probe = new Headers(init.headers || {}).has('range') && new URL(String(url)).hostname === 'arxiv.org';
+    return probe ? rangeOk() : fetchImpl(url, init);
+  };
+}
+
 async function send(options) {
   const url = new URL(`https://booth.test${options.pathname}${options.query ? `?${options.query}` : ''}`);
   const headers = new Headers();
   if (options.token) headers.set('Authorization', `Bearer ${options.token}`);
   const request = new Request(url, { method: options.method || 'GET', headers });
+  const ownMode = options.env !== undefined && 'BOOTH_ENABLED' in options.env;
+  const fetchImpl = options.fetchImpl || (async () => { throw new Error('unexpected fetch'); });
   return handlePaperSearchRequest({
     request,
-    env: baseEnv(options.env),
+    env: baseEnv(ownMode ? options.env : { BOOTH_ENABLED: 'true', ...options.env }),
     url,
     match: options.match === undefined ? matchPaperSearch(url.pathname) : options.match,
-    fetchImpl: options.fetchImpl || (async () => { throw new Error('unexpected fetch'); }),
+    fetchImpl: ownMode ? fetchImpl : answerSizeProbe(fetchImpl),
     cache: options.cache,
     deps: options.deps,
   });
@@ -1256,7 +1268,8 @@ test('event search pre-probes PDFs via Range against min(booth maxPdfBytes, owne
   assert.deepEqual(guestBody.results.map(item => item.id), ['2503.80005', '2503.80007']);
   assert.equal(probedCalls.length, 0, 'all definitive Range and HEAD sizes are reused from cache');
 
-  // Non-event deployment (BOOTH_ENABLED unset) skips PDF range probing and has its own cap=none search cache key.
+  // Non-event deployment (BOOTH_ENABLED unset) skips the license check and PDF range probing, lists every
+  // arXiv candidate including the OAI-denied one, and has its own cap=none search cache key.
   probedCalls.length = 0;
   const nonEvent = await send({
     pathname: '/v1/papers/search',
@@ -1269,7 +1282,10 @@ test('event search pre-probes PDFs via Range against min(booth maxPdfBytes, owne
   });
   assert.equal(nonEvent.status, 200);
   assert.equal(probedCalls.length, 0);
-  assert.equal((await nonEvent.json()).results.length, 7);
+  const nonEventResults = (await nonEvent.json()).results;
+  assert.equal(nonEventResults.length, 8);
+  assert.equal(nonEventResults.some(item => item.id === '2503.80006'), true);
+  assert.equal(nonEventResults.some(item => 'license' in item || 'licenseVerified' in item), false);
 
   // Unresolved size (chunked 200 + HEAD without Content-Length), 503, and gzip are hidden with no-store (uncached).
   const transientCache = memoryCache();
@@ -1458,7 +1474,7 @@ test('search populates the shared license cache for PDF opens and ignores stale 
   const cache = memoryCache();
   const deps = testDeps().deps;
   await cache.put(
-    new Request('https://cache.falsify.local/papers/search?v=4&q=shared-cache&page=1&cap=none', { method: 'GET' }),
+    new Request('https://cache.falsify.local/papers/search?v=5&q=shared-cache&page=1&cap=20971520', { method: 'GET' }),
     new Response(JSON.stringify({
       source: 'arxiv',
       page: 1,
@@ -1642,6 +1658,8 @@ test('transient OAI failures exclude unverified papers, skip search cache, fail 
   const warm = memoryCache();
   await warm.put(new Request('https://cache.falsify.local/papers/license?id=2503.60008'),
     Response.json({ kind: 'allow', id: 'cc-by-4.0', url: 'https://creativecommons.org/licenses/by/4.0/' }));
+  await warm.put(new Request('https://cache.falsify.local/papers/pdf-probe?id=2503.60008'),
+    Response.json({ kind: 'ok', sizeBytes: 730780 }));
   const cachedPaper = await send({
     pathname: '/v1/papers/search', query: 'q=oai-breaker', token: SESSION,
     deps: testDeps().deps, cache: warm, fetchImpl: breakerRoutes.fetchImpl,
@@ -1649,4 +1667,108 @@ test('transient OAI failures exclude unverified papers, skip search cache, fail 
   assert.equal(cachedPaper.status, 200);
   assert.deepEqual((await cachedPaper.json()).results.map(paper => paper.id), ['2503.60008']);
   assert.equal(waveOaiCalls, 10, 'later cached papers need no additional network request');
+});
+
+// ---- open, non-booth deployment: no session, any arXiv paper, natural paging ----------------
+
+const OPEN_ENV = { BOOTH_ENABLED: 'false', AI_OPEN_ACCESS: 'true' };
+
+test('an open non-booth deployment searches without a bearer, lists non-CC papers and pages past 5', async () => {
+  const tracked = testDeps();
+  const routed = routes({
+    'api.openalex.org': () => jsonResponse(200, openAlexBody({
+      count: 1000,
+      results: [
+        openAlexWork({ title: 'Non CC Paper', license: 'other-oa', pdf: 'https://arxiv.org/pdf/2503.70001' }),
+        openAlexWork({ title: 'CC Paper', license: 'cc-by', pdf: 'https://arxiv.org/pdf/2503.70002' }),
+      ],
+    })),
+  });
+  const cache = memoryCache();
+  const response = await send({
+    pathname: '/v1/papers/search',
+    query: 'q=open&page=6',
+    env: OPEN_ENV,
+    deps: tracked.deps,
+    cache,
+    fetchImpl: routed.fetchImpl,
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.page, 6);
+  assert.equal(body.hasMore, true);
+  assert.deepEqual(body.results.map(item => item.id), ['2503.70001', '2503.70002']);
+  assert.deepEqual(body.results[0], {
+    source: 'arxiv',
+    id: '2503.70001',
+    title: 'Non CC Paper',
+    authors: ['Ada Example', 'Bo Example'],
+    year: 2024,
+    abstract: 'Synthetic booth abstract',
+    landingUrl: 'https://arxiv.org/abs/2503.70001',
+  });
+  assert.deepEqual(routed.calls.map(call => call.host), ['api.openalex.org']);
+  const upstream = new URL(routed.calls[0].href);
+  assert.equal(upstream.searchParams.get('filter'), 'best_oa_location.source.id:S4306400194');
+  assert.equal(upstream.searchParams.get('page'), '6');
+  assert.equal(tracked.authCalls(), 0);
+  assert.equal(tracked.rateCalls.length, 2);
+  assert.equal(tracked.rateCalls[0].bucket.startsWith('paper-search:ip:'), true);
+  assert.equal(tracked.rateCalls[1].bucket, 'paper-search:all');
+  assertUpstreamIdentity(routed.calls);
+
+  const again = await send({ pathname: '/v1/papers/search', query: 'q=open&page=6', env: OPEN_ENV, deps: tracked.deps, cache, fetchImpl: routed.fetchImpl });
+  assert.deepEqual(await again.json(), body);
+  assert.equal(routed.calls.length, 1, 'the unlicensed page is served from the search cache');
+
+  const tooFar = await send({ pathname: '/v1/papers/search', query: 'q=open&page=1000', env: OPEN_ENV, deps: testDeps().deps });
+  assert.equal(tooFar.status, 400);
+});
+
+test('open search is bounded per IP, and the kill switch brings the 401 back', async () => {
+  const env = { ...OPEN_ENV, PAPER_SEARCH_PER_IP_HOUR: '1' };
+  const fetchImpl = routes({ 'api.openalex.org': () => jsonResponse(200, openAlexBody({ count: 1 })) }).fetchImpl;
+  const counts = testDeps();
+  const other = { ...counts.deps, clientIp: () => '203.0.113.99' };
+  assert.equal((await send({ pathname: '/v1/papers/search', query: 'q=a', env, deps: counts.deps, fetchImpl })).status, 200);
+  assert.equal((await send({ pathname: '/v1/papers/search', query: 'q=b', env, deps: counts.deps, fetchImpl })).status, 429);
+  assert.equal((await send({ pathname: '/v1/papers/search', query: 'q=c', env, deps: other, fetchImpl })).status, 200, 'another IP has its own bucket');
+
+  const closed = await send({ pathname: '/v1/papers/search', query: 'q=a', env: { BOOTH_ENABLED: 'false' }, deps: testDeps().deps });
+  assert.equal(closed.status, 401);
+});
+
+test('an open non-booth deployment opens a non-CC PDF without an OAI call, and the booth never reuses those bytes', async () => {
+  clearPdfMemoForTests();
+  const pdf = pdfBytes(60);
+  const tracked = testDeps();
+  const routed = routes({
+    'oaipmh.arxiv.org': () => new Response(oaiXml(ARXIV_NONEXCLUSIVE), { status: 200, headers: { 'Content-Type': 'text/xml' } }),
+    'arxiv.org': target => (target.pathname === '/pdf/2503.70009'
+      ? new Response('gone', { status: 404 })
+      : new Response(pdf, { status: 200, headers: { 'Content-Type': 'application/pdf' } })),
+  });
+  const cache = memoryCache();
+  const opened = await send({ pathname: '/v1/papers/pdf', query: 'id=2503.70001', env: OPEN_ENV, deps: tracked.deps, cache, fetchImpl: routed.fetchImpl });
+  assert.equal(opened.status, 200);
+  assert.equal(opened.headers.get('content-type'), 'application/pdf');
+  assert.equal(opened.headers.get('x-falsify-paper-license'), null);
+  assert.deepEqual(new Uint8Array(await opened.arrayBuffer()), pdf);
+  assert.deepEqual(routed.calls.map(call => call.host), ['arxiv.org']);
+  assert.equal(tracked.rateCalls.length, 2);
+  assert.equal(tracked.rateCalls[0].bucket.startsWith('paper-pdf:ip:'), true);
+  assert.equal(tracked.rateCalls[1].bucket, 'paper-search:all');
+
+  const repeat = await send({ pathname: '/v1/papers/pdf', query: 'id=2503.70001', env: OPEN_ENV, deps: tracked.deps, cache, fetchImpl: routed.fetchImpl });
+  assert.equal(repeat.status, 200);
+  assert.equal(routed.calls.length, 1, 'a repeated open is served from the cache');
+
+  const booth = await send({ pathname: '/v1/papers/pdf', query: 'id=2503.70001', token: SESSION, deps: testDeps().deps, cache, fetchImpl: routed.fetchImpl });
+  assert.equal(booth.status, 403);
+  assert.equal((await errorOf(booth)).code, 'license_not_allowed');
+
+  const missing = await send({ pathname: '/v1/papers/pdf', query: 'id=2503.70009', env: OPEN_ENV, deps: testDeps().deps, fetchImpl: routed.fetchImpl });
+  assert.equal(missing.status, 404);
+  assert.equal((await errorOf(missing)).code, 'not_found');
+  clearPdfMemoForTests();
 });

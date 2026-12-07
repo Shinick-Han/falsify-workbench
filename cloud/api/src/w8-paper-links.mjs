@@ -3,7 +3,7 @@
 // store at W8_PDF_STORE_BASE/objects/{sha} with X-Falsify-Store-Token and X-Falsify-Owner from auth.
 // GET/HEAD publicly proxy /links/{token}.pdf with a neutral inline filename, no-store, and noindex.
 // DELETE requires auth matching the link owner. Disabled (404) when store env vars are unconfigured.
-import { AiError, resolveAiOwner, sha256Hex } from './ai-identity.mjs';
+import { AiError, PUBLIC_OWNER_ID, ownerRateKey, resolveAiOwner, sha256Hex } from './ai-identity.mjs';
 import { SESSION_HEADER } from './confluence.mjs';
 
 const MAX_PDF_BYTES = 32 * 1024 * 1024;
@@ -301,12 +301,13 @@ function linkLimits(env, ownerId) {
     positiveInt(env?.AI_GUEST_UPLOADS_PER_HOUR, 300),
   );
   const deleteLimit = Math.max(ownerLimit * 2, 20);
-  return { guest, ownerLimit, guestGlobalLimit, deleteLimit };
+  // pub:open keeps the signed per-hour limit on its IP key and shares the guest global cap.
+  return { guest: guest || ownerId === PUBLIC_OWNER_ID, ownerLimit, guestGlobalLimit, deleteLimit };
 }
 
 async function claimUploadSlots(db, deps, env, ownerId) {
   const limits = linkLimits(env, ownerId);
-  const ownerBucket = await bucketKey(OWNER_UPLOAD_PREFIX, ownerId);
+  const ownerBucket = await bucketKey(OWNER_UPLOAD_PREFIX, ownerRateKey(ownerId, deps));
   const ownerSlot = await deps.rateLimit(db, ownerBucket, limits.ownerLimit);
   if (!limits.guest) return { ownerBucket, ownerSlot, globalSlot: null };
   try {
@@ -596,7 +597,7 @@ async function handleReadLink(ctx, config) {
 async function handleDeleteTarget(ctx, config, owner, targetPath) {
   const db = ctx.deps.getDb();
   const limits = linkLimits(ctx.env, owner.ownerId);
-  const bucket = await bucketKey(OWNER_DELETE_PREFIX, owner.ownerId);
+  const bucket = await bucketKey(OWNER_DELETE_PREFIX, ownerRateKey(owner.ownerId, ctx.deps));
   const slot = await ctx.deps.rateLimit(db, bucket, limits.deleteLimit);
 
   const fetchImpl = resolveStoreFetch(ctx);
