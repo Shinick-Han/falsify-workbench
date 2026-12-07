@@ -175,6 +175,53 @@ class ClaudeVisualTests(unittest.TestCase):
             self.assertEqual(wrap_res['visualObservations'][0]['id'], 'w1')
 
 
+class TableStoreDouble:
+    def __init__(self, item, file_hash='ab' * 32):
+        self.item, self.file_hash = item, file_hash
+
+    def status(self, paper_id):
+        return {'paperId': paper_id, 'fileHash': self.file_hash}
+
+    def read_item(self, paper_id, item_id):
+        return json.loads(json.dumps(self.item))
+
+
+def reread_table(rows=30, cols=8):
+    head = ['Model', 'Accuracy (%)', 'Precision (%)', 'Recall (%)', 'Specificity (%)', 'NPV (%)', 'AUROC', 'F1-Score (%)'][:cols]
+    cells = [{'row': r, 'column': c, 'rowSpan': 1, 'columnSpan': 1,
+              'text': head[c] if r == 0 else f'{r}.{c}', 'bbox': [72.5 + c * 60, 100.25 + r * 12, 130.5 + c * 60, 111.75 + r * 12],
+              'header': None} for r in range(rows) for c in range(cols)]
+    return head, {'id': 't-late', 'type': 'table', 'pageIndex': 6, 'bbox': [72.5, 100.25, 550.5, 471.75],
+                  'caption': 'Table 5. Late results', 'table': {'rows': rows, 'columns': cols, 'cells': cells}}
+
+
+class RereadTableTrimTests(unittest.TestCase):
+    def test_reread_cells_drop_bbox_and_default_spans_but_keep_item_bbox(self):
+        head, item = reread_table(rows=3)
+        records = bsr.format_reread_items('p', 'ab' * 32, ['t-late'], store=TableStoreDouble(item))
+        self.assertEqual(records[0]['bbox'], item['bbox'])
+        self.assertEqual(records[0]['table']['cells'][0], {'row': 0, 'column': 0, 'text': 'Model', 'header': None})
+        self.assertEqual(len(records[0]['table']['cells']), 24)
+
+    def test_tight_budget_trims_body_cells_and_keeps_header_row(self):
+        head, item = reread_table()
+        records = bsr.format_reread_items('p', 'ab' * 32, ['t-late'], store=TableStoreDouble(item), max_chars=1500)
+        self.assertLessEqual(len(json.dumps(records, ensure_ascii=False)), 1500)
+        table = records[0]['table']
+        self.assertTrue(table['cellsTruncated'])
+        self.assertEqual([c['text'] for c in table['cells'][:8]], head)
+        self.assertGreater(len(table['cells']), 8)
+        self.assertLess(len(table['cells']), 240)
+
+    def test_minimal_fallback_keeps_headers(self):
+        head, item = reread_table()
+        expected = {'itemId': 't-late', 'type': 'table', 'pageIndex': 6, 'bbox': item['bbox'],
+                    'caption': 'Table 5. Late results', 'headers': head}
+        budget = len(json.dumps([expected], ensure_ascii=False))
+        records = bsr.format_reread_items('p', 'ab' * 32, ['t-late'], store=TableStoreDouble(item), max_chars=budget)
+        self.assertEqual(records, [expected])
+
+
 class AutoCropRereadTests(unittest.TestCase):
     def _prepare_store(self):
         raw = pdf_with_table_and_figures()

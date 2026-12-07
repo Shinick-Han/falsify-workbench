@@ -304,6 +304,90 @@ def _ruled_numeric_tables(page, existing):
             yield from finder.tables
 
 
+def _row_bands(cells):
+    """Vertical extent of each table row, from its single-row cells."""
+    bands = {}
+    for cell in cells:
+        if cell['rowSpan'] == 1:
+            top, bottom = bands.get(cell['row'], (cell['bbox'][1], cell['bbox'][3]))
+            bands[cell['row']] = (min(top, cell['bbox'][1]), max(bottom, cell['bbox'][3]))
+    return bands
+
+
+def _overhang_spans(page, table, spans):
+    """Narrow spans on table rows that run past the right edge, within one column step, on the table's side of the page gutter."""
+    edge = table['bbox'][2]
+    step = max((cell['bbox'][2] - cell['bbox'][0] for cell in table['cells'] if cell['columnSpan'] == 1), default=0)
+    middle = (page.rect.x0 + page.rect.x1) / 2
+    bands = _row_bands(table['cells'])
+    found = []
+    for span in spans:
+        x0, y0, x1, y1 = span['bbox']
+        row = next((r for r, (top, bottom) in bands.items() if top <= (y0 + y1) / 2 <= bottom), None)
+        gutter = edge <= middle < x0
+        if row is not None and x1 > edge + 1 and x0 <= edge + step and x1 - x0 <= step and not gutter:
+            found.append((row, span))
+    return found
+
+
+def _forms_column(found):
+    """Two or more table rows whose spans share one x-interval: a column, not scattered words."""
+    boxes = [span['bbox'] for _row, span in found]
+    return len({row for row, _span in found}) >= 2 and max(b[0] for b in boxes) < min(b[2] for b in boxes)
+
+
+def _runs_past_table(table, column, spans):
+    """Margin line numbers run on above and below the table; a dropped table column stops with it."""
+    left, right = max(span['bbox'][0] for _row, span in column), min(span['bbox'][2] for _row, span in column)
+    width = max(span['bbox'][2] for _row, span in column) - min(span['bbox'][0] for _row, span in column)
+    top, bottom = table['bbox'][1], table['bbox'][3]
+    reach = 2 * (bottom - top) / table['rows']
+    for span in spans:
+        x0, y0, x1, y1 = span['bbox']
+        beside = top - reach <= (y0 + y1) / 2 < top or bottom < (y0 + y1) / 2 <= bottom + reach
+        if beside and x0 < right and left < x1 and x1 - x0 <= width:
+            return True
+    return False
+
+
+def _append_column(table, found):
+    edge, right = table['bbox'][2], round(max(span['bbox'][2] for _row, span in found), 3)
+    headers = {cell['row']: cell['header'] for cell in table['cells']}
+    ordered = sorted(found, key=lambda item: (item[1]['bbox'][1], item[1]['bbox'][0]))
+    for row, (top, bottom) in sorted(_row_bands(table['cells']).items()):
+        text = ' '.join(span['text'].strip() for r, span in ordered if r == row)
+        table['cells'].append({'row': row, 'column': table['columns'], 'rowSpan': 1, 'columnSpan': 1,
+            'text': text, 'bbox': [edge, round(top, 3), right, round(bottom, 3)], 'header': headers.get(row)})
+    table['cells'].sort(key=lambda cell: (cell['row'], cell['column']))
+    table['columns'] += 1
+    table['bbox'][2] = right
+
+
+def _complete_clipped_cells(page, table, found):
+    """Widen the rightmost cells to the overhanging text and re-read the rows it cut."""
+    edge, right = table['bbox'][2], round(max(span['bbox'][2] for _row, span in found), 3)
+    rows = {row for row, _span in found}
+    for cell in table['cells']:
+        if cell['bbox'][2] >= edge - EDGE_TOLERANCE:
+            cell['bbox'][2] = right
+            if cell['row'] in rows:
+                cell['text'] = page.get_textbox(pymupdf.Rect(cell['bbox'])).strip()
+    table['bbox'][2] = right
+
+
+def _recover_right_edge(page, table, spans):
+    """Rules that stop short of the last column drop it or clip its text; take back what the page text shows."""
+    found = _overhang_spans(page, table, spans or ())
+    edge = table['bbox'][2]
+    outside = [(row, span) for row, span in found if span['bbox'][0] >= edge - 2]
+    clipped = [(row, span) for row, span in found if span['bbox'][0] < edge + 6]
+    if _forms_column(outside) and not _runs_past_table(table, outside, spans):
+        _append_column(table, outside)
+    elif clipped:
+        _complete_clipped_cells(page, table, clipped)
+    return table
+
+
 def _collect_tables(page, spans=None):
     found = _find_tables(page)
     tables, failed = [], False
@@ -317,14 +401,14 @@ def _collect_tables(page, spans=None):
             failed = True
             continue
         if payload:
-            tables.append(payload)
+            tables.append(_recover_right_edge(page, payload, spans))
     try:
         for table in _ruled_numeric_tables(page, tables):
             if len(tables) >= MAX_TABLES_PER_PAGE:
                 return tables, True
             payload = _table_from_engine(table, spans=spans)
             if payload:
-                tables.append(payload)
+                tables.append(_recover_right_edge(page, payload, spans))
     except (RuntimeError, ValueError):
         failed = True
     return tables, failed

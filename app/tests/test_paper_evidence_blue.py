@@ -1,4 +1,5 @@
 """BLUE prepared-context helper against an injected evidence store. No model call."""
+import json
 import sys
 import types
 import unittest
@@ -23,6 +24,23 @@ def table(item_id, cells, caption="Table 1"):
 def figure(item_id="fig-1", caption="Figure 1. Group illustration"):
     return {"id": item_id, "type": "figure", "pageIndex": 0, "bbox": [5, 6, 7, 8], "caption": caption,
             "provenance": "pymupdf-image"}
+
+
+RESULT_HEAD = ["Model", "Accuracy (%)", "Precision (%)", "Recall (%)", "Specificity (%)", "NPV (%)", "AUROC (95% CI)", "F1-Score (%)"]
+
+
+def result_table(item_id, n_rows, n_cols, page_index, caption):
+    """Engine-shaped table: real-looking cell bboxes, header row 0, numeric body."""
+    cells = []
+    for r in range(n_rows):
+        for c in range(n_cols):
+            text = RESULT_HEAD[c] if r == 0 else (f"Arm {r}" if c == 0 else f"{60 + (r * 7 + c * 3) % 39}.{(r + c) % 10}")
+            cells.append({"row": r, "column": c, "rowSpan": 1, "columnSpan": 1, "text": text,
+                          "bbox": [72.125 + c * 61.5, 101.375 + r * 13.25, 131.625 + c * 61.5, 113.875 + r * 13.25],
+                          "header": r == 0})
+    return {"id": item_id, "type": "table", "pageIndex": page_index, "bbox": [72.125, 101.375, 564.125, 450.875],
+            "caption": caption, "provenance": "pymupdf-find-tables",
+            "table": {"rows": n_rows, "columns": n_cols, "cells": cells}}
 
 
 class EvidenceDouble:
@@ -257,6 +275,49 @@ class ContextTests(unittest.TestCase):
         self.assertIn("digitizedChart:", text)
         self.assertIn('"source":"pdf-text"', text)
         self.assertIn('"origin":"digitized"', text)
+
+    def test_eight_result_tables_and_figures_fit_the_default_budget(self):
+        shapes = [(6, 6), (8, 7), (10, 8), (12, 6), (15, 7), (18, 8), (20, 7), (25, 8)]
+        tables = [result_table(f"t{i}", rows, cols, i, f"Table {i + 1}. Results {i + 1}") for i, (rows, cols) in enumerate(shapes)]
+        figures = [dict(figure(f"f{i}", f"Figure {i + 1}. Panel {i + 1}"), pageIndex=i % 9) for i in range(23)]
+        store = EvidenceDouble(tables + figures, page_count=9)
+        result = blue.context_for_review(store.paper_id, store.file_hash, store=store)
+        text, coverage = self.consistent(result, 24000)
+        self.assertEqual(coverage["omittedIds"], [])
+        self.assertEqual(coverage["included"], {"tables": 8, "figures": 23})
+        for (rows, cols), item in zip(shapes, tables):
+            self.assertIn('r0 {"header":true,"cells":' + json.dumps(RESULT_HEAD[:cols], ensure_ascii=False, separators=(",", ":")) + "}", text)
+            last = [cell["text"] for cell in item["table"]["cells"] if cell["row"] == rows - 1]
+            self.assertIn(f'r{rows - 1} {{"header":false,"cells":' + json.dumps(last, separators=(",", ":")) + "}", text)
+        self.assertNotIn("113.875", text)
+        self.assertIn('"bbox":[72.125,101.375,564.125,450.875]', text)
+
+    def test_mixed_rows_keep_one_compact_line_per_cell(self):
+        items = [table("mixed", [
+            {"row": 0, "column": 0, "rowSpan": 1, "columnSpan": 2, "text": "Group", "bbox": [1, 2, 3, 4], "header": True},
+            cell("A", header=False, row=1, column=0), cell("1", header=False, row=1, column=1),
+            {**cell("2*", header=False, row=2, column=0), "richText": "2^a"}, cell("3", header=False, row=2, column=1),
+        ])]
+        store = EvidenceDouble(items)
+        text = blue.context_for_review(store.paper_id, store.file_hash, store=store)["text"]
+        self.assertIn('cell {"row":0,"column":0,"columnSpan":2,"text":"Group","header":true}', text)
+        self.assertIn('r1 {"header":false,"cells":["A","1"]}', text)
+        self.assertIn('cell {"row":2,"column":0,"text":"2*","header":false,"richText":"2^a"}', text)
+        self.assertIn('cell {"row":2,"column":1,"text":"3","header":false}', text)
+
+    def test_omitted_table_footer_names_all_eight_headers(self):
+        store = EvidenceDouble([table("kept", [cell("KEPT_CELL")]), result_table("late", 25, 8, 3, "Table 4. Late results")],
+                               limitations=["short-limit"])
+        found = None
+        for budget in range(1500, 8000, 100):
+            result = blue.context_for_review(store.paper_id, store.file_hash, store=store, max_chars=budget)
+            self.consistent(result, budget)
+            if result["coverage"]["omittedIds"] == ["late"] and "Omitted scientific items" in result["text"]:
+                found = result
+                break
+        self.assertIsNotNone(found)
+        line = next(line for line in found["text"].splitlines() if line.startswith('- id="late"'))
+        self.assertIn("headers=" + json.dumps(" | ".join(RESULT_HEAD)), line)
 
     def test_context_for_review_appends_bounded_stat_audit_footer(self):
         t = table("table-1", [

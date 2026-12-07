@@ -59,6 +59,27 @@ def page_rect(data, index=0):
         doc.close()
 
 
+BOOKTABS_HEAD = ('Model', 'Acc (%)', 'Prec (%)', 'Rec (%)', 'AUC', 'Spec (%)', 'NPV (%)', 'F1-Score (%)')
+BOOKTABS_ROWS = (('Base', '81.2', '79.4', '80.1', '0.88', '82.0', '83.1', '79.7'),
+                 ('Ours', '86.5', '85.0', '84.2', '0.92', '86.1', '87.3', '84.6'),
+                 ('Ablate', '83.0', '81.8', '82.3', '0.90', '84.4', '85.2', '82.0'))
+
+
+def booktabs_pdf(rule_right):
+    """Eight-column three-rule table whose last column starts at x=450; the rules end at rule_right."""
+    document = pymupdf.open()
+    page = document.new_page(width=612, height=792)
+    for y in (60, 80, 140):
+        page.draw_line((55, y), (rule_right, y))
+    for y, values in zip((74, 96, 114, 132), (BOOKTABS_HEAD, *BOOKTABS_ROWS)):
+        for x, value in zip((60, 110, 160, 210, 260, 310, 365, 450), values):
+            page.insert_text((x, y), value, fontsize=8)
+    page.insert_text((55, 156), 'Table 2: Classification results.', fontsize=9)
+    pdf = document.tobytes()
+    document.close()
+    return pdf
+
+
 class Clock:
     def __init__(self):
         self.t = 1_000_000.0
@@ -150,6 +171,74 @@ class EvidenceStoreTests(unittest.TestCase):
         cells = store.read_item(paper['paperId'], items[0]['id'])['table']['cells']
         self.assertEqual([c['text'] for c in cells if c['row'] == 0][1:], list(headings))
         self.assertEqual([c['text'] for c in cells if c['row'] == 1], ['Ragas', '0.65', '0.48', '0.70'])
+
+    def booktabs_table(self, pdf):
+        store = pe.EvidenceStore()
+        paper = store.prepare(pdf, sha(pdf))
+        items = store.list_items(paper['paperId'], kind='table')['items']
+        self.assertEqual(len(items), 1)
+        return store.read_item(paper['paperId'], items[0]['id'])
+
+    def test_rules_short_of_the_last_column_keep_the_eighth_column(self):
+        body = self.booktabs_table(booktabs_pdf(440))
+        table = body['table']
+        self.assertEqual(table['columns'], 8)
+        rows = [[c['text'] for c in table['cells'] if c['row'] == r] for r in range(table['rows'])]
+        self.assertEqual(rows, [list(BOOKTABS_HEAD), *map(list, BOOKTABS_ROWS)])
+        self.assertGreater(body['bbox'][2], 490)
+
+    def test_rule_ending_mid_header_keeps_the_whole_last_header(self):
+        body = self.booktabs_table(booktabs_pdf(470))
+        table = body['table']
+        self.assertEqual(table['columns'], 8)
+        self.assertEqual([c['text'] for c in table['cells'] if c['row'] == 0], list(BOOKTABS_HEAD))
+        self.assertEqual([c['text'] for c in table['cells'] if c['row'] == 1], list(BOOKTABS_ROWS[0]))
+        self.assertGreater(body['bbox'][2], 490)
+
+    def test_neighbouring_column_short_lines_stay_out_of_the_left_table(self):
+        document = pymupdf.open()
+        page = document.new_page()
+        for y in (60, 91, 167):
+            page.draw_line((55, y), (272, y))
+        for x, heading in zip((131, 172, 222), ('Faith.', 'Ans. Rel.', 'Cont. Rel.')):
+            page.insert_text((x, 80), heading, fontsize=9)
+        for y, values in ((111, ('Ragas', '0.65', '0.48', '0.70')), (138, ('GPT Score', '0.72', '0.52', '0.63'))):
+            for x, value in zip((61, 136, 181, 237), values):
+                page.insert_text((x, y), value, fontsize=10)
+        for y, value in ((80, 'Split'), (111, 'Dev'), (138, 'Test')):
+            page.insert_text((310, y), value, fontsize=10)
+        pdf = document.tobytes()
+        document.close()
+
+        store = pe.EvidenceStore()
+        paper = store.prepare(pdf, sha(pdf))
+        items = store.list_items(paper['paperId'], kind='table')['items']
+        self.assertEqual(len(items), 1)
+        body = store.read_item(paper['paperId'], items[0]['id'])
+        self.assertEqual(body['table']['columns'], 4)
+        self.assertLess(body['bbox'][2], 300)
+        texts = [c['text'] for c in body['table']['cells']]
+        for word in ('Split', 'Dev', 'Test'):
+            self.assertNotIn(word, ' '.join(texts))
+
+    def test_margin_line_numbers_are_not_a_dropped_column(self):
+        document = pymupdf.open()
+        page = document.new_page(width=595, height=842)
+        for y in (200, 220, 280):
+            page.draw_line((320, y), (525, y))
+        for y, values in zip((214, 236, 254, 272), (('Model', 'Acc', 'F1', 'AUC'), ('Base', '81.2', '79.7', '0.88'),
+                                                    ('Ours', '86.5', '84.6', '0.92'), ('Abl', '83.0', '82.0', '0.90'))):
+            for x, value in zip((325, 380, 430, 480), values):
+                page.insert_text((x, y), value, fontsize=8)
+        for n, y in enumerate(range(60, 800, 12)):
+            page.insert_text((545, y), f'{n:03d}', fontsize=6)
+        pdf = document.tobytes()
+        document.close()
+
+        body = self.booktabs_table(pdf)
+        self.assertEqual(body['table']['columns'], 4)
+        self.assertEqual([c['text'] for c in body['table']['cells'] if c['row'] == 0], ['Model', 'Acc', 'F1', 'AUC'])
+        self.assertLess(body['bbox'][2], 530)
 
     def test_repeat_same_hash_reuses_and_other_hash_is_new(self):
         first = self.prepare()
