@@ -315,6 +315,19 @@ test('static hygiene, regenerated workbench.html, attachments section, and local
   assert.match(WORKBENCH_HTML_SRC, /id="w8-library-att-more"/);
   assert.match(WORKBENCH_HTML_SRC, /id="w8-library-att-retry"/);
   assert.match(WORKBENCH_HTML_SRC, /src="w8-library\.js\?v=[0-9a-f]{12}"/);
+  assert.deepEqual([...WORKBENCH_HTML_SRC.matchAll(/<script src="([\w-]+)\.js\?v=[0-9a-f]{12}" defer><\/script>/g)].map(m => m[1]), [
+    'cloud-config', 'document-import', 'document-preview', 'paper-edits', 'blue-defect-sensor-core', 'external-proposals', 'blind-pdf', 'external-red', 'paper-anchors', 'external-exchange', 'browser-pdf', 'paragraph-pdf', 'paper-workspace', 'prompt-instructions',
+    'booth-edits', 'booth', 'booth-recipe', 'booth-myai', 'booth-pageedit', 'w8-paper', 'w8-paper-links', 'w8-matcher', 'w8-blue', 'w8-csv', 'w8-red-key', 'w8-team', 'w8-paper-sync', 'w8-library', 'w8-history', 'w8-grading', 'w8-workbench'
+  ]);
+  assert.equal(WORKBENCH_HTML_SRC.match(/<script\b/g).length, 31);
+  assert.deepEqual([...WORKBENCH_HTML_SRC.matchAll(/<link rel="stylesheet" href="([\w-]+\.css)\?v=[0-9a-f]{12}">/g)].map(m => m[1]), [
+    'styles.css', 'document-red.css', 'experiment-ledger.css', 'hosted-ai.css', 'paper-workspace.css', 'external-blue-ui.css', 'blue-defect-sensor.css', 'event-theme.css', 'booth.css', 'booth-recipe.css', 'booth-myai.css', 'booth-pageedit.css', 'w8-workbench.css'
+  ]);
+  assert.equal(WORKBENCH_HTML_SRC.match(/rel="stylesheet"/g).length, 13);
+  assert.match(WORKBENCH_HTML_SRC, /connect-src 'self' https:\/\/falsify-cloud-api\.ai-gongbu\.workers\.dev https:\/\/falsify-w8-papers\.ai-gongbu\.workers\.dev https:\/\/falsify-cloud-api-staging\.ai-gongbu\.workers\.dev; /);
+  assert.doesNotMatch(WORKBENCH_HTML_SRC, /http:\/\/127\.0\.0\.1/);
+  assert.doesNotMatch(WORKBENCH_HTML_SRC, /id="(?:red-consent|hosted-ai|local-bridge)"/);
+  assert.match(WORKBENCH_HTML_SRC, /<div hidden id="w8-engine-mounts">\s*<input type="file" id="paper-file"[^>]*>\s*<section id="paper-workspace"/);
   assert.match(WORKBENCH_JS_SRC, /byId\('w8-open'\)\.addEventListener\('click',\s*\(\)\s*=>\s*fileInput\.click\(\)\)/);
   assert.match(WORKBENCH_JS_SRC, /drop\.addEventListener\('drop'/);
   assert.match(WORKBENCH_JS_SRC, /loadArxiv:\s*item\s*=>\s*search\.load\(item\)/);
