@@ -295,7 +295,6 @@
       frame.style.setProperty('--total-scale-factor',String(scale));
       frame.style.setProperty('--scale-round-x','1px');
       frame.style.setProperty('--scale-round-y','1px');
-      frame.style.setProperty('--text-scale-factor','1');
       frame.append(textWrap);
       const tl=new pdfLib.TextLayer({textContentSource:cached.content,container:textWrap,viewport});
       await tl.render();

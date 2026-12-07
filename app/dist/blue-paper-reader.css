@@ -15,7 +15,8 @@
 .blue-page-surface{position:relative;background:#fff;box-shadow:0 1px 4px rgba(17,19,21,.12)}
 .blue-paper-canvas{display:block;max-width:100%;height:auto}
 /* pdf.js TextLayer leaves span size to CSS; this layer is only measured for highlight rects, then removed. */
-.blue-page-surface .paper-text-layer span{font-size:calc(var(--text-scale-factor,1) * var(--font-height));transform:rotate(var(--rotate,0deg)) scaleX(var(--scale-x,1)) scale(var(--total-scale-factor))}
+.blue-page-surface .paper-text-layer{--min-font-size-inv:calc(1 / var(--min-font-size,1));--text-scale-factor:calc(var(--total-scale-factor,1) * var(--min-font-size,1))}
+.blue-page-surface .paper-text-layer span{font-size:calc(var(--text-scale-factor) * var(--font-height));transform:rotate(var(--rotate,0deg)) scaleX(var(--scale-x,1)) scale(var(--min-font-size-inv))}
 .blue-highlight-layer{position:absolute;inset:0;pointer-events:none}
 .blue-quote-highlight{position:absolute;background:rgba(255,204,0,.42);border-bottom:2px solid var(--blue-ink,#246388);border-radius:2px;box-sizing:border-box}
 .blue-locate-btn{margin-top:8px}

@@ -124,7 +124,18 @@ async function verifyBlueReader(page) {
   let [paper, results] = [await viewer.boundingBox(), await main.boundingBox()];
   assert.ok(paper.x + paper.width <= results.x, 'desktop shows the PDF beside the results');
   assert.ok(await noOverflow(), 'desktop split view has no horizontal overflow');
+  const highlightRatio = () => page.evaluate(() => {
+    const surface = document.querySelector('#blue-reader-stage .blue-page-surface');
+    const mark = document.querySelector('#blue-reader-stage .blue-quote-highlight');
+    return surface && mark ? mark.getBoundingClientRect().width / surface.getBoundingClientRect().width : 0;
+  });
+  const desktopRatio = await highlightRatio();
+  assert.ok(desktopRatio > 0.01 && desktopRatio < 0.9, `desktop highlight ratio stays proportional (${desktopRatio})`);
   const size = page.viewportSize();
+  await page.setViewportSize({width:1060, height:800});
+  await stageFits();
+  const tabletRatio = await highlightRatio();
+  assert.ok(Math.abs(tabletRatio - desktopRatio) / desktopRatio < 0.08, `highlight scales linearly (desktop=${desktopRatio.toFixed(4)}, 1060=${tabletRatio.toFixed(4)})`);
   await page.setViewportSize({width:390, height:844});
   await stageFits();
   [paper, results] = [await viewer.boundingBox(), await main.boundingBox()];
