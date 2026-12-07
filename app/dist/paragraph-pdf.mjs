@@ -13146,7 +13146,8 @@ async function prepare(request = {}) {
     runtimeInfo: info,
     draft: true,
     documentFlow: "compatible-groups",
-    annotationAdapter: lazyAnnotationAdapter(request.signal)
+    annotationAdapter: lazyAnnotationAdapter(request.signal),
+    limits: { ...LIMITS, maxEdits: Number.MAX_SAFE_INTEGER }
   });
   checkAbort(request.signal);
   const sha2562 = hex(pdf);

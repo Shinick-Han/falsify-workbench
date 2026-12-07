@@ -1,6 +1,6 @@
 /* Thin browser adapter to the original Falsify/BentoPDF paragraph editor.
  * AGPL-3.0-only. See paragraph-vendor/NOTICE.md for exact provenance. */
-import {canonicalParagraphText, editPdf} from './paragraph-vendor/editor.mjs';
+import {canonicalParagraphText, editPdf, LIMITS as VENDOR_LIMITS} from './paragraph-vendor/editor.mjs';
 import {loadRuntime, RUNTIME} from './paragraph-pdf-runtime.mjs';
 import {hex} from './paragraph-pdf-crypto.mjs';
 import {createAnnotationTransport} from './document-flow-annotations.mjs';
@@ -328,7 +328,8 @@ export async function prepare(request = {}) {
   // explicit AMBIGUOUS_MATCH; selection metadata never silently relocates it.
   const reconciled = await reconcileEdits(editBytes, edits, engineFactory, request.signal);
   const {pdf, report} = await editPdf({sourceBytes: editBytes, edits: reconciled.edits, reflow: true}, {engineFactory, runtimeInfo: info, draft: true,
-    documentFlow: 'compatible-groups', annotationAdapter: lazyAnnotationAdapter(request.signal)});
+    documentFlow: 'compatible-groups', annotationAdapter: lazyAnnotationAdapter(request.signal),
+    limits: {...VENDOR_LIMITS, maxEdits: Number.MAX_SAFE_INTEGER}});
   checkAbort(request.signal);
   const sha256 = hex(pdf);
   const warnings = [...(report.warnings || []), ...(report.selfCheck?.warnings || []),

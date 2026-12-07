@@ -17,7 +17,6 @@
   const SECRET=/^(file|bytes|data|token|password|authorization|secret|pdfbytes)$/i;
   const ZOOMS=[0.75,1,1.25,1.5,2];
   const sourceAlias=id=>/^(paragraph|table|layout):/.test(String(id||''));
-  const TTL=12*60*60*1000;
   const SVG='http://www.w3.org/2000/svg';
   const round=n=>Math.round(n*1000)/1000;
   const SELECTION_UNLOCATED='선택한 글의 위치를 한 곳으로 확정하지 못해 편집으로 넣지 않았습니다.';
@@ -693,9 +692,7 @@
       const request=(method,key,record)=>transaction(method==='get'?'readonly':'readwrite',(store,set)=>{
         const q=method==='put'?store.put(record,key):store[method](key);q.onsuccess=()=>set(q.result);
       });
-      blobStore={get:hash=>request('get',hash),put:(hash,record)=>request('put',hash,record),delete:hash=>request('delete',hash),
-        purgeExpired:at=>transaction('readwrite',store=>{const cursor=store.openCursor();cursor.onsuccess=()=>{const row=cursor.result;if(!row)return;if(!(row.value?.expiresAt>at))row.delete();row.continue();};}),
-        dispose(){opening?.then(db=>db.close(),()=>{});opening=null;}};
+      blobStore={get:hash=>request('get',hash),put:(hash,record)=>request('put',hash,record),delete:hash=>request('delete',hash),        dispose(){opening?.then(db=>db.close(),()=>{});opening=null;}};
       return blobStore;
     }
     const listeners=[];
@@ -1332,7 +1329,7 @@
       const key=draftKey(),box=store();
       if(!key||!box){renderChrome();return;}
       try{draftRaw=box.getItem(key)||null;}catch{draftRaw=null;}
-      if(draftRaw)setDraftStatus('이 파일의 초안이 있습니다. 복구는 직접 눌렀을 때만, 12시간 검사를 거친 뒤에 됩니다. 초안에는 편집만 있습니다.');
+      if(draftRaw)setDraftStatus('이 파일의 초안이 있습니다. 복구는 직접 눌렀을 때만 됩니다. 초안에는 편집만 있습니다.');
       else remindDraft();
       renderChrome();
     }
@@ -1340,12 +1337,12 @@
       const box=store();if(!box)return [];
       try{
         const rows=JSON.parse(box.getItem(DRAFT_INDEX)||'[]');
-        return Array.isArray(rows)?rows.filter(row=>row&&typeof row.fileHash==='string'&&row.fileHash.length===64&&typeof row.expiresAt==='number'&&row.expiresAt>now()):[];
+        return Array.isArray(rows)?rows.filter(row=>row&&typeof row.fileHash==='string'&&row.fileHash.length===64):[];
       }catch{return [];}
     }
     function writeIndex(rows){
       const box=store();if(!box)return;
-      const live=(rows||[]).filter(row=>row&&row.expiresAt>now()).map(row=>({fileHash:row.fileHash,name:sessionName(row.name),expiresAt:row.expiresAt,source:row.source===true}));
+      const live=(rows||[]).filter(Boolean).map(row=>({fileHash:row.fileHash,name:sessionName(row.name),expiresAt:row.expiresAt,source:row.source===true}));
       try{if(live.length)box.setItem(DRAFT_INDEX,JSON.stringify(live));else box.removeItem(DRAFT_INDEX);}catch{}
     }
     function remindDraft(){
@@ -2993,7 +2990,7 @@
       catch(e){setDraftStatus('초안을 저장하지 못했습니다. '+safeMessage(e),true);return;}
       writeIndex(readIndex().filter(row=>row.fileHash!==source.fileHash).concat([{fileHash:source.fileHash,name:source.name,expiresAt:envelope.expiresAt,source:sourceKept}]));
       if(ui.draftSource.checked&&!sourceKept)setDraftStatus('편집 초안은 저장했습니다. 원본 PDF는 보관하지 못했습니다. 서버로 올리지 않습니다.',true);
-      else setDraftStatus(sourceKept?'12시간 뒤 만료되는 편집 초안과 원본 PDF를 이 브라우저에만 저장했습니다. 서버로 올리지 않습니다.':'12시간 뒤 만료되는 초안을 이 브라우저에 저장했습니다. 편집만 남고 원본 PDF는 넣지 않았습니다.');
+      else setDraftStatus(sourceKept?'편집 초안과 원본 PDF를 이 브라우저에만 저장했습니다. 서버로 올리지 않습니다.':'초안을 이 브라우저에 저장했습니다. 편집만 남고 원본 PDF는 넣지 않았습니다.');
       renderChrome();
     }
     function applyResume(restored){
@@ -3134,7 +3131,7 @@
       const blobs=blobApi();if(!blobs||!hash)return null;
       try{
         const kept=await blobs.get(hash);
-        if(!kept||kept.fileHash!==hash||!(kept.expiresAt>now())||!kept.blob)return null;
+        if(!kept||kept.fileHash!==hash||!kept.blob)return null;
         return kept;
       }catch{return null;}
     }
@@ -3267,7 +3264,6 @@
     listen(ui.inlineAfter,'input',()=>{queueDraft();scheduleGeneration();});
     for(const [node,name] of [[ui.original,'download'],[ui.generate,'pencil'],[ui.team,'users'],[ui.blue,'arrow-right'],[ui.undo,'refresh-cw'],[ui.current,'download'],[ui.draftDelete,'x']])paintIcon(node,name);
     renderChrome();renderInline();renderEdits();remindDraft();
-    try{const blobs=blobApi();if(blobs?.purgeExpired)void blobs.purgeExpired(now()).catch(()=>{});}catch{}
     if(ui.file.files&&ui.file.files[0])void openFile(ui.file.files[0]);
     function pageParagraphBoxes(){
       const shown=pageText,w=shown?.paragraphWidth,h=shown?.paragraphHeight;
@@ -3329,5 +3325,5 @@
     };
     return api;
   }
-  return {create,pageIndexFromLabel,classifyProposals,anchorFromSelection,clampScale,TTL};
+  return {create,pageIndexFromLabel,classifyProposals,anchorFromSelection,clampScale};
 });

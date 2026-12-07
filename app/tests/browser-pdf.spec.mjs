@@ -1245,3 +1245,32 @@ test('output hash is the returned bytes and quality warnings still return a cand
   assert.equal(result.verification.quality.presentAfter, true);
   assert.equal((await pdfText(out))[0].includes('AFTER'), true);
 });
+
+test('25 enabled edits in one request all apply', async () => {
+  const words = Array.from({length: 25}, (_, i) => 'WORD' + String(i + 1).padStart(2, '0'));
+  const many = buildPdf(['BT /F1 12 Tf 0 0 0 rg ' + words.map((word, i) => `1 0 0 1 72 ${740 - i * 24} Tm (Line ${word} stays.) Tj`).join(' ') + ' ET\n']);
+  const result = await prepare({
+    file: fileOf(many),
+    edits: snapshot(many, words.map((word, i) => ({id: 'e' + i, pageIndex: 0, before: word, after: word.replace('WORD', 'DONE'), origin: 'human'}))),
+  });
+  assert.equal(result.verification.edits.length, 25);
+  const text = (await pdfText(await bytesOf(result.file)))[0];
+  for (const word of words) {
+    assert.equal(text.includes(word), false, word);
+    assert.equal(text.includes(word.replace('WORD', 'DONE')), true, word);
+  }
+});
+
+test('a 201-page PDF is edited on its last page', async () => {
+  const pages = Array.from({length: 201}, (_, i) => `BT /F1 12 Tf 0 0 0 rg 1 0 0 1 72 700 Tm (Page ${i + 1} keeps REPLACE here.) Tj ET\n`);
+  const big = buildPdf(pages);
+  const result = await prepare({
+    file: fileOf(big),
+    edits: snapshot(big, [{id: 'last', pageIndex: 200, before: 'REPLACE', after: 'AFTER', origin: 'human'}]),
+  });
+  assert.equal(result.pageMap.length, 201);
+  const text = await pdfText(await bytesOf(result.file));
+  assert.equal(text.length, 201);
+  assert.equal(text[200].includes('AFTER'), true);
+  assert.equal(text[199].includes('REPLACE'), true);
+});
