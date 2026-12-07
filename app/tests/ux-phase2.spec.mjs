@@ -137,9 +137,22 @@ test('BLUE PDF reader resolves page hints, finds quotes across pages, and highli
   assert.equal(await opening,true);
   assert.equal(reader.getState().page,2);
   assert.equal(review.dataset.blueLayout,'split');
-  assert.equal(viewer.scrolled,undefined,'a matched quote scrolls to its highlight, not the viewer');
+  assert.equal(viewer.scrolled,undefined,'split mode scrolls only inside the viewer, never the window');
   assert.equal(await reader.locate({quote:'text that appears on no page at all'}),false);
-  assert.equal(viewer.scrolled,true,'an unmatched quote still brings the viewer into view');
+  assert.equal(viewer.scrolled,undefined,'split mode keeps the window still when the quote is missing');
+  assert.equal(reader.getState().page,2,'a missing quote stays on the current page');
+  const highlightBar=doc2.getElementById('blue-highlight-bar'),highlightText=doc2.getElementById('blue-highlight-text');
+  assert.equal(highlightBar.hidden,false);
+  assert.equal(highlightText.textContent,'원문에서 해당 문구를 찾지 못했습니다.');
+  // Narrow screens stack the viewer: a new PDF opens collapsed with a fresh banner; 원문에서 보기 expands it and scrolls to it.
+  ctx.matchMedia=()=>({matches:true});
+  assert.equal(await reader.openFile({...file,name:'revised.pdf'}),true);
+  assert.equal(highlightBar.hidden,true,'opening a new PDF clears the previous banner');
+  assert.equal(highlightText.textContent,'');
+  assert.equal(viewer.dataset.collapsed,'true','stacked mode opens the viewer collapsed');
+  assert.equal(await reader.locate({quote:'mortality was 14.2% (p = 0.041)'}),true);
+  assert.equal(viewer.dataset.collapsed,'false','원문에서 보기 expands the viewer');
+  assert.equal(viewer.scrolled,true,'stacked mode brings the viewer into view');
   reader.clear();
   assert.equal(viewer.hidden,true);
   assert.equal(ctx.FalsifyBlueReader.getState().page,2,'index.html auto-boot instance is untouched');

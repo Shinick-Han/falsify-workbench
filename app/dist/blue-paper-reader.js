@@ -8,6 +8,7 @@
   'use strict';
 
   const ZOOMS=Object.freeze([0.75,1,1.25,1.5,2]);
+  const MAX_CANVAS_PIXELS=16777216,MAX_CANVAS_SIDE=4096;
 
   function normalizeText(raw){
     const text=String(raw||'');
@@ -94,12 +95,13 @@
     const badge=el('span','blue-reader-code','PDF');
     const title=el('h3','blue-reader-title','논문 원문 대조');
     titleBox.append(badge,title);
-    const splitBtn=el('button','button secondary blue-split-toggle','1단 위아래 보기');
-    splitBtn.id='blue-split-toggle';splitBtn.type='button';
-    head.append(titleBox,splitBtn);
+    const makeBtn=(id,label,cls='button secondary')=>{const b=el('button',cls,label);b.id=id;b.type='button';return b;};
+    const splitBtn=makeBtn('blue-split-toggle','1단 위아래 보기','button secondary blue-split-toggle');
+    const collapseBtn=makeBtn('blue-viewer-collapse','원문 접기 ▴','button secondary blue-viewer-collapse');
+    collapseBtn.setAttribute('aria-controls','blue-reader-body');
+    head.append(titleBox,splitBtn,collapseBtn);
 
     const toolbar=el('div','blue-reader-toolbar');
-    const makeBtn=(id,label,cls='button secondary')=>{const b=el('button',cls,label);b.id=id;b.type='button';return b;};
     const prevBtn=makeBtn('blue-page-prev','이전 쪽');prevBtn.disabled=true;
     const pageLabel=el('span','blue-reader-page','0 / 0쪽');pageLabel.id='blue-page-label';
     const nextBtn=makeBtn('blue-page-next','다음 쪽');nextBtn.disabled=true;
@@ -118,10 +120,12 @@
     const status=el('p','form-feedback blue-reader-status','');status.id='blue-reader-status';
     status.setAttribute?.('role','status');
 
-    aside.append(head,toolbar,highlightBar,stage,status);
+    const body=el('div','blue-reader-body');body.id='blue-reader-body';
+    body.append(toolbar,highlightBar,stage,status);
+    aside.append(head,body);
     if(typeof flow.before==='function')flow.before(aside);
     else viewHost.insertBefore?.(aside,flow);
-    return {aside,title,splitBtn,prevBtn,pageLabel,nextBtn,zoomOut,zoomLabel,zoomIn,highlightBar,highlightText,clearHighlightBtn,stage,status};
+    return {aside,title,splitBtn,collapseBtn,prevBtn,pageLabel,nextBtn,zoomOut,zoomLabel,zoomIn,highlightBar,highlightText,clearHighlightBtn,stage,status};
   }
 
   function resolveBlueHosts(doc,suppliedView,suppliedFlow){
@@ -144,15 +148,28 @@
 
     const state={
       epoch:0,renderSeq:0,file:null,pdfDoc:null,loadingTask:null,opening:null,
-      page:1,pages:0,zoomIdx:1,split:true,activeQuote:'',pageTextCache:new Map()
+      page:1,pages:0,zoomIdx:1,split:true,activeQuote:'',stageWidth:0,pageTextCache:new Map()
     };
     const isLive=(epoch,seq)=>epoch===state.epoch&&seq===state.renderSeq;
+    const isStacked=()=>viewHost.dataset?.blueLayout!=='split'||Boolean(root.matchMedia?.('(max-width:1099px)').matches);
 
     function syncSplitMode(){
       const active=!ui.aside.hidden&&state.split;
       if(viewHost.dataset)viewHost.dataset.blueLayout=active?'split':'stack';
       ui.splitBtn.textContent=state.split?'1단 위아래 보기':'원문과 나란히 보기';
       ui.splitBtn.setAttribute?.('aria-pressed',String(state.split));
+    }
+
+    function setCollapsed(collapsed){
+      ui.aside.dataset.collapsed=String(collapsed);
+      ui.collapseBtn.textContent=collapsed?'원문 펼치기 ▾':'원문 접기 ▴';
+      ui.collapseBtn.setAttribute('aria-expanded',String(!collapsed));
+    }
+
+    function toggleCollapsed(){
+      const collapsed=ui.aside.dataset.collapsed!=='true';
+      setCollapsed(collapsed);
+      if(!collapsed&&state.pdfDoc&&ui.stage.clientWidth!==state.stageWidth)void renderPage(state.page,state.activeQuote);
     }
 
     function syncToolbar(){
@@ -211,8 +228,17 @@
         const textNode=divs?.[hit.i]?.firstChild;
         if(textNode?.nodeType===3)allMarks.push(...paintSpanHit(layer,baseBox,textNode,hit,rangeHit));
       }
-      allMarks[0]?.scrollIntoView?.({block:'center',inline:'nearest'});
+      if(allMarks[0])scrollStageToMark(ui.stage,allMarks[0]);
       return allMarks.length;
+    }
+
+    function scrollStageToMark(stage,mark){
+      const box=stage.getBoundingClientRect(),rect=mark.getBoundingClientRect();
+      stage.scrollTo?.({
+        top:stage.scrollTop+rect.top-box.top-(stage.clientHeight-rect.height)/2,
+        left:stage.scrollLeft+rect.left-box.left-(stage.clientWidth-rect.width)/2,
+        behavior:'smooth'
+      });
     }
 
     async function loadPageIndex(pageNum){
@@ -226,20 +252,35 @@
     }
 
     function computePageScale(page){
-      const baseWidth=Math.max(260,(ui.stage.clientWidth||520)-24);
-      const fit=root.FalsifyPreview.fitScale(page.getViewport({scale:1}),baseWidth,root.devicePixelRatio||1);
+      state.stageWidth=ui.stage.clientWidth;
+      const baseWidth=Math.max(260,(state.stageWidth||520)-24);
+      const fit=root.FalsifyPreview.fitScale(page.getViewport({scale:1}),baseWidth,1);
       return Math.max(0.4,Math.min(3,(fit||1)*ZOOMS[state.zoomIdx]));
     }
 
+    // Like paper-workspace.js: CSS size stays in CSS px; the backing store gets devicePixelRatio (max 3)
+    // device px per CSS px, lowered so it stays within 16.7M pixels and 4096 px a side.
+    function canvasOutputScale(cssWidth,cssHeight){
+      const wanted=Math.min(Math.max(root.devicePixelRatio||1,1),3);
+      const fit=Math.min(Math.sqrt(MAX_CANVAS_PIXELS/(cssWidth*cssHeight)),MAX_CANVAS_SIDE/cssWidth,MAX_CANVAS_SIDE/cssHeight);
+      return Math.max(1,Math.min(wanted,fit));
+    }
+
     async function drawPageSurface(page,viewport){
+      const cssWidth=Math.max(1,Math.floor(viewport.width)),cssHeight=Math.max(1,Math.floor(viewport.height));
       const frame=el('div','blue-page-surface paper-page');
-      frame.style.width=Math.ceil(viewport.width)+'px';
-      frame.style.height=Math.ceil(viewport.height)+'px';
+      frame.style.width=cssWidth+'px';
+      frame.style.height=cssHeight+'px';
       const canvas=el('canvas','blue-paper-canvas');
-      canvas.width=Math.max(1,Math.ceil(viewport.width));
-      canvas.height=Math.max(1,Math.ceil(viewport.height));
+      const outputScale=canvasOutputScale(cssWidth,cssHeight);
+      canvas.width=Math.floor(cssWidth*outputScale);
+      canvas.height=Math.floor(cssHeight*outputScale);
+      canvas.style.width=cssWidth+'px';
+      canvas.style.height=cssHeight+'px';
       const ctx=canvas.getContext?.('2d');
-      if(ctx)await page.render({canvasContext:ctx,canvas,viewport}).promise;
+      const params={canvasContext:ctx,canvas,viewport};
+      if(outputScale!==1)params.transform=[outputScale,0,0,outputScale,0,0];
+      if(ctx)await page.render(params).promise;
       frame.append(canvas);
       return frame;
     }
@@ -251,7 +292,10 @@
       const hit=cached?findQuoteRange(cached.indexed,quote):null;
       if(!hit)return 0;
       const textWrap=el('div','paper-text-layer textLayer');
-      frame.style.setProperty?.('--total-scale-factor',String(scale));
+      frame.style.setProperty('--total-scale-factor',String(scale));
+      frame.style.setProperty('--scale-round-x','1px');
+      frame.style.setProperty('--scale-round-y','1px');
+      frame.style.setProperty('--text-scale-factor','1');
       frame.append(textWrap);
       const tl=new pdfLib.TextLayer({textContentSource:cached.content,container:textWrap,viewport});
       await tl.render();
@@ -262,8 +306,7 @@
     }
 
     function updateRenderStatus(pageNum,quote,highlighted,located){
-      const prefix=state.file?.name?state.file.name+' · ':'';
-      ui.status.textContent=prefix+pageNum+' / '+state.pages+'쪽';
+      ui.status.textContent='';
       if(!quote&&!located)return;
       ui.highlightBar.hidden=false;
       if(!quote){ui.highlightText.textContent=pageNum+'쪽으로 이동했습니다.';return;}
@@ -319,8 +362,9 @@
       const epoch=++state.epoch;
       destroyDoc();
       state.file=file;state.activeQuote='';
+      ui.highlightBar.hidden=true;ui.highlightText.textContent='';
       ui.aside.hidden=false;ui.title.textContent=file.name||'논문 원문 대조';
-      syncSplitMode();syncToolbar();
+      syncSplitMode();setCollapsed(isStacked());syncToolbar();
       ui.status.textContent='PDF 원문을 여는 중…';
       try{
         const bytes=new Uint8Array(await file.arrayBuffer());
@@ -360,25 +404,30 @@
     }
 
     async function findPageForQuote(quote,hintPage){
-      const validHint=hintPage&&hintPage>=1&&hintPage<=state.pages?hintPage:null;
+      const validHint=hintPage>=1&&hintPage<=state.pages?hintPage:null;
       if(validHint&&(!quote||await pageContainsQuote(validHint,quote)))return validHint;
-      if(quote){
-        const found=await searchAllPages(quote,validHint);
-        if(found)return found;
-      }
-      return validHint||state.page||1;
+      const found=quote?await searchAllPages(quote,validHint):null;
+      return found||validHint;
+    }
+
+    function showQuoteMissing(){
+      state.activeQuote='';
+      ui.stage.querySelector('.blue-highlight-layer')?.remove();
+      ui.highlightBar.hidden=false;
+      ui.highlightText.textContent='원문에서 해당 문구를 찾지 못했습니다.';
+      return false;
     }
 
     async function locate(detail){
       if(state.opening)await state.opening;
       if(!detail||!state.pdfDoc)return false;
-      state.split=true;syncSplitMode();
+      state.split=true;syncSplitMode();setCollapsed(false);
+      if(isStacked())ui.aside.scrollIntoView?.({behavior:'smooth',block:'start'});
       const quote=String(detail.quote||detail.excerpt||detail.before||'').trim();
       state.activeQuote=quote;
       const targetPage=await findPageForQuote(quote,parsePageHint(detail));
-      const matched=await renderPage(targetPage,quote,true);
-      if(!matched)ui.aside.scrollIntoView?.({behavior:'smooth',block:'nearest'});
-      return matched;
+      if(targetPage===null)return showQuoteMissing();
+      return renderPage(targetPage,quote,true);
     }
 
     function extractCardQuote(card){
@@ -425,6 +474,19 @@
       ui.zoomIn.addEventListener('click',()=>{if(state.zoomIdx<ZOOMS.length-1){state.zoomIdx++;void renderPage(state.page,state.activeQuote);}});
       ui.splitBtn.addEventListener('click',()=>{state.split=!state.split;syncSplitMode();if(state.pdfDoc)void renderPage(state.page,state.activeQuote);});
       ui.clearHighlightBtn.addEventListener('click',()=>{state.activeQuote='';ui.highlightBar.hidden=true;if(state.pdfDoc)void renderPage(state.page,'');});
+      ui.collapseBtn.addEventListener('click',toggleCollapsed);
+    }
+
+    // Observe the non-scrolling aside, not the stage, so the stage's own scrollbar cannot trigger re-renders.
+    function watchAsideWidth(){
+      if(typeof root.ResizeObserver!=='function')return;
+      let lastAsideWidth=Math.round(ui.aside.clientWidth);
+      new root.ResizeObserver(()=>{
+        const nextWidth=Math.round(ui.aside.clientWidth);
+        const changed=nextWidth!==lastAsideWidth;
+        lastAsideWidth=nextWidth;
+        if(changed&&nextWidth>0&&state.pdfDoc&&!ui.aside.hidden)void renderPage(state.page,state.activeQuote);
+      }).observe(ui.aside);
     }
 
     function wireDocumentEvents(){
@@ -449,6 +511,7 @@
 
     wireControls();
     wireDocumentEvents();
+    watchAsideWidth();
 
     const apiObj={mount,openFile,locate,clear,getState:()=>({hasPdf:Boolean(state.pdfDoc),page:state.page,pages:state.pages,split:state.split,activeQuote:state.activeQuote})};
     ui.aside._readerApi=apiObj;
