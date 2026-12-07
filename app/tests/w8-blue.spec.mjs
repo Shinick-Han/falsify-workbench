@@ -1048,18 +1048,15 @@ test('re-importing the same external response adds a new run at once, and a long
   assert.equal(h3.host.querySelector('#w8-blue-external-error').hidden, true);
 });
 
-test('FLS-18 v6 team prompt download link and Blue_공통프롬프트_v6.txt condition label', async () => {
+test('FLS-18 local prompt file loader keeps the Blue_공통프롬프트_v6.txt condition label', async () => {
   const ls = makeStorage();
   const h = createHarness({ ls, config: { hostedAi: { enabled: false } } });
   await h.handle.ready;
 
-  const link = h.host.querySelector('#w8-blue-team-prompt-link');
-  assert.ok(link);
-  assert.equal(link.tagName, 'A');
-  assert.equal(link.getAttribute('href'), 'https://falsify.atlassian.net/rest/api/3/attachment/content/10077');
-  assert.equal(link.textContent, '공통 프롬프트 v6 받기');
-  assert.equal(link.getAttribute('rel'), 'noopener noreferrer');
-  assert.equal(link.getAttribute('target'), '_blank');
+  // The login-walled v6 attachment link is gone; the local file loader stays.
+  assert.equal(h.host.querySelector('#w8-blue-team-prompt-link'), null);
+  const teamLabel = h.host.find(n => n.tagName === 'LABEL' && n.getAttribute('for') === 'w8-blue-team-prompt-file');
+  assert.match(teamLabel.textContent, /^프롬프트 파일 불러오기 \(\.txt · \.md · \.json, 로컬 전용\)/);
 
   // Loading Blue_공통프롬프트_v6.txt sets condition label to '공통 프롬프트 v6' (also with duplicate download suffix)
   const teamInput = h.host.querySelector('#w8-blue-team-prompt-file');
@@ -1083,6 +1080,175 @@ test('FLS-18 v6 team prompt download link and Blue_공통프롬프트_v6.txt con
   assert.equal(runs.length, 1);
   assert.equal(runs[0].condition, '공통 프롬프트 v6');
   assert.equal(JSON.stringify([...ls.map.entries()]).includes('SYNTHETIC_FLS18_V6_PROMPT_BODY'), false);
+});
+
+const PROMPT_DRAFT_KEY = 'falsify.w8-blue.prompt-draft.v1';
+const PROMPT_VERSIONS_KEY = 'falsify.prompt-versions.v1.blue';
+const tick = ms => new Promise(r => setTimeout(r, ms));
+function typeInto(node, value){
+  node.value = value;
+  node.dispatchEvent(new Event('input'));
+}
+
+test('custom prompt edits persist across reload and a private team prompt edit never reaches localStorage', async () => {
+  const ls = makeStorage();
+  const h1 = createHarness({ ls, config: { hostedAi: { enabled: false } } });
+  await h1.handle.ready;
+  const sel1 = h1.host.querySelector('#w8-blue-prompt-select');
+  assert.equal(sel1.value, 'preset:p0');
+  assert.equal(sel1.find(n => n.tagName === 'OPTION' && n.value === 'custom'), null);
+
+  typeInto(h1.host.querySelector('#w8-blue-prompt-text'), 'MY_CUSTOM_BLUE_DRAFT');
+  assert.equal(sel1.value, 'custom');
+  assert.equal(sel1.find(n => n.tagName === 'OPTION' && n.value === 'custom').textContent, '직접 입력 (커스텀)');
+  typeInto(h1.host.querySelector('#w8-blue-condition'), 'MY-COND');
+  assert.deepEqual(JSON.parse(ls.getItem(PROMPT_DRAFT_KEY)), { source: 'custom', text: 'MY_CUSTOM_BLUE_DRAFT', condition: 'MY-COND' });
+  h1.handle.destroy();
+
+  const h2 = createHarness({ ls, config: { hostedAi: { enabled: false } } });
+  await h2.handle.ready;
+  assert.equal(h2.host.querySelector('#w8-blue-prompt-select').value, 'custom');
+  assert.equal(h2.host.querySelector('#w8-blue-prompt-text').value, 'MY_CUSTOM_BLUE_DRAFT');
+  assert.equal(h2.host.querySelector('#w8-blue-condition').value, 'MY-COND');
+  h2.host.querySelector('#w8-blue-tab-external').click();
+  h2.host.querySelector('#w8-blue-copy-prompt').click();
+  await tick(20);
+  assert.match(h2.getClipboard(), /MY_CUSTOM_BLUE_DRAFT/);
+
+  // Private team prompt: editing keeps the team-file source and writes nothing.
+  const teamInput = h2.host.querySelector('#w8-blue-team-prompt-file');
+  teamInput.files = [makeTextFile('PRIVATE_TEAM_BODY_P3', 'team-private.md')];
+  teamInput.dispatchEvent(new Event('change'));
+  await tick(30);
+  typeInto(h2.host.querySelector('#w8-blue-prompt-text'), 'PRIVATE_TEAM_BODY_P3 edited locally');
+  typeInto(h2.host.querySelector('#w8-blue-condition'), 'PRIVATE_TEAM_COND');
+  assert.equal(h2.host.querySelector('#w8-blue-prompt-select').value, 'team-file');
+  assert.equal(h2.host.querySelector('#w8-blue-prompt-save').disabled, true);
+  const stored = JSON.stringify([...ls.map.entries()]);
+  assert.equal(stored.includes('PRIVATE_TEAM_BODY_P3'), false);
+  assert.equal(stored.includes('PRIVATE_TEAM_COND'), false);
+  assert.equal(JSON.parse(ls.getItem(PROMPT_DRAFT_KEY)).text, 'MY_CUSTOM_BLUE_DRAFT');
+  h2.host.querySelector('#w8-blue-copy-prompt').click();
+  await tick(20);
+  assert.match(h2.getClipboard(), /PRIVATE_TEAM_BODY_P3 edited locally/);
+  h2.handle.destroy();
+
+  // A draft pointing at a saved prompt that no longer exists falls back to P0.
+  const stale = makeStorage({ [PROMPT_DRAFT_KEY]: JSON.stringify({ source: 'saved:gone', text: 'STALE', condition: 'STALE' }) });
+  const h3 = createHarness({ ls: stale, config: { hostedAi: { enabled: false } } });
+  await h3.handle.ready;
+  assert.equal(h3.host.querySelector('#w8-blue-prompt-select').value, 'preset:p0');
+  assert.equal(h3.host.querySelector('#w8-blue-condition').value, 'P0');
+  assert.notEqual(h3.host.querySelector('#w8-blue-prompt-text').value, 'STALE');
+});
+
+test('inline save and delete manage falsify.prompt-versions.v1.blue with inline feedback', async () => {
+  const ls = makeStorage();
+  const h = createHarness({ ls, config: { hostedAi: { enabled: false } } });
+  await h.handle.ready;
+  const q = id => h.host.querySelector(id);
+  const bar = h.host.find(n => n.className === 'w8-blue-prompt-bar');
+  assert.deepEqual(bar.children.map(n => n.id), ['w8-blue-prompt-name', 'w8-blue-prompt-save', 'w8-blue-prompt-delete']);
+  assert.equal(q('#w8-blue-prompt-name').getAttribute('aria-label'), '저장할 프롬프트 이름');
+  assert.equal(q('#w8-blue-prompt-delete').hidden, true);
+  const p0Text = q('#w8-blue-prompt-text').value;
+
+  // Empty name: inline feedback, nothing written.
+  q('#w8-blue-prompt-save').click();
+  assert.match(q('#w8-blue-prompt-feedback').textContent, /이름/);
+  assert.equal(ls.getItem(PROMPT_VERSIONS_KEY), null);
+
+  typeInto(q('#w8-blue-prompt-text'), 'SAVED_BODY_ONE');
+  q('#w8-blue-prompt-name').value = 'My review v1';
+  q('#w8-blue-prompt-save').click();
+  const saved = JSON.parse(ls.getItem(PROMPT_VERSIONS_KEY));
+  assert.equal(saved.length, 1);
+  assert.deepEqual(Object.keys(saved[0]), ['id', 'name', 'text', 'format']);
+  assert.equal(saved[0].name, 'My review v1');
+  assert.equal(saved[0].text, 'SAVED_BODY_ONE');
+  assert.equal(typeof saved[0].format, 'string');
+  assert.equal(q('#w8-blue-prompt-select').value, 'saved:' + saved[0].id);
+  assert.equal(q('#w8-blue-prompt-delete').hidden, false);
+  assert.equal(q('#w8-blue-prompt-name').value, '');
+  assert.match(q('#w8-blue-prompt-feedback').textContent, /저장했습니다/);
+  assert.equal(JSON.parse(ls.getItem(PROMPT_DRAFT_KEY)).source, 'saved:' + saved[0].id);
+  h.handle.destroy();
+
+  // Reload keeps the saved selection; delete falls back to P0.
+  const h2 = createHarness({ ls, config: { hostedAi: { enabled: false } } });
+  await h2.handle.ready;
+  const q2 = id => h2.host.querySelector(id);
+  assert.equal(q2('#w8-blue-prompt-select').value, 'saved:' + saved[0].id);
+  assert.equal(q2('#w8-blue-prompt-text').value, 'SAVED_BODY_ONE');
+  assert.equal(q2('#w8-blue-prompt-delete').hidden, false);
+  q2('#w8-blue-prompt-delete').click();
+  assert.deepEqual(JSON.parse(ls.getItem(PROMPT_VERSIONS_KEY)), []);
+  assert.equal(q2('#w8-blue-prompt-select').value, 'preset:p0');
+  assert.equal(q2('#w8-blue-prompt-select').find(n => n.tagName === 'OPTION' && n.value === 'saved:' + saved[0].id), null);
+  assert.equal(q2('#w8-blue-prompt-text').value, p0Text);
+  assert.equal(q2('#w8-blue-prompt-delete').hidden, true);
+  assert.match(q2('#w8-blue-prompt-feedback').textContent, /삭제했습니다/);
+  assert.equal(JSON.parse(ls.getItem(PROMPT_DRAFT_KEY)).source, 'preset:p0');
+});
+
+test('capabilities retry recovers, the budget cap follows the server, and stale failure tickets clear on tab switch and import', async () => {
+  let capsUp = false;
+  const h = createHarness({
+    routes: rec => {
+      if(rec.path === '/v1/ai/capabilities') return capsUp ? { status: 200, body: Object.assign({}, CAPS, { limits: Object.assign({}, CAPS.limits, { maxCallsPerJob: 8 }) }) } : 'network-error';
+      if(rec.path === '/v1/ai/uploads') return { status: 200, body: { upload: { id: UPLOAD_UUID, sha256: PDF_V1_SHA, bytes: PDF_V1_BYTES.length, name: 'synthetic-v1.pdf' } } };
+      if(rec.path === '/v1/ai/jobs' && rec.method === 'POST') return { status: 200, body: { job: { id: 'job-fail', role: 'blue', state: 'failed', failure: { code: 'provider_error' }, result: null } } };
+      return { status: 404, body: {} };
+    }
+  });
+  await h.handle.ready;
+  const q = id => h.host.querySelector(id);
+  const retry = q('#w8-blue-hosted-retry-cap');
+  assert.equal(h.handle.state().hostedGate, 'disabled');
+  assert.equal(retry.hidden, false);
+  assert.equal(retry.textContent, '다시 연결');
+
+  capsUp = true;
+  retry.click();
+  await tick(30);
+  assert.equal(h.handle.state().hostedGate, 'ready');
+  assert.equal(retry.hidden, true);
+  const budget = q('#w8-blue-hosted-budget');
+  assert.equal(budget.max, 8);
+  assert.match(budget.parent.textContent, /최대 호출 수 \(1–8\)/);
+
+  typeInto(budget, '9');
+  q('#w8-blue-hosted-run').click();
+  await tick(40);
+  assert.match(q('#w8-blue-hosted-error').textContent, /1–8/);
+  typeInto(budget, '');
+
+  // A failed hosted run shows the failure ticket; switching to 내 AI clears it.
+  q('#w8-blue-hosted-run').click();
+  await tick(40);
+  assert.equal(q('#w8-blue-ticket-section').hidden, false);
+  assert.equal(q('#w8-blue-ticket').getAttribute('data-state'), 'failed');
+  q('#w8-blue-tab-external').click();
+  assert.equal(q('#w8-blue-ticket-section').hidden, true);
+
+  // Fail again, then import an external answer: the result ticket replaces the failure.
+  q('#w8-blue-tab-hosted').click();
+  q('#w8-blue-hosted-run').click();
+  await tick(40);
+  assert.equal(q('#w8-blue-ticket').getAttribute('data-state'), 'failed');
+  q('#w8-blue-external-answer').value = JSON.stringify({ findings: [FIVE_FINDINGS[0]] });
+  q('#w8-blue-external-import').click();
+  await tick(40);
+  assert.equal(h.handle.runs().length, 1);
+  assert.notEqual(q('#w8-blue-ticket').getAttribute('data-state'), 'failed');
+  assert.equal(q('#w8-blue-findings-details').open, true);
+
+  // A later failure keeps earlier runs without the old boilerplate line.
+  q('#w8-blue-hosted-run').click();
+  await tick(40);
+  assert.equal(q('#w8-blue-ticket').getAttribute('data-state'), 'failed');
+  assert.equal(q('#w8-blue-verdict-meta').hidden, true);
+  assert.doesNotMatch(q('#w8-blue-ticket-section').textContent, /이전 완료 실행/);
 });
 
 test('static hygiene for w8-paper-links.js: no innerHTML, no modal confirm/alert, no inline style tags', () => {

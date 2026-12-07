@@ -493,7 +493,7 @@ test('hosting off leaves legacy gateways unchanged and exposes enabled:false', a
       execution: 'server',
       models: DEFAULT_MODELS,
       efforts: DEFAULT_EFFORTS,
-      limits: { maxUploadBytes: 4096, maxPromptChars: 32000 },
+      limits: { maxUploadBytes: 4096, maxPromptChars: 32000, maxCallsPerJob: 24 },
       openAccess: { enabled: false, accessKeyRequired: false },
       modelProviders: {
         'claude-opus-5-5': 'anthropic',
@@ -2002,7 +2002,7 @@ test('guest uploads are capped globally and by a byte limit the guest learns fro
     assert.equal(asPassword.body.limits.maxUploadBytes, 100);
     assert.equal(unknown.status, 200);
     assert.equal(unknown.body.limits.maxUploadBytes, 100);
-    assert.deepEqual(Object.keys(asGuest.body.limits).sort(), ['maxPromptChars', 'maxUploadBytes']);
+    assert.deepEqual(Object.keys(asGuest.body.limits).sort(), ['maxCallsPerJob', 'maxPromptChars', 'maxUploadBytes']);
 
     const tooBig = await upload(call, token, Buffer.alloc(41, 0x25));
     assert.equal(tooBig.status, 413);
@@ -2201,6 +2201,36 @@ test('guest status, cancel, replay and artifact calls are capped before the runt
   });
 });
 
+test('capabilities report the call cap each caller is held to', async () => {
+  const operator = 'fso_' + 'o'.repeat(43);
+  const guestCap = aiSettings({}).guestMaxCallsPerJob;
+  await withApp({
+    ...GUEST_OPEN,
+    AI_MAX_CALLS_PER_JOB: '24',
+    BOOTH_OPERATOR_TOKEN: operator,
+    BOOTH_OPERATOR_MAX_CALLS_PER_JOB: '40',
+  }, async (mf, call) => {
+    const guest = (await mintGuest(call)).body.guest.token;
+    const ada = await register(mf, call, 'callcap');
+    const unsigned = await call('GET', '/v1/ai/capabilities');
+    assert.equal(unsigned.status, 200);
+    assert.equal(unsigned.body.limits.maxCallsPerJob, guestCap, 'unsigned open access runs as pub:open');
+    assert.equal(unsigned.body.limits.maxUploadBytes, 4096, 'unsigned callers keep the deployment upload cap');
+    assert.deepEqual(Object.keys(unsigned.body.limits), ['maxUploadBytes', 'maxPromptChars', 'maxCallsPerJob']);
+    const asGuest = await call('GET', '/v1/ai/capabilities', { token: guest });
+    assert.equal(asGuest.body.limits.maxCallsPerJob, guestCap);
+    const asPassword = await call('GET', '/v1/ai/capabilities', { token: ada.body.token });
+    assert.equal(asPassword.body.limits.maxCallsPerJob, 24);
+    const asOperator = await call('GET', '/v1/ai/capabilities', { token: operator });
+    assert.equal(asOperator.body.limits.maxCallsPerJob, 40);
+    assert.equal(asOperator.body.blueJobs, true);
+  });
+  await withApp({ AI_OPEN_ACCESS: 'false', AI_MAX_CALLS_PER_JOB: '24' }, async (_mf, call) => {
+    const unsigned = await call('GET', '/v1/ai/capabilities');
+    assert.equal(unsigned.body.limits.maxCallsPerJob, 24, 'without open access the deployment cap is reported');
+  });
+});
+
 test('migration 0005 stores guest token hashes and indexes expiry', () => {
   const sql = readFileSync(path.join(apiRoot, 'migrations', '0005_guest_sessions.sql'), 'utf8');
   assert.match(sql, /CREATE TABLE guest_sessions/);
@@ -2219,7 +2249,7 @@ const DEFAULT_CAPABILITIES = {
   execution: 'server',
   models: DEFAULT_MODELS,
   efforts: DEFAULT_EFFORTS,
-  limits: { maxUploadBytes: 4096, maxPromptChars: 32000 },
+  limits: { maxUploadBytes: 4096, maxPromptChars: 32000, maxCallsPerJob: 24 },
   openAccess: { enabled: false, accessKeyRequired: false },
   blueJobs: true,
   modelJobs: true,
@@ -2371,7 +2401,7 @@ const ENABLED_CAPABILITIES = {
   execution: 'server',
   models: DEFAULT_MODELS,
   efforts: DEFAULT_EFFORTS,
-  limits: { maxUploadBytes: 4096, maxPromptChars: 32000 },
+  limits: { maxUploadBytes: 4096, maxPromptChars: 32000, maxCallsPerJob: 24 },
   openAccess: { enabled: false, accessKeyRequired: false },
   modelProviders: {
     'claude-opus-5-5': 'anthropic',
@@ -2467,7 +2497,12 @@ test('paper forwards guest and member bodies verbatim and does not spend the tok
   }, async (mf, call) => {
     const capabilities = await call('GET', '/v1/ai/capabilities');
     assert.deepEqual(capabilities.body.paperTools, { enabled: true });
-    assert.equal(JSON.stringify({ ...ENABLED_CAPABILITIES, paperTools: { enabled: true } }), JSON.stringify({
+    // Unsigned open-access callers run as pub:open and see the guest call cap.
+    assert.equal(JSON.stringify({
+      ...ENABLED_CAPABILITIES,
+      limits: { ...ENABLED_CAPABILITIES.limits, maxCallsPerJob: aiSettings({}).guestMaxCallsPerJob },
+      paperTools: { enabled: true },
+    }), JSON.stringify({
       ...capabilities.body,
       openAccess: ENABLED_CAPABILITIES.openAccess,
     }));
