@@ -8,13 +8,13 @@
   else root.FalsifyPaperEdits=api;
 })(globalThis,function(){
   'use strict';
-  const SCHEMA='falsify.paper-edits.v1',DRAFT_SCHEMA='falsify.paper-edits-draft.v1',TTL_MS=12*60*60*1000;
+  const SCHEMA='falsify.paper-edits.v1',DRAFT_SCHEMA='falsify.paper-edits-draft.v1';
   const ORIGINS=Object.freeze(['human','external-ai-import','ai-proposal']);
   const HEX64=/^[0-9a-f]{64}$/;
   const FORBIDDEN_KEY=/^(?:token|authorization|bearer|cookie|password|secret|session|sessiontoken|apikey|api_key|credential|credentials|file|bytes|pdf|pdfbytes|sourcepdf|sourcebytes)$/i;
   const LIMITS=Object.freeze({
     maxName:160,maxSegments:2000,maxSegmentText:200000,maxTotalText:1000000,maxLabel:200,maxId:80,
-    maxText:4000,maxEdits:32,maxHistory:12,maxUndo:100,maxPageIndex:9999,maxOccurrences:1000,
+    maxText:4000,maxHistory:12,maxUndo:100,maxPageIndex:9999,maxOccurrences:1000,
     maxCoord:100000,maxFont:128,maxFontSize:1000,maxDraftChars:4000000,maxDepth:32,maxTime:8640000000000000
   });
   const SNAPSHOT_KEYS=['schema','fileHash','name','revision','edits','canUndo','canRedo'];
@@ -145,7 +145,6 @@
     if(!integer(value.revision,0,LIMITS.maxTime))fail(code,'리비전이 올바르지 않습니다.');
     if(typeof value.canUndo!=='boolean'||typeof value.canRedo!=='boolean')fail(code,'undo/redo 상태가 올바르지 않습니다.');
     dense(value.edits,code,'편집');
-    if(value.edits.length>LIMITS.maxEdits)fail(code,'편집 수가 한도를 벗어납니다.');
     const edits=value.edits.map(edit=>storedEdit(edit,code)),ids=new Set();
     for(const edit of edits){if(ids.has(edit.id))fail(code,'편집 ID가 중복됩니다.');ids.add(edit.id);}
     rangesOverlap(edits,code);
@@ -293,7 +292,6 @@
       return added.length;
     }
     function add(edit){
-      if(state.edits.length>=LIMITS.maxEdits)fail('invalid','편집 수가 한도를 벗어납니다.');
       const located=locate(state.segments,edit),at=clock();
       const row={id:'',enabled:true,before:located.before,after:located.after,anchor:located.anchor,origin:located.origin,pageIndex:located.pageIndex,segmentId:located.segmentId,createdAt:at,updatedAt:at,
         history:[{revision:state.nextRevision,at,after:located.after,enabled:true,anchor:clone(located.anchor)}]};
@@ -357,11 +355,11 @@
     const now=time(Object.hasOwn(input,'now')?input.now:Date.now(),'now');
     walkSecrets(input.snapshot,0);
     const snapshot=snapshotValue(clone(input.snapshot),'malformed');
-    return clone({schema:DRAFT_SCHEMA,fileHash:snapshot.fileHash,savedAt:now,expiresAt:now+TTL_MS,snapshot});
+    return clone({schema:DRAFT_SCHEMA,fileHash:snapshot.fileHash,savedAt:now,expiresAt:LIMITS.maxTime,snapshot});
   }
   function restoreDraft(envelope,options){
     allowKeys(options||{},['fileHash','now'],['fileHash'],'malformed','초안 확인');
-    const now=time(Object.hasOwn(options,'now')?options.now:Date.now(),'now'),expected=hashOf(options.fileHash,'hash-mismatch');
+    const expected=hashOf(options.fileHash,'hash-mismatch');
     let value=envelope;
     if(typeof envelope==='string'){
       if(envelope.length<2||envelope.length>LIMITS.maxDraftChars)fail('malformed','초안 형식이 올바르지 않습니다.');
@@ -372,13 +370,11 @@
     allowKeys(value,DRAFT_KEYS,DRAFT_KEYS,'malformed','초안');
     if(value.schema!==DRAFT_SCHEMA)fail('malformed','초안 스키마가 올바르지 않습니다.');
     hashOf(value.fileHash,'malformed');
-    if(!integer(value.savedAt,0,LIMITS.maxTime-TTL_MS)||value.expiresAt!==value.savedAt+TTL_MS)fail('malformed','초안 만료 시각이 올바르지 않습니다.');
+    if(!integer(value.savedAt,0,LIMITS.maxTime)||!integer(value.expiresAt,0,LIMITS.maxTime))fail('malformed','초안 시각이 올바르지 않습니다.');
     if(value.fileHash!==expected)fail('hash-mismatch','초안이 이 파일 해시와 맞지 않습니다.');
     const snapshot=snapshotValue(value.snapshot,'malformed');
     if(snapshot.fileHash!==expected)fail('hash-mismatch','초안이 이 파일 해시와 맞지 않습니다.');
-    if(now<value.savedAt)fail('malformed','초안 시각이 확인 시각보다 늦습니다.');
-    if(now>=value.expiresAt)fail('expired','초안이 만료되었습니다.');
     return clone(snapshot);
   }
-  return Object.freeze({SCHEMA,DRAFT_SCHEMA,TTL_MS,ORIGINS,LIMITS,create,draft,restoreDraft});
+  return Object.freeze({SCHEMA,DRAFT_SCHEMA,ORIGINS,LIMITS,create,draft,restoreDraft});
 });

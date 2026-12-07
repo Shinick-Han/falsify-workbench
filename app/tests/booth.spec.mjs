@@ -197,6 +197,13 @@ test('search and pdf paths cannot carry a declared reason', () => {
   assert.equal(booth.paperSearchPath('통계', 2).includes('reason'), false);
   assert.equal(booth.paperSearchPath('', 1), '');
   assert.equal(booth.paperSearchPath('x', 6), '');
+  assert.equal(booth.paperSearchPath('x', 6, Infinity), '/v1/papers/search?q=x&page=6');
+  for (const text of ['2512.16066', ' arXiv:2512.16066 ', 'https://arxiv.org/abs/2512.16066', 'https://arxiv.org/pdf/2512.16066.pdf', 'https://doi.org/10.48550/arXiv.2512.16066']) {
+    assert.equal(booth.arxivIdFrom(text), '2512.16066', text);
+  }
+  assert.equal(booth.arxivIdFrom('https://arxiv.org/abs/2512.16066v2'), '2512.16066v2');
+  assert.equal(booth.arxivIdFrom('https://arxiv.org/abs/hep-th/9901001'), 'hep-th/9901001');
+  for (const text of ['medical imaging', 'https://example.com/abs/2512.16066', '2512']) assert.equal(booth.arxivIdFrom(text), '', text);
   assert.equal(booth.paperPdfPath('2503.10497'), '/v1/papers/pdf?id=2503.10497');
   assert.equal(booth.paperPdfPath('https://arxiv.org/pdf/2503.10497'), '');
   assert.equal(booth.paperSearchPath.length, 2);

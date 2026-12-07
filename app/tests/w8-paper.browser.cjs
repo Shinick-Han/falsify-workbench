@@ -50,7 +50,8 @@ function serve() {
     const start = Date.now();
     while (Date.now() - start < 8000) {
       if (child.exitCode != null) throw new Error('http.server exited ' + child.exitCode + '\n' + out);
-      try { if ((await fetch(baseUrl + 'index.html')).ok) return; } catch {}
+      // Read the body: Node 24 aborts on an unread HTTP/1.0 response when the server closes the socket.
+      try { const res = await fetch(baseUrl + 'index.html'); await res.arrayBuffer(); if (res.ok) return; } catch {}
       await new Promise(r => setTimeout(r, 100));
     }
     throw new Error('http.server timeout\n' + out);

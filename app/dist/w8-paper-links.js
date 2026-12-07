@@ -1,6 +1,6 @@
 /* W8 shareable PDF link client (window.FalsifyW8PaperLinks).
    Uploads raw application/pdf bytes to PUT /v1/w8/paper-links/{sha} using the
-   #w8-search API base and FalsifyHostedSession.forBase(base), caches base+sha
+   #w8-search API base without credentials, caches base+sha
    links with expiry in sessionStorage, deduplicates concurrent uploads, and
    emits falsify:w8-pdf-link DOM events on save or revoke. */
 (function (root, factory) {
@@ -14,7 +14,6 @@
   const CACHE_PREFIX = 'falsify.w8-paper-link.v1:';
   const HEX_64 = /^[0-9a-f]{64}$/;
   const TOKEN_32_HEX = /^[0-9a-f]{32}$/;
-  const HEADER_TOKEN_RE = /^[\x21-\x7e]{8,4096}$/;
   const CODE_RE = /^[a-z0-9_]{1,64}$/;
   const TIMEOUT_UPLOAD_MS = 60000;
   const TIMEOUT_REVOKE_MS = 20000;
@@ -153,18 +152,10 @@
     const nowOf = () => (typeof deps.now === 'function' ? deps.now() : Date.now());
     const setT = deps.setTimeout || ((fn, ms) => root.setTimeout(fn, ms));
     const clearT = deps.clearTimeout || (id => root.clearTimeout(id));
-    const providerOf = () => {
-      if (Object.hasOwn(deps, 'sessionProvider')) {
-        return typeof deps.sessionProvider === 'function' ? deps.sessionProvider() : deps.sessionProvider;
-      }
-      return root?.FalsifyHostedSession || null;
-    };
 
     const memCache = new Map();
     const inflight = new Map();
     const generations = new Map();
-    const sessionsByBase = new Map();
-    let lastProvider = null;
 
     function resolveApiBase() {
       const locHref = deps.locationHref || root?.location?.href || '';
@@ -173,20 +164,6 @@
         return parseBase(raw, locHref);
       }
       return parseBase(readSearchApiBase(docOf()), locHref);
-    }
-
-    function sessionForBase(base) {
-      const provider = providerOf();
-      if (!provider) return null;
-      if (provider !== lastProvider) {
-        lastProvider = provider;
-        sessionsByBase.clear();
-      }
-      if (sessionsByBase.has(base)) return sessionsByBase.get(base);
-      const sess = typeof provider.forBase === 'function' ? provider.forBase(base) : provider;
-      if (!sess || typeof sess.token !== 'function') return null;
-      sessionsByBase.set(base, sess);
-      return sess;
     }
 
     function dropEntry(key) {
@@ -237,33 +214,13 @@
       } catch {}
     }
 
-    async function fetchBearerToken(session) {
-      if (!session || typeof session.token !== 'function') {
-        throw makeError('auth_required', 'PDF 링크 인증 세션을 사용할 수 없습니다.');
-      }
-      let token = '';
-      try {
-        const value = await session.token();
-        token = typeof value === 'string' && HEADER_TOKEN_RE.test(value) ? value : '';
-      } catch (err) {
-        throw makeError(allowCode(err?.code) || 'auth_required', 'PDF 링크 인증 토큰을 받지 못했습니다.', {
-          status: Number(err?.status) || 0,
-          kind: 'auth'
-        });
-      }
-      if (!token) {
-        throw makeError('auth_required', 'PDF 링크 인증 토큰이 비어 있습니다.', { kind: 'auth' });
-      }
-      return token;
-    }
-
     // WebKit 17 can leave fetch(DELETE) pending after the server confirms revocation.
     function browserDelete(url, opts) {
       return new Promise((resolve, reject) => {
         const request = new root.XMLHttpRequest();
         request.open('DELETE', url);
         request.timeout = opts.timeout;
-        for (const [name, value] of Object.entries(opts.headers)) request.setRequestHeader(name, value);
+        for (const [name, value] of Object.entries(opts.headers || {})) request.setRequestHeader(name, value);
         request.onload = () => {
           if (request.responseURL && request.responseURL !== url) {
             reject(makeError('unexpected_redirect', '링크 해제 주소가 달라졌습니다.'));
@@ -311,19 +268,6 @@
       }
     }
 
-    async function authedFetch(base, path, opts) {
-      const session = sessionForBase(base);
-      const token = await fetchBearerToken(session);
-      const makeHeaders = t => Object.assign({}, opts.headers || {}, { Authorization: 'Bearer ' + t });
-      let res = await rawFetch(base + path, Object.assign({}, opts, { headers: makeHeaders(token) }));
-      if (res.status === 401 && session && typeof session.invalidate === 'function') {
-        try { session.invalidate(); } catch {}
-        const refreshed = await fetchBearerToken(session);
-        res = await rawFetch(base + path, Object.assign({}, opts, { headers: makeHeaders(refreshed) }));
-      }
-      return res;
-    }
-
     function parsePutResponse(res, data, base, sha) {
       if (!res.ok) throw httpError(res, data);
       if (!isObj(data)) throw makeError('protocol', 'PDF 링크 응답 형식이 올바르지 않습니다.', { kind: 'protocol' });
@@ -349,7 +293,7 @@
       if (!bytes || !bytes.byteLength || !hasPdfMagic(bytes)) {
         throw makeError('invalid_pdf', '유효한 PDF 파일이 아닙니다.', { kind: 'local' });
       }
-      const res = await authedFetch(base, '/v1/w8/paper-links/' + sha, {
+      const res = await rawFetch(base + '/v1/w8/paper-links/' + sha, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/pdf' },
         body: bytes,
@@ -422,7 +366,7 @@
       if (upload) await upload.catch(() => {});
       const entry = readEntry(base, sha);
       const target = entry ? entry.token + '.pdf' : sha;
-      const res = await authedFetch(base, '/v1/w8/paper-links/' + target, {
+      const res = await rawFetch(base + '/v1/w8/paper-links/' + target, {
         method: 'DELETE',
         timeout: TIMEOUT_REVOKE_MS
       });
