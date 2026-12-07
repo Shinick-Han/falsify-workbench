@@ -1785,3 +1785,137 @@ test('W8 BLUE selector shows local Gemini default with fixed high effort and pre
   assert.equal(effortSel.value, 'high');
   assert.equal(effortSel.disabled, true);
 });
+
+test('BLUE results: 맞음 badge and counts, verdict chips, Korean labels, evidence locate, field names, title outside <summary>', async () => {
+  const located = [];
+  const h = createHarness({ config: { hostedAi: { enabled: false } }, onLocate: d => located.push(d) });
+  await h.handle.ready;
+  const bar = () => h.host.querySelector('#w8-blue-run-filters');
+  const chipTexts = () => bar().findAll(n => n.tagName === 'BUTTON').map(b => b.textContent);
+  const cards = () => h.host.querySelector('#w8-blue-findings-list').findAll(n => n.tagName === 'ARTICLE');
+  const clickChip = text => bar().find(n => n.tagName === 'BUTTON' && n.textContent === text).click();
+  const importFindings = async findings => {
+    h.host.querySelector('#w8-blue-external-answer').value = JSON.stringify({ findings });
+    h.host.querySelector('#w8-blue-external-import').click();
+    await new Promise(r => setTimeout(r, 30));
+  };
+
+  // #w8-blue-title lives in the header bar outside <summary>; the summary is a plain-text toggle.
+  const summary = h.host.querySelector('#w8-blue-launcher-summary');
+  const title = h.host.querySelector('#w8-blue-title');
+  assert.equal(summary.children.length, 0);
+  assert.equal(summary.textContent, '다시 검수 · 내 AI');
+  assert.equal(summary.parent.id, 'w8-blue-launcher-details');
+  assert.equal(title.parent.parent.id, 'w8-blue-adapter');
+  assert.equal(title.getAttribute('tabindex'), '-1');
+  assert.equal(h.host.querySelector('#w8-blue-adapter').getAttribute('aria-labelledby'), 'w8-blue-title');
+
+  h.host.querySelector('#w8-blue-tab-external').click();
+  // Run #1: a single verdict kind and every finding located -> no filter bar at all.
+  await importFindings([
+    { id: 'S-1', page: 1, findingType: 'D1', verdictLabel: '아님', quote: '10/40 (35.0%)', rationale: 'r' },
+    { id: 'S-2', page: 2, findingType: 'D1', verdictLabel: '아님', quote: 'across 38 subjects.', rationale: 'r' }
+  ]);
+  assert.equal(bar().hidden, true);
+  assert.deepEqual(chipTexts(), []);
+
+  // Run #2: mixed verdicts with raw English tokens.
+  await importFindings([
+    { id: 'K-1', page: 1, locationLabel: 'Results', findingType: 'numerical_mismatch', verdictLabel: '아님', severity: '불일치', quote: '10/40 (35.0%)', rationale: 'r',
+      evidence: [{ quote: 'Table 1 reports mean age 62.4 years', relation: 'contradicts' }, { quote: 'Primary endpoint p = 0.04.', relation: 'custom_token' }] },
+    { id: 'K-2', page: 2, findingType: 'table_inconsistency', verdictLabel: '확인필요', quote: 'across 38 subjects.', rationale: 'r' },
+    { id: 'K-3', page: 3, findingType: 'citation_error', verdictLabel: '맞음', quote: '[12]', rationale: 'r' },
+    { id: 'K-4', page: 3, findingType: 'method_concern', verdictLabel: '맞음', quote: 'Subgroup benefit', rationale: 'r' }
+  ]);
+  assert.equal(h.handle.runs().length, 2);
+  // Ticket summary counts 맞음 separately, in order 아님 · 확인필요 · 맞음.
+  assert.match(h.host.querySelector('#w8-blue-verdict-sub').textContent, /^아님 1건 · 확인필요 1건 · 맞음 2건 · #2/);
+
+  // All runs: 3 verdict kinds -> chips appear after the run choices.
+  assert.equal(bar().hidden, false);
+  assert.deepEqual(chipTexts().slice(-4), ['전체', '아님 (3)', '확인필요 (1)', '맞음 (2)']);
+  assert.equal(cards().length, 6);
+  clickChip('맞음 (2)');
+  assert.deepEqual(cards().map(c => c.getAttribute('data-finding-id')), ['K-3', 'K-4']);
+  assert.deepEqual(chipTexts().slice(-4), ['전체', '아님 (3)', '확인필요 (1)', '맞음 (2)'], 'chips stay while a verdict filter is active');
+  assert.equal(bar().find(n => n.textContent === '맞음 (2)').getAttribute('aria-pressed'), 'true');
+  const badge = cards()[0].find(n => String(n.className).startsWith('booth-edit-verdict'));
+  assert.equal(badge.className, 'booth-edit-verdict ok');
+  assert.equal(badge.textContent, '맞음');
+  // Run #1 has one verdict kind: chips vanish and the verdict filter resets so nothing is hidden.
+  clickChip(chipTexts().find(t => t.startsWith('#1 ')));
+  assert.equal(chipTexts().some(t => /^(전체|아님|확인필요|맞음)( \(|$)/.test(t)), false);
+  assert.equal(cards().length, 2);
+  clickChip(chipTexts().find(t => t.startsWith('#2 ')));
+  assert.deepEqual(chipTexts().slice(-4), ['전체', '아님 (1)', '확인필요 (1)', '맞음 (2)']);
+  clickChip('확인필요 (1)');
+  assert.deepEqual(cards().map(c => c.getAttribute('data-finding-id')), ['K-2']);
+  clickChip('전체');
+  assert.equal(cards().length, 4);
+
+  // Korean labels for the 7 known tokens; unknown tokens and stored data stay verbatim.
+  const k1 = cards().find(c => c.getAttribute('data-finding-id') === 'K-1');
+  const head = k1.find(n => String(n.className).includes('w8-finding-head')).textContent;
+  assert.match(head, /수치 불일치/);
+  assert.doesNotMatch(head, /numerical_mismatch|아님/, 'raw token and duplicate verdict stay out of the title');
+  assert.doesNotMatch(cards().find(c => c.getAttribute('data-finding-id') === 'K-3').find(n => String(n.className).includes('w8-finding-head')).textContent, /맞음/);
+  assert.ok(k1.find(n => n.tagName === 'P' && n.textContent === '모순'));
+  assert.ok(k1.find(n => n.tagName === 'P' && n.textContent === 'custom_token'));
+  const stored = h.handle.runs()[1].findings[0];
+  assert.equal(stored.findingType, 'numerical_mismatch');
+  assert.equal(stored.evidence[0].relation, 'contradicts');
+
+  // Each evidence quote gets its own 원문에서 보기 that locates that quote.
+  const locateButtons = k1.findAll(n => n.tagName === 'BUTTON' && n.textContent === '원문에서 보기');
+  assert.equal(locateButtons.length, 3, 'two evidence buttons plus the finding button');
+  locateButtons[0].click();
+  assert.equal(located.at(-1).quote, 'Table 1 reports mean age 62.4 years');
+  assert.ok(Number.isInteger(located.at(-1).pageIndex));
+  assert.equal(located.at(-1).label, 'Results');
+
+  // Dynamic fields carry deterministic names (no id) and the simplified page label.
+  const runId = h.handle.runs()[1].id;
+  const locFields = k1.findAll(n => n.tagName === 'INPUT' || n.tagName === 'SELECT');
+  assert.deepEqual(locFields.map(n => n.name), ['loc-page-' + runId + '-0', 'loc-label-' + runId + '-0', 'loc-seg-' + runId + '-0'].slice(0, locFields.length));
+  assert.ok(locFields.length >= 2);
+  assert.ok(locFields.every(n => !n.id));
+  assert.equal(locFields[0].placeholder, '쪽 번호 (1부터)');
+  assert.ok(k1.find(n => n.tagName === 'LABEL' && n.textContent.startsWith('쪽 번호 (1부터)')));
+  assert.equal(k1.textContent.includes('물리 페이지'), false);
+  const runInputs = h.host.querySelector('#w8-blue-runs-list').findAll(n => n.tagName === 'INPUT').map(n => n.name);
+  assert.deepEqual(runInputs, ['run-model-2', 'run-cond-2'], 'run #2 is the active run filter');
+  assert.equal(h.host.querySelector('#w8-blue-prompt-text').rows, 7);
+});
+
+test('grading evidence offers 원문에서 보기 and grading controls carry deterministic names', async () => {
+  const gradingSource = await readFile(fileURLToPath(new URL('../dist/w8-grading.js', import.meta.url)), 'utf8');
+  const doc = makeDoc();
+  const ls = makeStorage();
+  class OptionEl extends El {
+    constructor(text, value){ super('option', doc); this.textContent = text; this.value = value; }
+  }
+  El.prototype.add = function(option){ this.append(option); };
+  const sandbox = { CustomEvent, Event, document: doc, localStorage: ls, Option: OptionEl };
+  sandbox.window = sandbox;
+  vm.runInNewContext(gradingSource, sandbox, { filename: 'w8-grading.js' });
+  const run = { id: 'run-g', fileHash: PDF_V1_SHA, status: 'ok', findings: [
+    { id: 'F1', pageIndex: 2, locationLabel: 'Table 1', quote: 'mean age 62.4 years', rationale: 'r' },
+    { id: 'F2', pageIndex: null, quote: '', rationale: 'unlocated, no quote' }
+  ] };
+  sandbox.FalsifyW8Grading.capture(PDF_V1_SHA, [{ id: 'e1', pageIndex: 2, originalText: '62.4', newText: '64.2' }]);
+  const saved = JSON.parse(ls.getItem('falsify.w8.grading.' + PDF_V1_SHA));
+  saved.decisions[JSON.stringify(['run-g', 'e1'])] = { links: ['F1', 'F2'] };
+  ls.setItem('falsify.w8.grading.' + PDF_V1_SHA, JSON.stringify(saved));
+  const host = new El('div', doc);
+  sandbox.FalsifyW8Grading.renderCards(host, run, ls);
+  const boxes = host.findAll(n => n.className === 'booth-edit-evidence');
+  assert.equal(boxes.length, 2);
+  assert.equal(boxes[1].find(n => n.tagName === 'BUTTON'), null, 'no quote and no page -> no locate button');
+  const seen = [];
+  doc.addEventListener('falsify:blue-locate', e => seen.push(e.detail));
+  boxes[0].find(n => n.tagName === 'BUTTON' && n.textContent === '원문에서 보기').click();
+  assert.deepEqual(seen.map(d => ({ ...d })), [{ quote: 'mean age 62.4 years', pageIndex: 2, page: 3, label: 'Table 1' }]);
+  assert.equal(host.find(n => n.tagName === 'SELECT').name, 'grade-verdict-0');
+  assert.deepEqual(host.findAll(n => n.tagName === 'INPUT').map(n => n.name), ['grade-link-0-0', 'grade-link-0-1']);
+  delete El.prototype.add;
+});

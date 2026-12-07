@@ -74,6 +74,16 @@
     line.append(element('del', edit.originalText), ' → ', element('ins', edit.newText || '(지움)'));
     return line;
   }
+  function locateButton(finding, quote) {
+    const located = Number.isInteger(finding.pageIndex);
+    if (!quote && !located) return null;
+    const button = element('button', '원문에서 보기', 'button secondary booth-btn line slim');
+    button.type = 'button';
+    button.addEventListener('click', () => document.dispatchEvent(new CustomEvent('falsify:blue-locate', {
+      detail: { quote, pageIndex: finding.pageIndex, page: located ? finding.pageIndex + 1 : undefined, label: finding.locationLabel || '' }
+    })));
+    return button;
+  }
   function addEvidence(card, row, run) {
     for (const id of row.links) {
       const finding = run.findings.find(f => f.id === id);
@@ -83,6 +93,8 @@
       box.append(element('strong', 'BLUE 근거 · ' + id, 'booth-klab'));
       if (match.quote || finding.quote) box.append(element('blockquote', match.quote || finding.quote, 'booth-quote'));
       if (match.rationale || finding.rationale) box.append(element('p', match.rationale || finding.rationale, 'booth-small'));
+      const button = locateButton(finding, match.quote || finding.quote || '');
+      if (button) box.append(button);
       card.append(box);
     }
   }
@@ -96,7 +108,7 @@
     storage.setItem(key(run.fileHash), JSON.stringify(data));
     document.dispatchEvent(new CustomEvent('falsify:w8-grading-change', { detail: { fileHash: run.fileHash, runId: run.id } }));
   }
-  function correction(row, run, storage) {
+  function correction(row, run, storage, index) {
     const details = element('details', undefined, 'w8-grading-links');
     details.append(element('summary', '판정 보완'));
     const status = element('span', '', 'booth-feedback');
@@ -107,6 +119,7 @@
     }
     const label = element('label', '판정 ', 'w8-grading-select-row');
     const select = element('select');
+    select.name = 'grade-verdict-' + index;
     select.add(new Option('자동 판정', 'auto'));
     for (const [value, [text]] of Object.entries(badges)) select.add(new Option(text, value));
     select.value = row.saved.verdict || 'auto';
@@ -114,10 +127,11 @@
     label.append(select);
     details.append(label, status);
     const active = new Set(row.links);
-    for (const finding of run.findings) {
+    for (const [fi, finding] of run.findings.entries()) {
       const option = element('label', undefined, 'w8-grading-link-opt');
       const box = element('input');
       box.type = 'checkbox';
+      box.name = 'grade-link-' + index + '-' + fi;
       box.checked = active.has(finding.id);
       box.addEventListener('change', () => {
         if (box.checked) active.add(finding.id);
@@ -144,7 +158,7 @@
         element('span', badge, 'booth-edit-verdict ' + kind));
       card.append(head, diff(row.edit));
       addEvidence(card, row, run);
-      const details = correction(row, run, storage);
+      const details = correction(row, run, storage, index);
       const previousCard = previous[index + 1];
       if (previousCard?.dataset.run === run.id && previousCard.querySelector('details')?.open) details.open = true;
       card.dataset.run = run.id;

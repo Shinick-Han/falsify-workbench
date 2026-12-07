@@ -206,8 +206,16 @@
     if(f.zeroDropRecovered || f.verdictLabel === '확인필요' || f.status === 'unresolved'){
       return { text: f.verdictLabel || '확인필요', kind: 'partial' };
     }
+    if(f.verdictLabel === '맞음') return { text: '맞음', kind: 'ok' };
     if(f.verdictLabel) return { text: f.verdictLabel, kind: 'caught' };
     return { text: '지적', kind: 'excluded' };
+  }
+  const KO_LABELS = {
+    numerical_mismatch: '수치 불일치', table_inconsistency: '표 불일치', method_concern: '방법론 의문',
+    citation_error: '참고문헌 오류', contradicts: '모순', supports: '근거', references: '참조'
+  };
+  function koLabel(token){
+    return Object.hasOwn(KO_LABELS, token) ? KO_LABELS[token] : token;
   }
   function formatGradingSub(g, metaParts){
     const parts = [];
@@ -238,16 +246,18 @@
     return { state: 'partial', stamp: { kind: 'fail', word: '부분 적발', latin: 'PARTIAL', wide: true }, lead: '적발 ' + g.detected + '곳 · ', strong: '부분 적발 ' + g.partial + '곳', sub };
   }
   function formatFindingCounts(findings){
-    let definite = 0, checkNeeded = 0, excluded = 0;
+    let definite = 0, checkNeeded = 0, correct = 0, excluded = 0;
     for(const f of findings){
       const kind = findingVerdictInfo(f).kind;
       if(kind === 'caught') definite++;
       else if(kind === 'partial') checkNeeded++;
+      else if(kind === 'ok') correct++;
       else if(f.status === 'rejected') excluded++;
     }
     const counts = [];
     if(definite) counts.push('아님 ' + definite + '건');
     if(checkNeeded) counts.push('확인필요 ' + checkNeeded + '건');
+    if(correct) counts.push('맞음 ' + correct + '건');
     if(excluded) counts.push('제외 ' + excluded + '건');
     return counts.length ? counts : ['지적 ' + findings.length + '건'];
   }
@@ -741,6 +751,7 @@
       copyStatus: '',
       filterRunId: 'all',
       filterUnmatchedOnly: false,
+      filterVerdict: 'all',
       lastEmittedSig: null,
       destroyed: false,
       timers: new Set(),
@@ -1920,7 +1931,7 @@
       nodes.conditionInput.addEventListener('input', () => { st.condition = nodes.conditionInput.value; savePromptDraft(); });
       nodes.teamPromptFile = createEl(d.doc, 'input', { id: 'w8-blue-team-prompt-file', type: 'file', accept: '.txt,.md,.json,text/plain,text/markdown,application/json', 'aria-label': '프롬프트 파일 불러오기' });
       nodes.teamPromptFile.addEventListener('change', () => { if(nodes.teamPromptFile.files?.[0]) void loadTeamPromptFile(nodes.teamPromptFile.files[0]); });
-      nodes.promptText = createEl(d.doc, 'textarea', { id: 'w8-blue-prompt-text', rows: 4, spellcheck: false, 'aria-label': 'BLUE 검수 지시문' });
+      nodes.promptText = createEl(d.doc, 'textarea', { id: 'w8-blue-prompt-text', rows: 7, spellcheck: false, 'aria-label': 'BLUE 검수 지시문' });
       nodes.promptText.addEventListener('input', editPromptText);
       nodes.promptName = createEl(d.doc, 'input', { id: 'w8-blue-prompt-name', className: 'w8-blue-prompt-name', type: 'text', placeholder: '저장할 프롬프트 이름', 'aria-label': '저장할 프롬프트 이름' });
       nodes.promptSaveBtn = createEl(d.doc, 'button', { id: 'w8-blue-prompt-save', type: 'button', className: 'button secondary', textContent: '저장' });
@@ -2137,10 +2148,7 @@
       nodes.tabExternal.addEventListener('click', () => { st.mode = 'external'; st.lastTerminalState = st.hostedError = ''; if(nodes.launcherDetails) nodes.launcherDetails.open = true; render(); });
 
       nodes.launcherTitle = createEl(d.doc, 'h2', { id: 'w8-blue-title', className: 'booth-myai-title', tabindex: '-1', textContent: 'BLUE 검수' });
-      nodes.launcherSummary = createEl(d.doc, 'summary', { id: 'w8-blue-launcher-summary', className: 'w8-blue-launcher-summary' },
-        createEl(d.doc, 'span', { className: 'step-head w8-blue-runner-head' },
-          createEl(d.doc, 'span', { className: 'booth-lab', textContent: 'BLUE REVIEW' }),
-          nodes.launcherTitle));
+      nodes.launcherSummary = createEl(d.doc, 'summary', { id: 'w8-blue-launcher-summary', className: 'w8-blue-launcher-summary', textContent: '다시 검수 · 내 AI' });
       nodes.launcherBody = createEl(d.doc, 'div', { id: 'w8-blue-launcher-body', className: 'w8-blue-launcher-body' },
         createEl(d.doc, 'div', { className: 'booth-tabs w8-review-tabs', role: 'group', 'aria-label': 'BLUE 검수 경로' }, nodes.tabHosted, nodes.tabExternal),
         buildHostedPanel(),
@@ -2152,6 +2160,9 @@
       nodes.launcherDetails.open = true;
 
       const header = createEl(d.doc, 'section', { className: 'role-step document-red booth-panel w8-blue-runner', id: 'w8-blue-adapter', 'aria-labelledby': 'w8-blue-title' },
+        createEl(d.doc, 'div', { className: 'step-head w8-blue-runner-head' },
+          createEl(d.doc, 'span', { className: 'booth-lab', textContent: 'BLUE REVIEW' }),
+          nodes.launcherTitle),
         nodes.launcherDetails);
 
       nodes.resultsSummary = createEl(d.doc, 'p', { id: 'w8-blue-results-summary', className: 'booth-small muted', role: 'status', 'aria-live': 'polite' });
@@ -2308,8 +2319,8 @@
       }
       if(run.report) card.append(createEl(d.doc, 'p', { className: 'muted', textContent: '검토 메모: ' + run.report.slice(0, 280) }));
 
-      const modelInput = createEl(d.doc, 'input', { type: 'text', value: cleanModel(run.model), maxLength: 120, placeholder: '모델명', 'aria-label': '실행 #' + runNumber + ' 모델명' });
-      const condInput = createEl(d.doc, 'input', { type: 'text', value: cleanStr(run.condition), maxLength: 160, placeholder: '실행 조건', 'aria-label': '실행 #' + runNumber + ' 조건' });
+      const modelInput = createEl(d.doc, 'input', { type: 'text', name: 'run-model-' + runNumber, value: cleanModel(run.model), maxLength: 120, placeholder: '모델명', 'aria-label': '실행 #' + runNumber + ' 모델명' });
+      const condInput = createEl(d.doc, 'input', { type: 'text', name: 'run-cond-' + runNumber, value: cleanStr(run.condition), maxLength: 160, placeholder: '실행 조건', 'aria-label': '실행 #' + runNumber + ' 조건' });
       const saveBtn = createEl(d.doc, 'button', { type: 'button', className: 'button secondary', textContent: '메타 저장' });
       saveBtn.addEventListener('click', () => updateRunMeta(run.id, { model: modelInput.value, condition: condInput.value }));
       const row = createEl(d.doc, 'div', { className: 'button-row' }, saveBtn);
@@ -2327,7 +2338,7 @@
     function findingTitle(run, runNumber, f, findingIndex){
       const pageLabel = Number.isInteger(f.pageIndex) ? (f.pageIndex + 1) + '쪽' : '위치 미지정';
       const parts = ['#' + runNumber + ' ' + (run.detector || 'BLUE'), cleanStr(f.id) || ('F-' + (findingIndex + 1)), pageLabel];
-      for(const val of [f.locationLabel, f.findingType, f.verdictLabel, f.severity, f.status]) if(val) parts.push(val);
+      for(const val of [f.locationLabel, koLabel(f.findingType), f.severity]) if(val) parts.push(val);
       if(f.confidence) parts.push('확신 ' + f.confidence);
       return parts.join(' · ');
     }
@@ -2347,13 +2358,18 @@
       if(ev.length){
         const wrap = createEl(d.doc, 'div', { className: 'booth-edit-evidence' });
         wrap.append(createEl(d.doc, 'p', { className: 'booth-klab gap', textContent: '대응 근거' }));
-        for(const e of ev){
-          if(e.relation) wrap.append(createEl(d.doc, 'p', { className: 'booth-small', textContent: e.relation }));
-          if(e.quote) wrap.append(createEl(d.doc, 'blockquote', { className: 'booth-quote', translate: 'no', textContent: e.quote }));
-        }
+        for(const e of ev) appendEvidenceItem(wrap, f, e);
         card.append(wrap);
       }
       if(f.uncertainty) card.append(createEl(d.doc, 'p', { className: 'booth-small muted', textContent: '추가로 필요한 정보: ' + f.uncertainty }));
+    }
+    function appendEvidenceItem(wrap, f, e){
+      if(e.relation) wrap.append(createEl(d.doc, 'p', { className: 'booth-small', textContent: koLabel(e.relation) }));
+      if(e.quote) wrap.append(createEl(d.doc, 'blockquote', { className: 'booth-quote', translate: 'no', textContent: e.quote }));
+      if(!e.quote && !Number.isInteger(e.pageIndex)) return;
+      const btn = createEl(d.doc, 'button', { type: 'button', className: 'button text-button booth-btn slim', textContent: '원문에서 보기' });
+      btn.addEventListener('click', () => locateFinding({ quote: e.quote, pageIndex: e.pageIndex ?? f.pageIndex, locationLabel: f.locationLabel }));
+      wrap.append(createEl(d.doc, 'div', { className: 'button-row w8-finding-actions' }, btn));
     }
     function appendCandidateButtons(card, runId, findingIndex, f, segments){
       if(f.pageIndex !== null || !Array.isArray(f.matches) || !f.matches.length) return;
@@ -2370,11 +2386,12 @@
       card.append(row);
     }
     function buildLocationDetails(runId, findingIndex, f, segments){
-      const pageInput = createEl(d.doc, 'input', { type: 'number', min: 1, max: 9999, step: 1, value: Number.isInteger(f.pageIndex) ? String(f.pageIndex + 1) : '', placeholder: '물리 페이지 (1부터)', 'aria-label': '물리 페이지 번호' });
-      const locInput = createEl(d.doc, 'input', { type: 'text', maxLength: 240, value: cleanStr(f.locationLabel), placeholder: '예: Results / Table 1', 'aria-label': '위치(절·그림·표)' });
+      const key = runId + '-' + findingIndex;
+      const pageInput = createEl(d.doc, 'input', { type: 'number', name: 'loc-page-' + key, min: 1, max: 9999, step: 1, value: Number.isInteger(f.pageIndex) ? String(f.pageIndex + 1) : '', placeholder: '쪽 번호 (1부터)', 'aria-label': '쪽 번호' });
+      const locInput = createEl(d.doc, 'input', { type: 'text', name: 'loc-label-' + key, maxLength: 240, value: cleanStr(f.locationLabel), placeholder: '예: Results / Table 1', 'aria-label': '위치(절·그림·표)' });
       let segSelect = null;
       if(segments.length){
-        segSelect = createEl(d.doc, 'select', { 'aria-label': '원문 구간 선택' }, createEl(d.doc, 'option', { value: '', textContent: '원문 구간 선택 (선택)' }));
+        segSelect = createEl(d.doc, 'select', { name: 'loc-seg-' + key, 'aria-label': '원문 구간 선택' }, createEl(d.doc, 'option', { value: '', textContent: '원문 구간 선택 (선택)' }));
         segments.forEach((s, si) => {
           const pIdx = Number.isInteger(s.pageIndex) ? s.pageIndex : si;
           segSelect.append(createEl(d.doc, 'option', { value: s.id, textContent: (pIdx + 1) + '쪽 · ' + (s.label || s.id) }));
@@ -2395,7 +2412,7 @@
       return createEl(d.doc, 'details', { className: 'red-help' },
         createEl(d.doc, 'summary', { textContent: f.pageIndex === null ? '위치 연결·보완 (미지정)' : '위치 보완' }),
         createEl(d.doc, 'div', { className: 'hosted-ai-grid' },
-          createEl(d.doc, 'label', {}, '물리 페이지 (1부터)', pageInput), createEl(d.doc, 'label', {}, '위치 (절·그림·표)', locInput)),
+          createEl(d.doc, 'label', {}, '쪽 번호 (1부터)', pageInput), createEl(d.doc, 'label', {}, '위치 (절·그림·표)', locInput)),
         segSelect ? createEl(d.doc, 'label', {}, '원문 구간 연결', segSelect) : null,
         createEl(d.doc, 'div', { className: 'button-row' }, saveBtn));
     }
@@ -2431,11 +2448,27 @@
         nodes.runFilterBar.append(btn);
       });
     }
-    function renderFilterButtons(allRuns, totalUnmatched){
+    const VERDICT_CHOICES = [['caught', '아님'], ['partial', '확인필요'], ['ok', '맞음']];
+    function appendVerdictChoices(findings){
+      const counts = {};
+      for(const f of findings){ const kind = findingVerdictInfo(f).kind; counts[kind] = (counts[kind] || 0) + 1; }
+      const present = VERDICT_CHOICES.filter(([kind]) => counts[kind]);
+      if(present.length < 2){ st.filterVerdict = 'all'; return false; }
+      if(!counts[st.filterVerdict]) st.filterVerdict = 'all';
+      const chip = (value, text) => {
+        const on = st.filterVerdict === value;
+        const btn = createEl(d.doc, 'button', { type: 'button', className: on ? 'booth-chip on' : 'booth-chip', 'aria-pressed': String(on), textContent: text });
+        btn.addEventListener('click', () => { st.filterVerdict = value; renderResults(); });
+        nodes.runFilterBar.append(btn);
+      };
+      chip('all', '전체');
+      for(const [kind, label] of present) chip(kind, label + ' (' + counts[kind] + ')');
+      return true;
+    }
+    function renderFilterButtons(allRuns, totalUnmatched, runFindings){
       const compare = allRuns.length > 1;
       nodes.resultsTitle.textContent = compare ? '검수 결과 · 전체 실행 비교' : '항목별 AI 검증 결과';
       nodes.resultsSummary.hidden = !compare;
-      nodes.runFilterBar.hidden = !compare && !totalUnmatched;
       if(compare) appendRunChoices(allRuns);
       if(totalUnmatched > 0){
         const umBtn = createEl(d.doc, 'button', { type: 'button', className: st.filterUnmatchedOnly ? 'booth-chip on' : 'booth-chip', 'aria-pressed': String(st.filterUnmatchedOnly), textContent: '위치 미지정만 (' + totalUnmatched + ')' });
@@ -2444,6 +2477,8 @@
       }else{
         st.filterUnmatchedOnly = false;
       }
+      const verdictChips = appendVerdictChoices(runFindings);
+      nodes.runFilterBar.hidden = !compare && !totalUnmatched && !verdictChips;
     }
     function collectOpenDetails(container, keyFn){
       const openKeys = new Set();
@@ -2457,11 +2492,15 @@
       }
       return openKeys;
     }
+    function findingVisible(f){
+      if(st.filterUnmatchedOnly && f.pageIndex !== null) return false;
+      return st.filterVerdict === 'all' || findingVerdictInfo(f).kind === st.filterVerdict;
+    }
     function renderVisibleFindings(visiblePairs, segments, openKeys){
       let count = 0;
       for(const { run, runNumber } of visiblePairs){
         if(!run.findings.length){
-          if(!st.filterUnmatchedOnly){
+          if(!st.filterUnmatchedOnly && st.filterVerdict === 'all'){
             nodes.findingsList.append(createEl(d.doc, 'article', { className: 'hosted-ai-candidate booth-declared-item w8-finding-card', 'data-run-id': run.id },
               createEl(d.doc, 'div', { className: 'booth-declared-head hosted-ai-candidate-head' },
                 createEl(d.doc, 'strong', { className: 'booth-klab w8-finding-head', textContent: '#' + runNumber + ' ' + (run.detector || 'BLUE') + ' · 지적 0건' }),
@@ -2471,7 +2510,7 @@
           continue;
         }
         run.findings.forEach((f, idx) => {
-          if(st.filterUnmatchedOnly && f.pageIndex !== null) return;
+          if(!findingVisible(f)) return;
           count++;
           const card = buildFindingCard(run, runNumber, f, idx, segments);
           const fid = card.getAttribute('data-finding-id');
@@ -2695,7 +2734,6 @@
       const changedPaper = hash !== layout.hash;
       if (changedPaper || count !== layout.completedRuns) nodes.findingsDetails.open = count > 0;
       if (changedPaper || !count) nodes.runsDetails.open = false;
-      nodes.launcherTitle.textContent = count ? '다시 검수 · 내 AI' : 'BLUE 검수';
       if (attention && attention !== layout.attention) nodes.launcherDetails.open = true;
       else if (changedPaper || state !== layout.state || count !== layout.completedRuns) {
         nodes.launcherDetails.open = state !== 'results' || Boolean(attention);
@@ -2708,9 +2746,9 @@
       const hostedCount = allRuns.filter(r => r.detector === DETECTOR_HOSTED).length;
       const extCount = allRuns.filter(r => r.detector === DETECTOR_EXTERNAL).length;
       nodes.resultsSummary.textContent = '전체 실행 ' + allRuns.length + '건 (내장 ' + hostedCount + ' · 내 AI ' + extCount + ') · 전체 지적 ' + totalFindings + '건' + (totalUnmatched ? ' · 위치 미지정 ' + totalUnmatched + '건' : '');
-      renderFilterButtons(allRuns, totalUnmatched);
-      renderComparisonTable(allRuns);
       const visiblePairs = allRuns.map((r, i) => ({ run: r, runNumber: i + 1 })).filter(p => st.filterRunId === 'all' || p.run.id === st.filterRunId);
+      renderFilterButtons(allRuns, totalUnmatched, visiblePairs.flatMap(p => p.run.findings));
+      renderComparisonTable(allRuns);
       for(const { run, runNumber } of visiblePairs){
         const runCard = buildRunCard(run, runNumber);
         if(openRunMetaIds.has(run.id)){
@@ -2777,6 +2815,7 @@
     function resetForNewArtifact(nextArt, preserveCopyEpoch){
       st.filterRunId = 'all';
       st.filterUnmatchedOnly = false;
+      st.filterVerdict = 'all';
       st.externalStatus = '';
       st.externalError = '';
       st.copyStatus = '';
