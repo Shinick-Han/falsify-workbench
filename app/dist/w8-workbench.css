@@ -77,8 +77,8 @@ html[data-w8-workbench] .skip-link { display: block; background: var(--ev-card);
 html[data-w8-workbench] .skip-link:not(:focus) { clip-path: inset(50%); opacity: 0; pointer-events: none; }
 
 .w8-filebar, .w8-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-.w8-filebar { justify-content: space-between; margin: 4px 0 14px; }
-#w8-name { min-width: 0; overflow-wrap: anywhere; }
+.w8-filebar { justify-content: flex-start; margin: 4px 0 14px; }
+#w8-name { margin-right: auto; min-width: 0; overflow-wrap: anywhere; }
 .w8-tabs { gap: 18px; margin-bottom: 18px; border-bottom: 1px solid var(--ev-hair); }
 .w8-tabs button { min-height: 44px; padding: 0 2px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ev-muted); cursor: pointer; }
 .w8-tabs [aria-current] { border-bottom-color: var(--ev-ink); color: var(--ev-ink); font-weight: 600; }
@@ -104,6 +104,7 @@ html[data-w8-workbench] .skip-link:not(:focus) { clip-path: inset(50%); opacity:
 #w8-blue { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 18px; min-width: 0; }
 .w8-blue-ticket-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; }
 #w8-blue-ticket[data-state] { width: 100%; max-width: 100%; }
+#w8-blue-ticket[data-state="completed"] .booth-stamp.void { color: var(--ev-ink-2); }
 #w8-blue-ticket-wait[data-poll="stopped"] .booth-track i { left: 0; width: 100%; opacity: .3; transform: none; animation: none; }
 .w8-blue-body { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 16px; min-width: 0; }
 #w8-blue-body[data-results="empty"] #w8-blue-results { display: none; }
@@ -126,14 +127,16 @@ html[data-w8-workbench] .skip-link:not(:focus) { clip-path: inset(50%); opacity:
 #w8-review .w8-blue-launcher-details { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; max-width: 100%; }
 #w8-review .w8-blue-launcher-summary {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  min-height: 44px; cursor: pointer; list-style: none;
+  min-height: 44px; padding: 8px 14px; border: 1px solid var(--ev-hair); border-radius: 8px; background: var(--ev-soft);
+  color: var(--ev-ink); font-size: 14px; font-weight: 500; cursor: pointer; list-style: none;
 }
 #w8-review .w8-blue-launcher-summary::-webkit-details-marker { display: none; }
 #w8-review .w8-blue-launcher-summary::after {
   content: "열기 ▾"; flex: none; font-size: 12.5px; font-weight: 500; color: var(--ev-muted); white-space: nowrap;
 }
 #w8-review .w8-blue-launcher-details[open] > .w8-blue-launcher-summary::after { content: "접기 ▴"; }
-#w8-blue-body[data-results="empty"] .w8-blue-launcher-summary::after { display: none; }
+#w8-blue-body[data-results="empty"] .w8-blue-launcher-summary { display: none; }
+#w8-blue-body[data-results="empty"] .w8-blue-launcher-body { margin-top: 0; }
 #w8-review .w8-blue-launcher-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 12px; min-width: 0; max-width: 100%; }
 #w8-review .w8-blue-launcher-body > * { min-width: 0; max-width: 100%; }
 #w8-review .w8-blue-runner-head { display: grid; gap: 2px; margin: 0; min-width: 0; }
@@ -163,12 +166,19 @@ html[data-w8-workbench] .skip-link:not(:focus) { clip-path: inset(50%); opacity:
 #w8-blue-adapter .hosted-ai-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; max-width: 100%; }
 #w8-review select, #w8-review input[type=text], #w8-review input[type=password], #w8-review input[type=number] {
   width: 100%; max-width: 100%; min-width: 0; min-height: 44px; padding: 8px 10px;
-  border: 1px solid var(--ev-line); border-radius: 6px; background: var(--ev-soft); color: var(--ev-ink); font: inherit; font-size: 14px;
+  border: 1px solid var(--ev-line); border-radius: 6px; background: var(--ev-soft); color: var(--ev-ink); font: inherit; font-size: 14px; font-weight: 400;
 }
 #w8-review input[type=file] { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; font-size: 13px; }
-#w8-review textarea { width: 100%; max-width: 100%; min-width: 0; min-height: 110px; font-size: 14px; }
+#w8-review textarea { width: 100%; max-width: 100%; min-width: 0; min-height: 110px; font-size: 14px; font-weight: 400; }
+#w8-review #w8-blue-prompt-text { min-height: 160px; resize: vertical; }
 #w8-review details.red-help { border-top: 1px solid var(--ev-hair); padding-top: 10px; margin: 4px 0 0; min-width: 0; }
-#w8-review details.red-help > summary { min-height: 40px; display: flex; align-items: center; font-size: 13px; font-weight: 500; color: var(--ev-ink-2); cursor: pointer; }
+#w8-review details.red-help > summary { min-height: 40px; display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 500; color: var(--ev-ink-2); cursor: pointer; list-style: none; }
+#w8-review details.red-help > summary::-webkit-details-marker { display: none; }
+#w8-review details.red-help > summary::after { content: "열기 ▾"; flex: none; font-size: 12px; color: var(--ev-muted); }
+#w8-review details.red-help[open] > summary::after { content: "접기 ▴"; }
+/* Checkbox rows: label text beside the box (box sizing from styles.css .check-row input) */
+#w8-review .check-row, #w8-csv .check-row { display: flex; align-items: flex-start; gap: 8px; font-weight: 400; cursor: pointer; }
+#w8-csv [data-w8-runs] { display: grid; gap: 8px; }
 
 /* Results panel, folded disclosures, event-style findings, and run details */
 #w8-review .w8-blue-results-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
@@ -200,6 +210,7 @@ html[data-w8-workbench] .skip-link:not(:focus) { clip-path: inset(50%); opacity:
 #w8-review .w8-finding-head-main { display: grid; gap: 2px; min-width: 0; flex: 1 1 180px; }
 #w8-review .w8-finding-head { font-weight: 500; overflow-wrap: anywhere; }
 #w8-review .w8-finding-actions { margin-top: 4px; }
+#w8-review .booth-edit-verdict.ok { background: rgba(47, 91, 79, .11); color: var(--ev-pass); }
 #w8-review .ledger-table-wrap { overflow-x: auto; }
 #w8-review .hosted-ai-candidate, #w8-review .hosted-ai-item { overflow-wrap: anywhere; }
 #w8-review .form-feedback.error { color: var(--ev-fail); }
@@ -273,7 +284,8 @@ html[data-w8-workbench] .skip-link:not(:focus) { clip-path: inset(50%); opacity:
   .w8-blue-body[data-results="empty"] { grid-template-columns: minmax(0, 620px); }
 }
 @media (min-width:1100px) {
-  #w8-session:has(#w8-review[data-blue-layout="split"]) { width: var(--dk-wide); margin-left: calc((100% - var(--dk-wide)) / 2); }
+  #w8-session:has(#w8-review[data-blue-layout="split"]),
+  #w8-main:has(#w8-review[data-blue-layout="split"]) #w8-sync { width: var(--dk-wide); margin-left: calc((100% - var(--dk-wide)) / 2); }
   #w8-review[data-blue-layout="split"] { width: 100%; }
   #w8-review[data-blue-layout="split"] #w8-blue-ticket { width: 100%; grid-template-columns: minmax(0, 1fr) 200px; }
   #w8-review[data-blue-layout="split"] #w8-blue-ticket::before, #w8-review[data-blue-layout="split"] #w8-blue-ticket::after { right: 200px; }

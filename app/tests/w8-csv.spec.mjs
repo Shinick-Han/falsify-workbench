@@ -905,3 +905,22 @@ test('user-selected condition B updates filename/rows, clearing falls back to pe
 
   ctrl.destroy();
 });
+
+test('dynamic CSV fields carry deterministic names and the CSV column header keeps 물리 페이지', () => {
+  const { doc, host, storage } = createDom();
+  const ctrl = W8.mount(host, {
+    document: doc,
+    storage,
+    runs: () => [makeSampleRun({ id: 'r1', runNumber: 1 }), makeSampleRun({ id: 'r2', runNumber: 2 })],
+    download: () => {},
+  });
+  const field = name => ctrl.element.find(n => n.getAttribute('data-w8-field') === name);
+  assert.equal(field('participant').name, 'csv-participant');
+  assert.equal(field('condition').name, 'csv-condition');
+  const boxes = ctrl.element.findAll(n => n.tagName === 'INPUT' && n.type === 'checkbox');
+  assert.deepEqual(boxes.map(b => b.name), ['csv-run-0', 'csv-run-1']);
+  assert.ok(boxes.every(b => b.parentNode.className === 'check-row'));
+  assert.ok(W8.COLUMNS.includes('물리 페이지'));
+  assert.ok(W8.toCsv([], {}).includes(',물리 페이지,'));
+  ctrl.destroy();
+});

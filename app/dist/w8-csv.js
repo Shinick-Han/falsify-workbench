@@ -461,6 +461,7 @@
     input.type = 'text';
     input.maxLength = 64;
     input.placeholder = placeholder;
+    input.name = 'csv-' + field;
     input.setAttribute('data-w8-field', field);
     input.setAttribute('aria-label', labelText);
     input.value = value;
@@ -729,6 +730,7 @@
         row.className = 'check-row';
         const box = makeEl(doc, 'input');
         box.type = 'checkbox';
+        box.name = 'csv-run-' + i;
         box.checked = state.selectedKeys.has(norm.key);
         box.setAttribute('data-w8-run-id', norm.id || norm.key);
         box.addEventListener('change', () => {

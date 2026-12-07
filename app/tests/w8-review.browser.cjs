@@ -68,6 +68,20 @@ async function check() {
     assert.equal(text.split('unlocated synthetic text').length > 2, true);
     const rows = await page.evaluate(() => FalsifyW8Blue.runs().map(r => r.findings.length));
     assert.deepEqual(rows, [5,5]);
+    // Header title sits outside <summary>; dynamic fields are named; inputs and disclosures read cleanly.
+    assert.equal(await page.locator('#w8-review summary #w8-blue-title, #w8-review summary [tabindex]').count(), 0);
+    const ui = await page.locator('#w8-review').evaluate(root => {
+      const style = (sel, prop, pseudo) => getComputedStyle(root.querySelector(sel), pseudo)[prop];
+      return {
+        unnamed: [...root.querySelectorAll('input, select, textarea')].filter(n => !n.id && !n.name).length,
+        promptMinHeight: style('#w8-blue-prompt-text', 'minHeight'),
+        inputWeight: style('#w8-blue-external-model', 'fontWeight'),
+        checkRow: style('#w8-csv .check-row', 'display'),
+        disclosure: style('details.red-help:not([open]) > summary', 'content', '::after'),
+        evidenceButtons: root.querySelector('#w8-blue-findings-list article .booth-edit-evidence').querySelectorAll('button').length
+      };
+    });
+    assert.deepEqual(ui, {unnamed: 0, promptMinHeight: '160px', inputWeight: '400', checkRow: 'flex', disclosure: '"열기 ▾"', evidenceButtons: 1});
     await page.reload();
     await page.locator('#w8-blue-findings-list article').first().waitFor();
     assert.equal(await page.locator('#w8-blue-findings-details').evaluate(node => node.open), true);
