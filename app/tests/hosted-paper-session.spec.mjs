@@ -114,7 +114,7 @@ test('paper tools absent keeps the session unavailable and does not mint a guest
   assert.equal(entry.calls.some(call=>call.path==='/v1/ai/guest'),false);
 });
 
-test('open mode mints the guest on the first paperAuth only',async()=>{
+test('open mode paper calls carry no guest token and no Authorization header',async()=>{
   const entry=boot({config:Object.freeze({
     apiBase:'https://worker.test',provider:'confluence',
     hostedAi:Object.freeze({enabled:true,apiBase:'https://worker.test'}),
@@ -122,16 +122,18 @@ test('open mode mints the guest on the first paperAuth only',async()=>{
   }),routes:()=>({status:200,body:Object.assign({},CAPS,{paperTools:{enabled:true}})})});
   live.push(entry);
   await entry.app.ready;
-  assert.equal(entry.mints.count,0,'page load does not mint');
   await until(()=>entry.context.FalsifyHostedPaperSession.available(),'paper tools');
   const first=await entry.context.FalsifyHostedAI.paperAuth();
-  assert.equal(entry.mints.count,1);
   assert.deepEqual(Object.keys(first).sort(),['apiBase','token']);
   assert.equal(first.apiBase,'https://worker.test');
-  assert.equal(first.token,GUEST);
-  const second=await entry.context.FalsifyHostedAI.paperAuth();
-  assert.equal(entry.mints.count,1,'a later paper call reuses the guest');
-  assert.equal(second.token,GUEST);
+  assert.equal(first.token,'');
+  const poll='/api/paper/evidence/jobs/'+'cd'.repeat(16);
+  await entry.context.FalsifyHostedPaperSession.session().request(poll,null);
+  const posted=entry.calls.filter(call=>call.path==='/v1/ai/paper').at(-1);
+  assert.deepEqual(JSON.parse(posted.body),{path:poll,body:null});
+  assert.equal(posted.headers.Authorization,undefined);
+  assert.equal(entry.mints.count,0,'open mode never asks for a guest token');
+  assert.equal(entry.calls.some(call=>call.path==='/v1/ai/guest'),false);
 });
 
 test('a stored member session is reused and paper calls post path plus body',async()=>{

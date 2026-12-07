@@ -327,7 +327,7 @@ test('upload uses raw bytes, content type and an encoded file name, then submits
   assert.equal(body.model,'claude-opus-5-5');
   assert.equal(body.useEvidence,true,'structured evidence is on by default');
   assert.equal(body.effort,'high');
-  assert.match(body.idempotencyKey,/^fssjob-[0-9a-f]{40}$/);
+  assert.match(body.idempotencyKey,/^fssjob-[0-9a-f-]{36}$/);
   assert.ok(!/harness|anthropic|apiKey|provider/i.test(post.body),'no key, provider or harness field is sent');
 
   const runs=runsOf(entry.store);
@@ -369,8 +369,10 @@ test('a model or effort change derives a new key and submits normally instead of
   await until(()=>/완료/.test(entry.text('hosted-ai-job-state')),'first run completes');
 
   entry.$('hosted-ai-run').click();
-  await new Promise(resolve=>setTimeout(resolve,80));
-  assert.equal(posts().length,1,'identical inputs restore the stored job instead of resubmitting');
+  await until(()=>posts().length===2,'identical inputs rerun at once after the first run finished');
+  const rerun=JSON.parse(posts()[1].body);
+  assert.notEqual(rerun.idempotencyKey,first.idempotencyKey,'a finished run never lends its key to the next one');
+  await until(()=>/완료/.test(entry.text('hosted-ai-job-state')),'rerun completes');
 
   entry.$('hosted-ai-model').value='claude-sonnet-5-5';
   entry.$('hosted-ai-model').dispatchEvent(new Event('change'));
@@ -378,21 +380,20 @@ test('a model or effort change derives a new key and submits normally instead of
   entry.$('hosted-ai-effort').dispatchEvent(new Event('change'));
   assert.equal(entry.$('hosted-ai-run').disabled,false);
   entry.$('hosted-ai-run').click();
-  await until(()=>posts().length===2,'a changed model and effort submits a new request');
-  const second=JSON.parse(posts()[1].body);
+  await until(()=>posts().length===3,'a changed model and effort submits a new request');
+  const second=JSON.parse(posts()[2].body);
   assert.equal(second.model,'claude-sonnet-5-5');
   assert.equal(second.effort,'medium');
   assert.equal(second.role,first.role);
   assert.equal(second.prompt,first.prompt);
   assert.equal(second.uploadId,first.uploadId);
-  assert.notEqual(second.idempotencyKey,first.idempotencyKey,'the digest covers model and effort');
-  assert.match(second.idempotencyKey,/^fssjob-[0-9a-f]{40}$/);
-  assert.equal(new Set([first.idempotencyKey,second.idempotencyKey]).size,2);
+  assert.match(second.idempotencyKey,/^fssjob-[0-9a-f-]{36}$/);
+  assert.equal(new Set([first.idempotencyKey,rerun.idempotencyKey,second.idempotencyKey]).size,3);
 
   const runs=Object.values(runsOf(entry.store).runs);
   assert.equal(runs.length,2);
   assert.equal(runs.filter(run=>run.jobId).length,2);
-  assert.deepEqual(runs.map(run=>run.key).sort(),[first.idempotencyKey,second.idempotencyKey].sort());
+  assert.deepEqual(runs.map(run=>run.key).sort(),[rerun.idempotencyKey,second.idempotencyKey].sort());
   assert.ok(!entry.storedText().includes(PROMPT),'the instruction is still not persisted');
 });
 
@@ -1069,6 +1070,34 @@ test('a 401 on job submit ends the session and clears the stored token',async()=
   assert.equal(entry.store.has(SESSION_KEY),false);
   assert.equal(entry.$('hosted-ai-login-form').hidden,false);
   assert.equal(entry.$('hosted-ai-config').hidden,true);
+  assert.match(entry.text('hosted-ai-file-status'),new RegExp('sha256 '+SHA),'the chosen file survives the 401');
+  assert.equal(entry.$('hosted-ai-prompt').value,PROMPT,'the instruction survives the 401');
+});
+
+test('an unconfirmed submit reuses its key on the next click, and only until the job finishes',async()=>{
+  let posts=0;
+  const keys=[];
+  const entry=setup({routes:makeRouter({
+    jobsPost:record=>{
+      posts++;
+      keys.push(JSON.parse(record.body).idempotencyKey);
+      if(posts===1) return 'hang';
+      return {status:202,body:{job:job({state:'completed',result:{counts:{rejected:0,unresolved:0}}}),replayed:posts===2}};
+    }
+  })});
+  await entry.app.ready;
+  await signIn(entry);
+  await selectFile(entry,BYTES);
+  setPrompt(entry,PROMPT);
+  entry.$('hosted-ai-run').click();
+  await until(()=>/제출 응답을 확인하지 못했습니다/.test(entry.text('hosted-ai-error')),'timeout is reported');
+  entry.$('hosted-ai-run').click();
+  await until(()=>posts===2,'the next click resubmits');
+  assert.equal(keys[1],keys[0],'an unconfirmed paid submit keeps its key');
+  await until(()=>/완료/.test(entry.text('hosted-ai-job-state')),'the job completes');
+  entry.$('hosted-ai-run').click();
+  await until(()=>posts===3,'a finished run can be rerun at once');
+  assert.notEqual(keys[2],keys[0]);
 });
 
 test('a 401 on an artifact download ends the session instead of leaving a signed-in panel',async()=>{
@@ -1434,52 +1463,54 @@ test('open mode hides sign-in controls and says the panel is ready without login
   assert.match(entry.text('hosted-ai-intro'),/로그인 없이/);
   assert.match(entry.text('hosted-ai-session'),/로그인 없이/);
   assert.equal(entry.calls.find(call=>call.path==='/v1/ai/capabilities').headers.Authorization,undefined);
-  assert.equal(provider.calls,0,'showing ready does not mint a guest');
   assert.equal(entry.calls.some(call=>String(call.url).includes('127.0.0.1')),false);
-  assert.equal(entry.storedText().includes(GUEST_A),false);
   await prepareOpenRun(entry);
-  assert.equal(provider.calls,0,'choosing a file does not mint a guest');
   entry.$('hosted-ai-run').click();
-  await until(()=>provider.calls===1,'the first run mints one guest');
-  await until(()=>entry.calls.some(call=>call.path==='/v1/ai/uploads'),'upload uses the minted guest');
-  assert.equal(entry.calls.find(call=>call.path==='/v1/ai/uploads').headers.Authorization,'Bearer '+GUEST_A);
-  assert.equal(provider.calls,1);
+  await until(()=>entry.calls.some(call=>call.path==='/v1/ai/jobs'&&call.method==='POST'),'the run is submitted');
+  assert.equal(provider.calls,0,'open mode never asks for a guest token');
+  assert.equal(entry.calls.some(call=>call.path==='/v1/ai/guest'),false);
+  assert.equal(entry.calls.every(call=>call.headers.Authorization===undefined),true,'open mode sends no Authorization header');
+  assert.equal(entry.storedText().includes('fsg_'),false);
 });
 
-test('a 401 on an open-mode AI call refreshes the hook token once',async()=>{
+test('a 401 on an open-mode AI call is reported once and the next click runs again',async()=>{
   const provider=guestProvider([GUEST_A,GUEST_B]);
   let posts=0;
   const entry=openEntry(makeRouter({
-    jobsPost:record=>{
+    jobsPost:()=>{
       posts++;
-      if(posts===1){
-        assert.equal(record.headers.Authorization,'Bearer '+GUEST_A);
-        return {status:401,body:{error:{code:'unauthorized',retryable:false}}};
-      }
-      assert.equal(record.headers.Authorization,'Bearer '+GUEST_B);
+      if(posts===1) return {status:401,body:{error:{code:'unauthorized',retryable:false}}};
       return {status:202,body:{job:job({state:'queued'}),replayed:false}};
     }
   }),provider);
   await prepareOpenRun(entry);
   entry.$('hosted-ai-run').click();
-  await until(()=>posts===2,'one refresh follows the 401');
+  await until(()=>/서버가 요청을 거부했습니다 \(401\)/.test(entry.text('hosted-ai-error')),'the 401 is reported');
   await new Promise(resolve=>setTimeout(resolve,40));
-  assert.equal(posts,2);
-  assert.equal(provider.invalidated.length,1);
+  assert.equal(posts,1,'the 401 is not retried automatically');
+  assert.equal(provider.calls,0);
+  assert.equal(provider.invalidated.length,0);
+  assert.match(entry.text('hosted-ai-file-status'),new RegExp('sha256 '+SHA),'the chosen file survives the 401');
+  assert.equal(entry.$('hosted-ai-prompt').value,PROMPT);
+  entry.$('hosted-ai-run').click();
+  await until(()=>posts===2,'the user can run again without reloading');
+  assert.equal(entry.calls.filter(call=>call.path==='/v1/ai/uploads').length,1,'the upload is reused');
   assert.equal(entry.calls.some(call=>String(call.url).includes('127.0.0.1')),false);
 });
 
-test('a second open-mode 401 does not refresh again',async()=>{
-  const provider=guestProvider([GUEST_A,GUEST_B]);
-  const entry=openEntry(makeRouter({
-    jobsPost:()=>({status:401,body:{error:{code:'unauthorized',retryable:false}}})
-  }),provider);
-  await prepareOpenRun(entry);
-  entry.$('hosted-ai-run').click();
-  await until(()=>/세션을 다시 받지 못했습니다/.test(entry.text('hosted-ai-error')),'second 401 stops');
-  await new Promise(resolve=>setTimeout(resolve,40));
-  assert.equal(entry.calls.filter(call=>call.path==='/v1/ai/jobs'&&call.method==='POST').length,2);
-  assert.equal(provider.invalidated.length,1);
+test('open mode resumes a running paid job after reload without a guest token',async()=>{
+  const store=new Map();
+  const first=setup({config:OPEN_CONFIG,store,routes:makeRouter({jobsPost:()=>({status:202,body:{job:job({state:'running'})}})})});
+  await prepareOpenRun(first);
+  first.$('hosted-ai-run').click();
+  await until(()=>first.calls.some(call=>call.path==='/v1/ai/jobs'&&call.method==='POST'),'job submitted');
+  await until(()=>runsOf(store).active,'the run is stored');
+  first.destroy();
+  const second=setup({config:OPEN_CONFIG,store,routes:makeRouter()});
+  await second.app.ready;
+  await until(()=>second.calls.some(call=>/^\/v1\/ai\/jobs\/[^/]+$/.test(call.path)&&call.method==='GET'),'the stored job is read again');
+  assert.equal(second.calls.some(call=>call.path==='/v1/ai/jobs'&&call.method==='POST'),false,'no second paid submission');
+  assert.equal(second.calls.every(call=>call.headers.Authorization===undefined),true);
 });
 
 test('open mode explains closed access, a bad link, and Retry-After',async()=>{
@@ -1516,7 +1547,7 @@ test('open mode explains closed access, a bad link, and Retry-After',async()=>{
   assert.equal(operator.text('hosted-ai-error').includes('model_jobs_operator_only'),false);
 });
 
-test('a failed guest session shows the open-access error and no login form',async()=>{
+test('a broken guest provider no longer blocks an open-mode run',async()=>{
   const entry=openEntry(makeRouter(),{
     token(){const error=Error('guest');error.status=403;error.code='invalid_access_key';throw error;}
   });
@@ -1524,7 +1555,8 @@ test('a failed guest session shows the open-access error and no login form',asyn
   assert.equal(entry.$('hosted-ai-error').hidden,true);
   await prepareOpenRun(entry);
   entry.$('hosted-ai-run').click();
-  await until(()=>/링크가 올바르지 않습니다/.test(entry.text('hosted-ai-error')),'guest error is visible');
+  await until(()=>entry.calls.some(call=>call.path==='/v1/ai/jobs'&&call.method==='POST'),'the run is submitted without a guest');
+  assert.equal(entry.$('hosted-ai-error').hidden,true);
   assert.equal(entry.$('hosted-ai-login-form').hidden,true);
   assert.equal(entry.$('hosted-ai-register-panel').hidden,true);
   assert.equal(entry.storedText().includes('invalid_access_key'),false);

@@ -18,13 +18,14 @@ async function check() {
     const page = await browser.newPage();
     page.setDefaultTimeout(15000);
     const errors = [], calls = [];
-    let uploadHash;
+    let uploadHash, guestCalls = 0, aiAuthHeaders = 0;
     page.on('pageerror', e => errors.push(e.message));
     await page.route('https://**/*', async route => {
       const req = route.request(), apiPath = new URL(req.url()).pathname;
       const done = data => route.fulfill({json: data});
+      if (/\/(capabilities|uploads|jobs)(\/|$)/.test(apiPath) && req.headers().authorization) aiAuthHeaders++;
       if (apiPath.endsWith('/capabilities')) return done({enabled: true, models: ['synthetic-model'], efforts: ['high'], openAccess: {enabled: true}, limits: {maxUploadBytes: 33554432, maxPromptChars: 32000}});
-      if (apiPath.endsWith('/guest')) return done({guest: {token: 'fsg_' + 'a'.repeat(43), expiresAt: '2099-01-01T00:00:00Z'}});
+      if (apiPath.endsWith('/guest')) { guestCalls++; return done({guest: {token: 'fsg_' + 'a'.repeat(43), expiresAt: '2099-01-01T00:00:00Z'}}); }
       if (apiPath.endsWith('/uploads')) {
         uploadHash = createHash('sha256').update(req.postDataBuffer()).digest('hex');
         return done({upload:{id:'upload-test-1',sha256:uploadHash}});
@@ -47,6 +48,7 @@ async function check() {
     assert.equal(await page.locator('#w8-blue-hosted-run').isVisible(),false);
     await page.locator('#w8-blue-launcher-summary').click();
     await page.locator('#w8-blue-tab-hosted').click();
+    const guestBeforeAi = guestCalls;
     await page.locator('#w8-blue-hosted-run').click();
     await page.waitForFunction(() => window.FalsifyW8Blue.runs().filter(r => r.findings.length === 5).length === 2);
     assert.equal(await page.locator('#w8-blue-findings-list article').count(), 10);
@@ -75,10 +77,12 @@ async function check() {
     await page.locator('#w8-blue-tab-external').click();
     await page.locator('#w8-blue-external-answer').fill(answer);
     await page.locator('#w8-blue-external-import').click();
-    await page.locator('#w8-blue-external-force-new').waitFor();
-    assert.equal(await page.locator('#w8-blue-findings-list article').count(), 5);
-    await page.getByRole('button', {name:'전체 실행 (2)',exact:true}).click();
-    assert.equal(await page.locator('#w8-blue-findings-list article').count(), 10);
+    await page.waitForFunction(() => window.FalsifyW8Blue.runs().length === 3);
+    assert.equal(await page.locator('#w8-blue-external-force-new').count(), 0);
+    await page.getByRole('button', {name:'전체 실행 (3)',exact:true}).waitFor();
+    assert.equal(await page.locator('#w8-blue-findings-list article').count(), 15);
+    assert.equal(guestCalls, guestBeforeAi, 'the hosted BLUE run, reload resume and re-import issue no guest token');
+    assert.equal(aiAuthHeaders, 0, 'open-mode AI calls carry no Authorization header');
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 }

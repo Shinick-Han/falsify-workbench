@@ -1,5 +1,6 @@
 /* Hosted paper tools session. Maps companion paper paths onto POST /v1/ai/paper.
-   Auth comes from FalsifyHostedAI.paperAuth. Errors match the local bridge shape. */
+   Auth comes from FalsifyHostedAI.paperAuth; open mode has no token and sends no Authorization header.
+   Errors match the local bridge shape. */
 (function(root){
   'use strict';
   const ROUTE='/v1/ai/paper';
@@ -49,7 +50,7 @@
   function signalOf(opts){return opts&&typeof opts==='object'?opts.signal:undefined;}
   function stopped(signal){return !!(signal&&signal.aborted);}
   function authOk(session){
-    return !!(session&&typeof session.apiBase==='string'&&session.apiBase&&typeof session.token==='string'&&session.token);
+    return !!(session&&typeof session.apiBase==='string'&&session.apiBase&&typeof session.token==='string');
   }
   function statusMessage(status, code){
     if(status===401||status===403) return '웹 실행 세션이 만료되었습니다 ('+status+'). 페이지를 새로 고친 뒤 다시 시도하세요.';
@@ -86,10 +87,12 @@
     return session;
   }
   async function postPaper(session, payload, signal){
+    const headers={'Content-Type':'application/json'};
+    if(session.token) headers.Authorization='Bearer '+session.token;
     try{
       return await root.fetch(session.apiBase+ROUTE,{
         method:'POST',
-        headers:{Authorization:'Bearer '+session.token,'Content-Type':'application/json'},
+        headers,
         body:payload,
         signal,
         credentials:'omit',
