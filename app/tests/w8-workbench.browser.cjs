@@ -97,7 +97,8 @@ async function verifyMyAi(page, mobile) {
 
 // 원문에서 보기 opens the blinded BLUE PDF beside the results, renders the quoted page and highlights it.
 async function verifyBlueReader(page) {
-  await page.locator('#w8-blue-findings-summary').click();
+  await page.locator('#w8-blue-findings-list').getByRole('button', {name:'원문에서 보기'}).first().waitFor();
+  assert.equal(await page.locator('#w8-blue-findings-details').evaluate(node => node.open), true, 'completed findings open by default');
   await page.locator('#w8-blue-findings-list').getByRole('button', {name:'원문에서 보기'}).first().click();
   const viewer = page.locator('#blue-paper-viewer');
   await viewer.locator('.blue-quote-highlight').first().waitFor();

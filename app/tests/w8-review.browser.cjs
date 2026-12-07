@@ -69,8 +69,8 @@ async function check() {
     const rows = await page.evaluate(() => FalsifyW8Blue.runs().map(r => r.findings.length));
     assert.deepEqual(rows, [5,5]);
     await page.reload();
-    await page.locator('#w8-blue-findings-summary').click();
     await page.locator('#w8-blue-findings-list article').first().waitFor();
+    assert.equal(await page.locator('#w8-blue-findings-details').evaluate(node => node.open), true);
     assert.equal(await page.locator('#w8-blue-findings-list article').count(), 10);
     await page.locator('#w8-blue-launcher-summary').click();
     await page.locator('#w8-blue-tab-external').click();
