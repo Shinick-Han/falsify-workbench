@@ -437,6 +437,49 @@ test('guest/unauthenticated editor never auto-opens popup or publishes on open, 
   }
 });
 
+test('team-history drafts show a read-only status in both connection states, never sync, and clear on a normal paper or landing', async () => {
+  const READONLY = '팀 기록 열람 중 · 자동 동기화 안 함';
+  const h = createHarness();
+  try {
+    await h.sync.ready;
+    const status = () => h.nodes['w8-sync-status'].textContent;
+    const writes = () => h.calls.filter(c => c.path === '/v1/w8/paper-sync').length;
+
+    // Disconnected: the history draft is read-only, the connect button stays usable, landing clears it.
+    h.paper.setPaper({ ready: true, sourceSha256: SHA_A, name: 'History.pdf', hasEdits: false });
+    h.sync.show({ readonlyHistory: true });
+    assert.equal(status(), READONLY);
+    assert.equal(h.nodes['w8-sync-connect'].hidden, false);
+    assert.equal(h.nodes['w8-sync'].dataset.syncState, 'disconnected');
+    h.sync.show({});
+    assert.notEqual(status(), READONLY);
+
+    // Connected: still read-only, and edits or BLUE runs on the draft write nothing.
+    h.sync.show({ readonlyHistory: true });
+    h.nodes['w8-sync-connect'].click();
+    await until(() => h.team.isConnected(), 'connected');
+    await until(() => status() === READONLY, 'read-only status after connecting');
+    assert.equal(h.nodes['w8-sync'].dataset.syncState, 'connected');
+    h.paper.setPaper({ ready: true, sourceSha256: SHA_A, hasEdits: true, artifact: { sha256: REV_A } }, { sha256: REV_A, sourceSha256: SHA_A, editCount: 1 });
+    h.sync.edited();
+    const run = { id: 'history-run-1', fileHash: REV_A, model: 'gpt-5', findings: [{ quote: 'q', rationale: 'r' }] };
+    h.blue.setRuns(REV_A, [run]);
+    h.doc.dispatchEvent(new CustomEvent('falsify:w8-runs-change', { detail: { fileHash: REV_A, runs: [run] } }));
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(status(), READONLY);
+    assert.equal(writes(), 0, 'team-history drafts never write to Confluence');
+
+    // Opening a normal paper clears the read-only status and syncs as usual.
+    h.paper.setPaper({ ready: true, sourceSha256: SHA_B, name: 'Mine.pdf', hasEdits: false });
+    h.sync.show({ sourceSha256: SHA_B, title: 'Mine.pdf', opened: true });
+    assert.notEqual(status(), READONLY);
+    await until(() => writes() === 1, 'normal paper syncs again');
+    assert.equal(h.calls.find(c => c.path === '/v1/w8/paper-sync').body.sourceSha256, SHA_B);
+  } finally {
+    h.cleanup();
+  }
+});
+
 test('user-gesture Confluence 연결 + auto-sync on open, revision edit, native and external BLUE runs without submit button or Jira writes', async () => {
   const h = createHarness();
   try {

@@ -124,18 +124,18 @@
     return {aside,title,splitBtn,prevBtn,pageLabel,nextBtn,zoomOut,zoomLabel,zoomIn,highlightBar,highlightText,clearHighlightBtn,stage,status};
   }
 
-  function resolveBlueHosts(doc,suppliedView){
+  function resolveBlueHosts(doc,suppliedView,suppliedFlow){
     const viewHost=suppliedView||doc.getElementById?.('view-blue')||doc.querySelector?.('#view-blue');
-    const flow=doc.getElementById?.('document-blue')||viewHost?.querySelector?.('#document-blue');
+    const flow=suppliedFlow||doc.getElementById?.('document-blue')||viewHost?.querySelector?.('#document-blue');
     if(!viewHost||!flow)return null;
     const existing=doc.getElementById?.('blue-paper-viewer')||viewHost.querySelector?.('#blue-paper-viewer');
     return {viewHost,flow,existing};
   }
 
-  function mount(doc,suppliedView){
+  function mount(doc,suppliedView,suppliedFlow){
     doc=doc||root.document;
     if(!doc)return null;
-    const resolved=resolveBlueHosts(doc,suppliedView);
+    const resolved=resolveBlueHosts(doc,suppliedView,suppliedFlow);
     if(!resolved)return null;
     if(resolved.existing?._readerApi)return resolved.existing._readerApi;
     const {viewHost,flow}=resolved;
@@ -143,7 +143,7 @@
     const ui=buildViewerDom(el,flow,viewHost);
 
     const state={
-      epoch:0,renderSeq:0,file:null,pdfDoc:null,loadingTask:null,
+      epoch:0,renderSeq:0,file:null,pdfDoc:null,loadingTask:null,opening:null,
       page:1,pages:0,zoomIdx:1,split:true,activeQuote:'',pageTextCache:new Map()
     };
     const isLive=(epoch,seq)=>epoch===state.epoch&&seq===state.renderSeq;
@@ -172,7 +172,7 @@
     }
 
     function clear(){
-      state.epoch++;state.renderSeq++;state.file=null;state.activeQuote='';
+      state.epoch++;state.renderSeq++;state.file=null;state.activeQuote='';state.opening=null;
       destroyDoc();
       ui.stage.replaceChildren();
       ui.highlightBar.hidden=true;ui.highlightText.textContent='';ui.status.textContent='';
@@ -312,7 +312,7 @@
       return pdfDoc;
     }
 
-    async function openFile(file){
+    async function loadFile(file){
       const preview=root.FalsifyPreview;
       if(!isPdfLike(file)||!preview?.defaultImport){clear();return false;}
       if(state.file===file&&state.pdfDoc)return true;
@@ -339,6 +339,14 @@
       }
     }
 
+    function openFile(file){
+      const task=loadFile(file);
+      state.opening=task;
+      const settle=()=>{if(state.opening===task)state.opening=null;};
+      task.then(settle,settle);
+      return task;
+    }
+
     async function pageContainsQuote(pageNum,quote){
       const entry=await loadPageIndex(pageNum);
       return Boolean(entry&&findQuoteRange(entry.indexed,quote));
@@ -362,12 +370,15 @@
     }
 
     async function locate(detail){
+      if(state.opening)await state.opening;
       if(!detail||!state.pdfDoc)return false;
       state.split=true;syncSplitMode();
       const quote=String(detail.quote||detail.excerpt||detail.before||'').trim();
       state.activeQuote=quote;
       const targetPage=await findPageForQuote(quote,parsePageHint(detail));
-      return renderPage(targetPage,quote,true);
+      const matched=await renderPage(targetPage,quote,true);
+      if(!matched)ui.aside.scrollIntoView?.({behavior:'smooth',block:'nearest'});
+      return matched;
     }
 
     function extractCardQuote(card){

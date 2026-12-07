@@ -11,7 +11,6 @@
   const CRLF = '\r\n';
   const STORAGE_KEY = 'falsify.w8-csv.profile.v1';
   const RUNS_CHANGE_EVENT = 'falsify:w8-runs-change';
-  const DEFAULT_CONDITION = 'A';
   const DEFAULT_FILENAME_NAME = '참가자';
 
   const COLUMNS = Object.freeze([
@@ -103,8 +102,8 @@
   }
 
   function buildFilename(participant, condition) {
-    const condCode = extractStudyConditionCode(condition) || DEFAULT_CONDITION;
-    return 'Blue_W8_' + sanitizeFilenamePart(participant) + '_' + condCode + '.csv';
+    const condCode = extractStudyConditionCode(condition);
+    return 'Blue_W8_' + sanitizeFilenamePart(participant) + (condCode ? '_' + condCode : '') + '.csv';
   }
 
   function pageFromSegmentId(segmentId) {
@@ -504,10 +503,10 @@
     pField.input.autocomplete = 'name';
     const cField = createTextInput(
       doc,
-      'W8 조건',
+      '실행 조건',
       'condition',
       '예: A, B (비우면 실행별 조건 유지)',
-      saved.condition || cleanString(opts.condition) || DEFAULT_CONDITION
+      saved.condition || cleanString(opts.condition)
     );
     fields.append(pField.label, cField.label);
 
@@ -541,7 +540,7 @@
     details.setAttribute('data-w8-csv-details', 'true');
     details.open = false;
 
-    const detailsSummary = makeEl(doc, 'summary', 'W8 CSV 내보내기');
+    const detailsSummary = makeEl(doc, 'summary', 'CSV 내보내기');
     detailsSummary.className = 'w8-csv-summary';
     detailsSummary.setAttribute('data-w8-csv-summary', 'true');
 
@@ -713,8 +712,8 @@
       const fileCond = resolveExportCondition(cleanString(ui.conditionInput.value), selected.map(r => r.raw));
       if (ui.detailsSummary) {
         ui.detailsSummary.textContent = hasRuns
-          ? 'W8 CSV 내보내기 · 실행 ' + selected.length + '건 · 지적 ' + stats.findingCount + '건'
-          : 'W8 CSV 내보내기';
+          ? 'CSV 내보내기 · 실행 ' + selected.length + '건 · 지적 ' + stats.findingCount + '건'
+          : 'CSV 내보내기';
       }
       ui.summary.textContent = hasRuns ? formatSummaryText(selected.length, stats, buildFilename(ui.participantInput.value, fileCond)) : '';
       ui.downloadBtn.disabled = selected.length === 0;
@@ -768,7 +767,7 @@
     }
 
     function onDownload() {
-      if (!requireParticipant()) return;
+      persistInputs();
       const payload = getPayload();
       if (!payload.runs.length) {
         setStatusMessage(ui.status, '내보낼 실행을 1개 이상 선택하세요.', true);

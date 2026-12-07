@@ -121,6 +121,28 @@ test('BLUE PDF reader resolves page hints, finds quotes across pages, and highli
   assert.ok(highlight,'highlight overlay rect painted on target page');
   assert.equal(highlight.style.left,'25px');
   assert.equal(highlight.style.top,'40px');
+
+  // Workbench-shaped explicit host + flow: the viewer sits before #w8-review-main and locate waits for an open in flight.
+  const doc2=new EventTarget();
+  const review=makeEl('section');review.id='w8-review';
+  const reviewMain=makeEl('div');reviewMain.id='w8-review-main';
+  reviewMain.before=node=>{review.children.unshift(node);};
+  review.append(reviewMain);
+  Object.assign(doc2,{baseURI:'http://127.0.0.1/',createElement:makeEl,getElementById:id=>review.find(n=>n.id===id),createRange:doc.createRange});
+  const reader=ctx.FalsifyBlueReader.mount(doc2,review,reviewMain);
+  const viewer=review.children[0];
+  assert.equal(viewer.id,'blue-paper-viewer');
+  const opening=reader.openFile(file);
+  assert.equal(await reader.locate({quote:'mortality was 14.2% (p = 0.041)'}),true,'locate waits for the PDF that is still opening');
+  assert.equal(await opening,true);
+  assert.equal(reader.getState().page,2);
+  assert.equal(review.dataset.blueLayout,'split');
+  assert.equal(viewer.scrolled,undefined,'a matched quote scrolls to its highlight, not the viewer');
+  assert.equal(await reader.locate({quote:'text that appears on no page at all'}),false);
+  assert.equal(viewer.scrolled,true,'an unmatched quote still brings the viewer into view');
+  reader.clear();
+  assert.equal(viewer.hidden,true);
+  assert.equal(ctx.FalsifyBlueReader.getState().page,2,'index.html auto-boot instance is untouched');
 });
 
 test('RED visual integration shows 1-click text-to-visual chaining banner instead of vanishing when text edits are pending',async()=>{

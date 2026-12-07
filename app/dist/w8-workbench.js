@@ -153,6 +153,7 @@
     const fileInput = byId('w8-file');
     const editor = byId('booth-step-edit');
     const review = byId('w8-review');
+    const blueReader = window.FalsifyBlueReader?.mount(document, review, byId('w8-review-main')) || null;
     const blue = window.FalsifyW8Blue;
     const paperSync = window.FalsifyW8PaperSync?.mount({
       paper,
@@ -236,6 +237,7 @@
     function displaySource(file, example, entry, opened, titleOverride, source) {
       const sourceSha256 = paper.state().sourceSha256;
       const fromHistory = isHistoryDraft(sourceSha256, source);
+      blueReader?.clear();
       archive.show(file, sourceSha256, opened, fromHistory);
       activeArxiv = paper.arxivForPaper(sourceSha256, entry);
       document.dispatchEvent(new Event('falsify:w8-paper-origin'));
@@ -247,7 +249,7 @@
       const title = titleOverride || activeArxiv?.title || file.name;
       byId('w8-name').textContent = title;
       byId('w8-hint').hidden = !example;
-      paperSync?.show(fromHistory ? {} : {file, sourceSha256, title, arxivId: activeArxiv?.id || '', opened});
+      paperSync?.show(fromHistory ? {readonlyHistory: true} : {file, sourceSha256, title, arxivId: activeArxiv?.id || '', opened});
       showReview(lastReview(sourceSha256));
       renderRecent();
     }
@@ -401,6 +403,7 @@
     async function artifact() {
       if (!paper.state().ready) return null;
       const result = await paper.artifact();
+      void blueReader?.openFile(result.file);
       try { window.FalsifyW8Grading.capture(result.sha256, result.edits); }
       catch { status.textContent = '기기 저장 공간을 확인해 주세요. PDF 검수는 계속할 수 있습니다.'; }
       return {file: result.file, sha256: result.sha256, revision: result.revision};

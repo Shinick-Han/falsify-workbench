@@ -473,6 +473,7 @@
     const queuedResync = new Map();
     const listeners = [];
     let active = null;
+    let readonlyHistory = false;
     let restored = false;
     let connecting = false;
     let noticeOverride = '';
@@ -583,11 +584,12 @@
 
     function disconnectedCopy() {
       if (active?.authExpired && active.message) return active.message;
-      return noticeOverride || 'Confluence에 연결하면 지금 연 논문과 이후의 수정본·BLUE 결과가 Falsify 팀 공간에 기록돼요.';
+      return noticeOverride || 'Confluence에 연결하면 논문과 BLUE 결과가 팀 공간에 자동 기록돼요.';
     }
 
     function statusCopy(rec) {
       if (connecting) return 'Confluence에 연결하는 중…';
+      if (readonlyHistory) return '팀 기록 열람 중 · 자동 동기화 안 함';
       if (!isConnected()) return disconnectedCopy();
       if (!active) return noticeOverride || 'Confluence 연결됨 · 논문과 BLUE 결과를 Falsify 팀 공간에 자동 기록해요.';
       if (active.failed && active.message) return active.message;
@@ -763,6 +765,7 @@
 
     function show(info = {}) {
       if (destroyed) return;
+      readonlyHistory = Boolean(info.readonlyHistory);
       const sha = normalizeSha(info.sourceSha256);
       if (sha && active?.sourceSha256 === sha) {
         active.title = cleanStr(info.title, false, 240) || active.title;

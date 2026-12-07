@@ -61,7 +61,7 @@ async function check() {
     const started = page.waitForEvent('download');
     await page.locator('[data-w8-action="download"]').click();
     const csv = await started;
-    assert.equal(csv.suggestedFilename(),'Blue_W8_테스트_A.csv');
+    assert.equal(csv.suggestedFilename(),'Blue_W8_테스트.csv');
     const text = await fs.readFile(await csv.path(), 'utf8');
     assert.equal(text.charCodeAt(0), 0xFEFF);
     assert.equal(text.trimEnd().split('\r\n').filter(line => line.startsWith('테스트,')).length, 10);
