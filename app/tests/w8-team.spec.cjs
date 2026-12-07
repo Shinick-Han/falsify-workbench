@@ -324,7 +324,7 @@ test('buildArchive sanitizes BLUE-only runs and strips raw documents, RED runs, 
   );
 });
 
-test('FalsifyW8Team.submit connects inline when unauthenticated, returns {pageUrl, issueUrl}, and encrypts session', async () => {
+test('FalsifyW8Team.submit connects inline when unauthenticated, returns {pageUrl, issueUrl}, and stores a plain JSON session', async () => {
   const t = setup();
   const result = await t.api.submit({
     csv: BOM_CSV,
@@ -338,7 +338,10 @@ test('FalsifyW8Team.submit connects inline when unauthenticated, returns {pageUr
   assert.equal(result.issueUrl, `${SITE}/browse/FLS-18?focusedCommentId=1001`);
   assert.equal(t.opened.length, 1);
   assert.equal(t.store.has(SESSION_KEY), true);
-  assert.equal(t.store.get(SESSION_KEY).includes(SEALED_TOKEN), false, 'session must be encrypted in localStorage');
+  const saved = JSON.parse(t.store.get(SESSION_KEY));
+  assert.equal(saved.session, SEALED_TOKEN, 'session stored as plain JSON');
+  assert.ok(Date.parse(saved.expiresAt) > Date.now());
+  assert.equal(t.store.has('falsify.w8-cache-key.v1'), false, 'no cache key written');
   assert.equal(t.store.get(LEDGER_KEY), t.initialLedger, 'local experiment ledger untouched');
 
   const submitCall = t.calls.find(c => c.path === '/v1/w8/submit');
@@ -352,6 +355,27 @@ test('FalsifyW8Team.submit connects inline when unauthenticated, returns {pageUr
   assert.equal(savedReceipt.pageUrl, result.pageUrl);
   assert.equal(savedReceipt.issueUrl, result.issueUrl);
   assert.equal(savedReceipt.state, 'complete');
+});
+
+test('restoreSession restores a live plain JSON session and clears expired or legacy encrypted caches', async () => {
+  const live = setup();
+  live.store.set(SESSION_KEY, JSON.stringify({ session: SEALED_TOKEN, expiresAt: FUTURE }));
+  assert.equal((await live.api.restoreSession()).token, SEALED_TOKEN);
+  assert.equal(live.api.isConnected(), true);
+
+  const expired = setup();
+  expired.store.set(SESSION_KEY, JSON.stringify({ session: SEALED_TOKEN, expiresAt: new Date(Date.now() - 1000).toISOString() }));
+  assert.equal(await expired.api.restoreSession(), null);
+  assert.equal(expired.api.isConnected(), false);
+  assert.equal(expired.store.has(SESSION_KEY), false);
+
+  const legacy = setup();
+  legacy.store.set(SESSION_KEY, JSON.stringify({ v: 1, iv: 'AAAAAAAAAAAAAAAA', ct: 'AAAA' }));
+  legacy.store.set('falsify.w8-cache-key.v1', 'AAAA');
+  assert.equal(await legacy.api.restoreSession(), null);
+  assert.equal(legacy.api.isConnected(), false);
+  assert.equal(legacy.store.has(SESSION_KEY), false);
+  assert.equal(legacy.store.has('falsify.w8-cache-key.v1'), false, 'orphan cache key removed');
 });
 
 test('partial write saves progress receipt and subsequent submit resumes cleanly without duplicates', async () => {

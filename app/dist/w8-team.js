@@ -1,6 +1,6 @@
 /* Falsify W8 Stage 2 team delivery client.
    Exposes FalsifyW8Team.submit({csv, filename, participant, runs, condition}) -> {pageUrl, issueUrl}.
-   Reuses per-user Atlassian OAuth gateway with an AES-GCM encrypted session cache separate from falsify.experiment-ledger.v1.
+   Reuses per-user Atlassian OAuth gateway with a plain JSON session cache in localStorage, separate from falsify.experiment-ledger.v1.
    Builds sanitized BLUE-only archives without truncating quotes/findings, reconciles partial/uncertain writes, and preserves local work. */
 (function(root, factory) {
   const api = factory();
@@ -32,21 +32,21 @@
 
   const ERROR_COPY = {
     not_configured: '팀 제출 서버 설정이 아직 완료되지 않았습니다. 로컬 CSV 다운로드와 작업은 계속 사용할 수 있습니다.',
-    popup_blocked: '로그인 팝업이 차단되었습니다. 이 사이트의 팝업을 허용한 뒤 다시 제출하세요. 로컬 작업은 그대로입니다.',
-    auth_cancelled: 'Atlassian 연결을 취소했습니다. 로컬 작업과 CSV는 그대로입니다.',
-    auth_required: 'Atlassian 팀 연결이 필요합니다. 로컬 작업과 CSV는 그대로입니다.',
-    timeout: '응답이 끊겼습니다. 다시 제출하면 원격 상태를 대조해 남은 단계만 이어서 완료합니다. 로컬 작업은 그대로입니다.',
-    network: '응답이 끊겼습니다. 다시 제출하면 원격 상태를 대조해 남은 단계만 이어서 완료합니다. 로컬 작업은 그대로입니다.',
+    popup_blocked: '로그인 팝업이 차단되었습니다. 이 사이트의 팝업을 허용한 뒤 다시 제출하세요.',
+    auth_cancelled: 'Atlassian 연결을 취소했습니다.',
+    auth_required: 'Atlassian 팀 연결이 필요합니다.',
+    timeout: '응답이 끊겼습니다. 다시 제출하면 원격 상태를 대조해 남은 단계만 이어서 완료합니다.',
+    network: '응답이 끊겼습니다. 다시 제출하면 원격 상태를 대조해 남은 단계만 이어서 완료합니다.',
     jira_scope_required: 'Jira 첨부·댓글 권한을 포함해 다시 연결해야 합니다.',
-    permission_denied: '이 Atlassian 계정에 Falsify 팀 공간 또는 Jira 이슈 쓰기 권한이 없습니다. 로컬 CSV는 그대로입니다.',
+    permission_denied: '이 Atlassian 계정에 Falsify 팀 공간 또는 Jira 이슈 쓰기 권한이 없습니다.',
     issue_not_allowed: '허용된 W8 Jira 이슈가 아닙니다.',
-    parent_not_allowed: '대상 Confluence 공간 또는 부모 페이지 설정을 확인하세요. 다른 곳에 올리지 않았습니다.',
-    space_not_allowed: '대상 Confluence 공간 또는 부모 페이지 설정을 확인하세요. 다른 곳에 올리지 않았습니다.',
-    site_not_allowed: '대상 Confluence 공간 또는 부모 페이지 설정을 확인하세요. 다른 곳에 올리지 않았습니다.',
-    write_partial: '제출이 중간에 멈췄습니다. 다시 제출하면 완료된 단계를 재사용하고 남은 단계만 마칩니다. 로컬 작업은 그대로입니다.',
-    write_unknown: '제출 완료 여부를 확인하지 못했습니다. 다시 제출하면 원격 상태를 대조해 남은 단계만 이어서 완료합니다. 로컬 작업은 그대로입니다.',
-    archive_conflict: '같은 이름의 기존 페이지와 충돌했습니다. 덮어쓰지 않았습니다.',
-    payload_too_large: '제출 크기가 6 MiB 한도를 넘습니다. 잘라서 보내지 않았으며 로컬 CSV는 그대로입니다.',
+    parent_not_allowed: '대상 Confluence 공간 또는 부모 페이지 설정을 확인하세요.',
+    space_not_allowed: '대상 Confluence 공간 또는 부모 페이지 설정을 확인하세요.',
+    site_not_allowed: '대상 Confluence 공간 또는 부모 페이지 설정을 확인하세요.',
+    write_partial: '제출이 중간에 멈췄습니다. 다시 제출하면 완료된 단계를 재사용하고 남은 단계만 마칩니다.',
+    write_unknown: '제출 응답이 끊겼습니다. 다시 제출하면 원격 상태를 대조해 남은 단계만 마칩니다.',
+    archive_conflict: '같은 이름의 기존 페이지와 충돌했습니다.',
+    payload_too_large: '제출 크기가 6 MiB 한도를 넘습니다.',
     rate_limited: '요청이 몰렸습니다. 잠시 뒤 다시 제출하세요.',
     session_expired: 'Atlassian 연결이 만료되었습니다. 다시 연결한 뒤 제출하세요.',
     unauthorized: 'Atlassian 연결이 만료되었습니다. 다시 연결한 뒤 제출하세요.',
@@ -65,13 +65,6 @@
     let s = '';
     for (const b of bytes) s += String.fromCharCode(b);
     return btoa(s);
-  }
-
-  function b64ToBytes(text) {
-    const s = atob(text);
-    const out = new Uint8Array(s.length);
-    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
-    return out;
   }
 
   function base64url(bytes) {
@@ -389,7 +382,7 @@
     if (err?.status === 429) return ERROR_COPY.rate_limited;
     if (err?.status === 401) return ERROR_COPY.unauthorized;
     if (err?.message && err.code && err.code !== 'http' && err.code !== 'response') return err.message;
-    return '팀 제출을 완료하지 못했습니다. 다시 제출하면 원격 상태를 확인해 이어서 진행합니다. 로컬 작업은 그대로입니다.';
+    return '팀 제출을 완료하지 못했습니다. 다시 제출하면 원격 상태를 확인해 이어서 진행합니다.';
   }
 
   function buildReceiptRecord(entry) {
@@ -456,31 +449,10 @@
       return readReceipts()[receiptMapKey(participant, issueKey)] || null;
     }
 
-    async function cacheKey() {
-      const existing = storage?.getItem(CACHE_KEY);
-      if (existing) {
-        return crypto.subtle.importKey('raw', b64ToBytes(existing), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-      }
-      const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
-      const raw = new Uint8Array(await crypto.subtle.exportKey('raw', key));
-      storage.setItem(CACHE_KEY, bytesToB64(raw));
-      return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-    }
-
     async function rememberSession(token, expiresAt, stamp, authBaseOverride) {
       if (state.stamp !== stamp || typeof token !== 'string' || !(Date.parse(expiresAt) > Date.now())) return false;
       const savedAuthBase = parseBase(authBaseOverride) || state.authBase || base;
-      const iv = new Uint8Array(12);
-      crypto.getRandomValues(iv);
-      const key = await cacheKey();
-      const ct = new Uint8Array(await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv },
-        key,
-        encoder.encode(JSON.stringify({ session: token, expiresAt, ...(savedAuthBase ? { authBase: savedAuthBase } : {}) })),
-      ));
-      if (state.stamp !== stamp) return false;
-      storage.setItem(SESSION_KEY, JSON.stringify({ v: 1, iv: bytesToB64(iv), ct: bytesToB64(ct) }));
-      if (state.stamp !== stamp) { try { storage.removeItem(SESSION_KEY); } catch {} return false; }
+      storage.setItem(SESSION_KEY, JSON.stringify({ session: token, expiresAt, ...(savedAuthBase ? { authBase: savedAuthBase } : {}) }));
       state.session = { token, expiresAt };
       if (savedAuthBase) state.authBase = savedAuthBase;
       return true;
@@ -492,12 +464,8 @@
       const raw = storage?.getItem(SESSION_KEY);
       if (!raw) { state.session = null; state.authBase = ''; return null; }
       try {
-        const packed = JSON.parse(raw);
-        if (!packed || packed.v !== 1) throw new Error('shape');
-        const key = await cacheKey();
-        const buf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBytes(packed.iv) }, key, b64ToBytes(packed.ct));
-        const data = JSON.parse(new TextDecoder().decode(buf));
-        if (typeof data.session !== 'string' || !(Date.parse(data.expiresAt) > Date.now())) throw new Error('expired');
+        const data = JSON.parse(raw);
+        if (typeof data?.session !== 'string' || !(Date.parse(data.expiresAt) > Date.now())) throw new Error('expired');
         state.session = { token: data.session, expiresAt: data.expiresAt };
         state.authBase = parseBase(data.authBase) || state.authBase || base;
         return state.session;
@@ -510,7 +478,7 @@
     function clearCachedSession() {
       state.session = null;
       state.authBase = '';
-      try { storage?.removeItem(SESSION_KEY); } catch {}
+      try { storage?.removeItem(SESSION_KEY); storage?.removeItem(CACHE_KEY); } catch {}
     }
 
     function isConnected() {

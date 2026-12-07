@@ -447,7 +447,7 @@ test('user-gesture Confluence 연결 + auto-sync on open, revision edit, native 
     await until(() => h.team.isConnected(), 'connected via user gesture');
     assert.equal(h.openedPopups.length, 1);
     assert.equal(h.store.has(SESSION_KEY), true);
-    assert.equal(h.store.get(SESSION_KEY).includes(SEALED_TOKEN), false, 'session encrypted');
+    assert.equal(JSON.parse(h.store.get(SESSION_KEY)).session, SEALED_TOKEN, 'session stored as plain JSON');
     assert.equal(h.nodes['w8-sync-connect'].hidden, true);
     assert.equal(h.nodes['w8-sync-disconnect'].hidden, false);
 
@@ -522,13 +522,17 @@ test('user-gesture Confluence 연결 + auto-sync on open, revision edit, native 
     assert.deepEqual(syncCalls[3].body.runs.map(r => r.id), ['hosted-job-1', 'ext-run-2']);
     assert.equal(h.calls.some(c => c.path === '/v1/w8/submit'), false, 'never writes to Jira /v1/w8/submit');
     assert.equal(h.store.get(LEDGER_KEY), h.initialLedger);
+
+    h.nodes['w8-sync-disconnect'].click();
+    await until(() => !h.team.isConnected(), 'disconnected');
+    assert.equal(h.store.has(SESSION_KEY), false, 'session removed on disconnect');
   } finally {
     h.cleanup();
   }
 });
 
 test('does not retro-publish existing unrelated local history on reload or tab view, and ignores runs from other papers', async () => {
-  // First create an encrypted session via connect on a temporary harness, then carry over localStorage.
+  // First create a session via connect on a temporary harness, then carry over localStorage.
   const seed = createHarness();
   await seed.sync.ready;
   seed.nodes['w8-sync-connect'].click();
@@ -546,7 +550,7 @@ test('does not retro-publish existing unrelated local history on reload or tab v
   });
   try {
     await h.sync.ready;
-    assert.equal(h.team.isConnected(), true, 'encrypted session restored across reload');
+    assert.equal(h.team.isConnected(), true, 'plain JSON session restored across reload');
 
     // Simulate reload resume (opened: false) of untouched old local paper
     h.paper.setPaper({ ready: true, sourceSha256: SHA_OLD, name: 'Old.pdf', hasEdits: true, artifact: { sha256: REV_OLD } });
