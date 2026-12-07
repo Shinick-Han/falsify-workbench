@@ -656,8 +656,6 @@ var COORDINATES = Object.freeze({
 });
 var LIMITS = Object.freeze({
   maxFileBytes: 25 * 1024 * 1024,
-  maxPages: 200,
-  maxEdits: 24,
   maxChars: 4e3,
   maxWrapLines: 8
 });
@@ -758,7 +756,7 @@ async function prepareExclusive(request) {
     doc = openPdf(bytes);
     checkAbort(request.signal);
     const pageCount = doc.countPages();
-    if (pageCount < 1 || pageCount > LIMITS.maxPages) throw new BrowserPdfError("limit", `\uD398\uC774\uC9C0 \uC218\uB294 1..${LIMITS.maxPages}\uB9CC \uC9C0\uC6D0\uD569\uB2C8\uB2E4.`);
+    if (pageCount < 1) throw new BrowserPdfError("empty", "\uBE48 PDF\uC785\uB2C8\uB2E4.");
     const models = [];
     for (let i = 0; i < pageCount; i++) {
       checkAbort(request.signal);
@@ -853,7 +851,6 @@ function validateSourceEdits(parsed, sourceSha256) {
   }
   const enabled = parsed.edits.filter((edit) => edit.enabled !== false);
   if (!enabled.length) throw new BrowserPdfError("no-edits", "\uC801\uC6A9\uD560 \uD3B8\uC9D1\uC774 \uC5C6\uC2B5\uB2C8\uB2E4. \uC6D0\uBCF8\uC744 \uBCC0\uACBD\uB41C \uD30C\uC77C\uB85C \uBC18\uD658\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
-  if (enabled.length > LIMITS.maxEdits) throw new BrowserPdfError("limit", `\uD3B8\uC9D1\uC740 \uD55C \uBC88\uC5D0 ${LIMITS.maxEdits}\uAC1C\uAE4C\uC9C0\uC785\uB2C8\uB2E4.`);
   return enabled;
 }
 function locateEditPlans(enabled, models, pageCount, snapshot) {

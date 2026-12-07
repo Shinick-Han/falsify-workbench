@@ -115,8 +115,8 @@ function editCore(){
         redo(){const u=future.pop();if(!u)return;if(u.kind==='add')edits.push(u.edit);else if(u.kind==='update'){const e=edits.find(x=>x.id===u.id);if(e)e.after=u.afterNow;}else if(u.kind==='remove')edits=edits.filter(e=>e.id!==u.edit.id);else if(u.kind==='enable'){const e=edits.find(x=>x.id===u.id);if(e)e.enabled=!u.on;}past.push(u);emit();}};
       return last;
     },
-    draft({snapshot,now}){drafts++;return {schema:'falsify.paper-edits-draft.v1',fileHash:snapshot.fileHash,savedAt:now,expiresAt:now+api.TTL,snapshot};},
-    restoreDraft(envelope,{fileHash,now}){restores++;if(!envelope||envelope.fileHash!==fileHash)throw new Error('다른 파일의 초안입니다.');if(!(now<envelope.expiresAt))throw new Error('12시간이 지나 초안이 만료되었습니다.');const snapshot=envelope.snapshot;if(!snapshot||snapshot.fileHash!==fileHash)throw new Error('다른 파일의 초안입니다.');return snapshot;}};
+    draft({snapshot,now}){drafts++;return {schema:'falsify.paper-edits-draft.v1',fileHash:snapshot.fileHash,savedAt:now,expiresAt:8640000000000000,snapshot};},
+    restoreDraft(envelope,{fileHash,now}){restores++;if(!envelope||envelope.fileHash!==fileHash)throw new Error('다른 파일의 초안입니다.');const snapshot=envelope.snapshot;if(!snapshot||snapshot.fileHash!==fileHash)throw new Error('다른 파일의 초안입니다.');return snapshot;}};
   return core;
 }
 function mount(opts={}){
@@ -161,7 +161,7 @@ test('geometry: the second occurrence keeps its own top-left box and is not coll
   assert.equal(out.model,undefined,'a non-model origin cannot carry a model id');
   assert.equal(out.items[0].status,'ambiguous');assert.equal(out.items[1].status,'ambiguous');
   assert.equal(out.items[2].status,'missing');assert.equal(out.items[3].status,'ambiguous');
-  assert.equal(api.TTL,12*60*60*1000);
+  assert.equal(api.TTL,undefined);
   const fit=api.clampScale({width:612,height:792},320,1,Preview.fitScale);
   assert.ok(612*fit<=320&&fit>0);
   const font11={str:'Hello',transform:[11,0,0,11,72,700],width:200,height:11,hasEOL:false};
@@ -455,7 +455,7 @@ test('unavailable: a missing exporter or PDF helper never reports a generated fi
   v.get('paper-original-download').click();assert.equal(v.downloads[0],source);
 });
 
-test('draft: opt-in 12h storage, no automatic restore, expiry, and delete',async()=>{
+test('draft: opt-in storage, no automatic restore, no expiry, and delete',async()=>{
   const v=mount();
   const file={name:'note.txt',type:'text/plain',size:11,arrayBuffer:async()=>new TextEncoder().encode('hello world').buffer};
   v.file(file);await until(()=>v.ws.getSource()&&v.edits.last,'hashed');
@@ -468,14 +468,13 @@ test('draft: opt-in 12h storage, no automatic restore, expiry, and delete',async
   v.edits.draft=original;const savedAt=v.clock.value;v.get('paper-draft-save').click();
   const key='falsify.paper-draft.v1.'+v.ws.getSource().fileHash;const raw=v.storage.getItem(key);const envelope=JSON.parse(raw);
   assert.equal(envelope.schema,'falsify.paper-edits-draft.v1');
-  assert.equal(envelope.expiresAt-envelope.savedAt,api.TTL);assert.equal(envelope.savedAt,savedAt);
+  assert.equal(envelope.savedAt,savedAt);
   assert.doesNotMatch(raw,/token|password|bytes|%PDF/);assert.equal(envelope.snapshot.edits.length,1);assert.equal(Number.isInteger(envelope.snapshot.revision),true);
   v.document.dispatchEvent(new CustomEvent('falsify:document-clear'));
   v.file(file);await until(()=>v.ws.getSource(),'reopened');
   assert.equal(v.get('paper-draft-restore').hidden,false);assert.match(textOf(v.get('paper-edits')),/아직 편집이 없습니다/);assert.equal(v.edits.restores,0);
-  v.clock.value=savedAt+api.TTL;v.get('paper-draft-restore').click();
-  assert.match(v.get('paper-draft-status').textContent,/만료/);assert.match(textOf(v.get('paper-edits')),/아직 편집이 없습니다/);assert.equal(v.edits.restores,1);
-  v.clock.value=savedAt+1000;v.get('paper-draft-restore').click();
+  v.clock.value=savedAt+13*60*60*1000;v.get('paper-draft-restore').click();
+  assert.doesNotMatch(v.get('paper-draft-status').textContent,/만료|12시간/);assert.equal(v.edits.restores,1);
   assert.equal(v.ws.getEditSnapshot().edits.length,1);assert.equal(v.ws.getEditSnapshot().edits[0].origin,'human');
   assert.equal(v.ws.getEditSnapshot().revision,envelope.snapshot.revision);assert.equal(v.ws.getEditSnapshot().canUndo,false);
   assert.match(v.get('paper-draft-status').textContent,/실행 취소 기록은 복구 이후부터/);
@@ -589,7 +588,10 @@ test('draft: metadata asks for the matching PDF, and a consented blob stays loca
   v.get('paper-draft-source').checked=true;
   v.edits.last.add({pageIndex:0,segmentId:'s0',before:'Alpha',after:'Beta',origin:'human',anchor:{start:0,end:5,occurrence:0}});
   v.get('paper-draft-save').click();await until(()=>v.sourceBlobs.box.has(hash),'consented original source saved');
-  assert.equal(v.sourceBlobs.box.get(hash).blob,file);assert.equal(v.sourceBlobs.box.get(hash).expiresAt-v.sourceBlobs.box.get(hash).savedAt,api.TTL);
+  assert.equal(v.sourceBlobs.box.get(hash).blob,file);
+  // A stored expiresAt in the past no longer hides or deletes the draft index row or the kept source.
+  v.sourceBlobs.box.set(hash,{...v.sourceBlobs.box.get(hash),expiresAt:1});
+  const indexKey='falsify.paper-draft-index.v1';v.storage.setItem(indexKey,JSON.stringify(JSON.parse(v.storage.getItem(indexKey)).map(row=>({...row,expiresAt:1}))));
   v.document.dispatchEvent(new CustomEvent('falsify:document-clear'));
   v.get('paper-draft-restore').click();
   await until(()=>v.ws.getSource()&&v.ws.getSource().file===file&&v.ws.getEditSnapshot().edits.length===1,'blob reopen');

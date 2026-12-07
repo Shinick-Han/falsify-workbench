@@ -28,8 +28,6 @@ export const COORDINATES = Object.freeze({
 
 export const LIMITS = Object.freeze({
   maxFileBytes: 25 * 1024 * 1024,
-  maxPages: 200,
-  maxEdits: 24,
   maxChars: 4000,
   maxWrapLines: 8,
 });
@@ -101,7 +99,7 @@ async function prepareExclusive(request) {
     doc = openPdf(bytes);
     checkAbort(request.signal);
     const pageCount = doc.countPages();
-    if (pageCount < 1 || pageCount > LIMITS.maxPages) throw new BrowserPdfError('limit', `페이지 수는 1..${LIMITS.maxPages}만 지원합니다.`);
+    if (pageCount < 1) throw new BrowserPdfError('empty', '빈 PDF입니다.');
     const models = [];
     for (let i = 0; i < pageCount; i++) {
       checkAbort(request.signal);
@@ -190,7 +188,6 @@ function validateSourceEdits(parsed, sourceSha256) {
   }
   const enabled = parsed.edits.filter(edit => edit.enabled !== false);
   if (!enabled.length) throw new BrowserPdfError('no-edits', '적용할 편집이 없습니다. 원본을 변경된 파일로 반환하지 않습니다.');
-  if (enabled.length > LIMITS.maxEdits) throw new BrowserPdfError('limit', `편집은 한 번에 ${LIMITS.maxEdits}개까지입니다.`);
 
   return enabled;
 }

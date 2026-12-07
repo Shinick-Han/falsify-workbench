@@ -27,7 +27,6 @@
   const MAX_POLL_FAILURES = 6;
   const MAX_PROMPT_FALLBACK = 32000;
   const MAX_UPLOAD_FALLBACK = 33554432;
-  const MAX_STORE_CHARS = 3800000;
   const TIMEOUTS = { auth: 20000, upload: 60000, job: 20000, cancel: 20000 };
 
   const DETECTOR_HOSTED = '내장 BLUE';
@@ -460,13 +459,10 @@
       return isObj(parsed) ? parsed : null;
     }catch{ return null; }
   }
-  function writeJson(storage, key, value, maxChars){
+  function writeJson(storage, key, value){
     if(!storage) return { ok: false, error: '브라우저 저장소를 사용할 수 없습니다.' };
     let raw = '';
     try{ raw = JSON.stringify(value); }catch{ return { ok: false, error: '저장 데이터를 직렬화하지 못했습니다.' }; }
-    if(maxChars && raw.length > maxChars){
-      return { ok: false, error: '브라우저 저장 용량 한도에 도달해 기존 기록을 유지하고 새 기록을 저장하지 않았습니다.' };
-    }
     try{ storage.setItem(key, raw); return { ok: true }; }
     catch(e){ return { ok: false, error: '저장 공간 부족으로 기존 기록만 유지했습니다 (' + (e?.name || '저장 오류') + ').' }; }
   }
@@ -480,7 +476,7 @@
     return data.runs.filter(r => isObj(r) && typeof r.id === 'string' && HEX_64.test(r.fileHash || ''));
   }
   function writeW8Runs(ls, runs){
-    return writeJson(ls, RUNS_STORE_KEY, { schema: RUNS_STORE_KEY, runs }, MAX_STORE_CHARS);
+    return writeJson(ls, RUNS_STORE_KEY, { schema: RUNS_STORE_KEY, runs });
   }
   function readPendingJobs(ls){
     const data = readJson(ls, PENDING_STORE_KEY);
@@ -488,7 +484,7 @@
     return data.jobs.filter(j => isObj(j) && typeof j.id === 'string' && HEX_64.test(j.fileHash || ''));
   }
   function writePendingJobs(ls, jobs){
-    return writeJson(ls, PENDING_STORE_KEY, { schema: PENDING_STORE_KEY, jobs }, 250000);
+    return writeJson(ls, PENDING_STORE_KEY, { schema: PENDING_STORE_KEY, jobs });
   }
 
   /* ---------- legacy experiment-ledger read bridge ---------- */
@@ -817,8 +813,6 @@
       exchangeFn: () => pick(options.exchange, root.FalsifyExternalExchange) || null,
       promptApiFn: () => pick(options.promptInstructions, root.FalsifyPromptInstructions) || null,
       importApiFn: () => pick(options.importModule, root.FalsifyImport) || null,
-      labFn: () => pick(options.lab, root.FalsifyLab) || null,
-      pendingJobsFn: () => pick(options.pendingJobs, root.FalsifyPendingJobs) || null,
       paperLinksFn: () => pick(options.paperLinks, root.FalsifyW8PaperLinks) || null,
       archiveFn: () => pick(options.archive, root.FalsifyW8Archive) || null
     };
@@ -864,7 +858,6 @@
       condition: 'P0',
       privatePrompt: false,
       teamPromptFile: null,
-      sharedPrompts: [],
       savedPrompts: [],
       externalModel: '',
       externalStatus: '',
@@ -948,12 +941,6 @@
         return null;
       }
     }
-    async function segmentsFromBridge(sha256){
-      const src = root.FalsifyDocumentBlueExternal?.getSource?.();
-      if(!src || src.fileHash !== sha256 || !Array.isArray(src.segments) || !src.segments.length) return null;
-      const sourceHash = src.sourceHash || await digestText(src.segments.map(s => s.text).join('\n\n'), d.cryptoApi, d.Encoder);
-      return { sourceHash, segments: clone(src.segments) };
-    }
     async function segmentsFromImport(file){
       const imp = d.importApiFn();
       if(!imp || typeof imp.extract !== 'function' || !file) return null;
@@ -973,7 +960,7 @@
     async function ensureSegments(art){
       if(!art?.sha256) return { sourceHash: '', segments: [] };
       if(st.segmentsByHash.has(art.sha256)) return st.segmentsByHash.get(art.sha256);
-      const entry = (await segmentsFromBridge(art.sha256)) || (await segmentsFromImport(art.file));
+      const entry = await segmentsFromImport(art.file);
       if(entry){ st.segmentsByHash.set(art.sha256, entry); return entry; }
       return { sourceHash: '', segments: [] };
     }
@@ -999,13 +986,6 @@
     }
     async function refreshPromptCatalog(){
       st.savedPrompts = loadSavedPrompts();
-      const lab = d.labFn();
-      if(lab && typeof lab.promptInstructions === 'function'){
-        try{
-          const rows = await lab.promptInstructions('blue');
-          st.sharedPrompts = Array.isArray(rows) ? rows.filter(h => isObj(h) && typeof h.instructions === 'string') : [];
-        }catch{ st.sharedPrompts = []; }
-      }
       renderPromptOptions();
     }
     function resolvePromptChoice(sourceId){
@@ -1020,11 +1000,6 @@
       if(sourceId.startsWith('saved:')){
         const v = st.savedPrompts.find(x => x.id === sourceId.slice(6));
         return v ? { prompt: v.text, format: v.format || '', label: v.name || '저장 지시문', condition: cleanStr(v.name, 120), privatePrompt: false } : null;
-      }
-      if(sourceId.startsWith('shared:')){
-        const h = st.sharedPrompts.find(x => x.hash === sourceId.slice(7));
-        const label = h ? h.name + (h.version ? ' v' + h.version : '') : '';
-        return h ? { prompt: h.instructions, format: DEFAULT_BLUE_FORMAT, label, condition: cleanStr(label, 120), privatePrompt: false } : null;
       }
       return null;
     }
@@ -1110,13 +1085,6 @@
         return '';
       }
     }
-    async function refreshHookSession(){
-      const p = d.providerFn();
-      if(p && typeof p.invalidate === 'function'){ try{ p.invalidate(); }catch{} }
-      const token = await hookToken();
-      st.session = token ? { source: 'hook', token, apiBase: st.apiBase, author: null, expiresAt: '' } : null;
-      return token;
-    }
     function storedPasswordSession(){
       const data = readJson(d.ss, HOSTED_SESSION_KEY);
       if(!data || data.apiBase !== st.apiBase || !TOKEN_RE.test(data.token || '')) return null;
@@ -1165,22 +1133,12 @@
         retryable: detail?.retryable === true
       });
     }
-    async function jsonCallOnce(path, opts = {}){
+    async function jsonCall(path, opts = {}){
       const res = await httpCall(path, opts);
       const data = await readJsonBody(res);
       if(!res.ok) throw errorFromResponse(res, data);
       if(!isObj(data)) throw Object.assign(new Error('unexpected response'), { kind: 'protocol' });
       return data;
-    }
-    async function jsonCall(path, opts = {}){
-      try{ return await jsonCallOnce(path, opts); }
-      catch(error){
-        const retryHook = error?.status === 401 && !opts.refreshed && st.session?.source === 'hook';
-        if(!retryHook) throw error;
-        const token = await refreshHookSession();
-        if(!token) throw error;
-        return jsonCallOnce(path, Object.assign({}, opts, { token, refreshed: true }));
-      }
     }
     function handleSessionEnded(error){
       if(!error || error.status !== 401) return false;
@@ -1213,7 +1171,7 @@
         if(st.session?.source !== 'hook') removeJson(d.ss, HOSTED_SESSION_KEY);
         st.session = null;
         st.hostedGate = 'ready';
-        st.hostedStatus = openMode() ? '세션을 확인하지 못했습니다.' : '로그인하면 내장 BLUE를 실행할 수 있습니다.';
+        st.hostedStatus = openMode() ? '서버가 요청을 거부했습니다 (' + error.status + '). 잠시 뒤 다시 시도하세요.' : '로그인하면 내장 BLUE를 실행할 수 있습니다.';
         return;
       }
       st.hostedGate = 'disabled';
@@ -1260,7 +1218,7 @@
       st.hostedStatus = '로그인하는 중…';
       render();
       try{
-        const data = await jsonCallOnce('/v1/auth/login', {
+        const data = await jsonCall('/v1/auth/login', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ username, password }), timeout: TIMEOUTS.auth
         });
@@ -1327,22 +1285,6 @@
       const saved = writeW8Runs(d.ls, next);
       if(!saved.ok) throw new Error(saved.error);
       return idx >= 0 ? next[idx] : record;
-    }
-    async function mirrorExternalToLedger(record, art, segInfo, batch){
-      const lab = d.labFn();
-      const P = root.FalsifyExternalProposals;
-      if(!lab || typeof lab.recordExternal !== 'function' || !P || typeof P.create !== 'function') return;
-      if(!segInfo?.segments?.length || !segInfo.sourceHash) return;
-      try{
-        const store = P.create({ fileHash: art.sha256, role: 'blue', segments: segInfo.segments });
-        store.append(batch);
-        for(const item of store.snapshot().items){ try{ store.setEnabled(item.id, true); }catch{} }
-        const extId = await lab.recordExternal(
-          { fileHash: art.sha256, sourceHash: segInfo.sourceHash, revision: art.revision, name: art.name, segments: segInfo.segments },
-          store.snapshot(), () => true
-        );
-        if(typeof extId === 'string' && extId) upsertW8Run(Object.assign({}, record, { externalRecordId: extId }));
-      }catch{}
     }
     function buildHostedRecord(job, meta, art, findings){
       const ts = job.updatedAt || job.createdAt || new Date(d.nowFn()).toISOString();
@@ -1501,7 +1443,7 @@
         st.hostedError = '서버에서 해당 작업을 찾지 못했습니다.';
       }else if(st.pollFailures >= MAX_POLL_FAILURES){
         stopPoll();
-        st.hostedError = '상태를 확인하지 못했습니다. 「상태 새로고침」을 누르세요.';
+        st.hostedError = '작업 상태 요청이 ' + MAX_POLL_FAILURES + '번 연속 실패했습니다. 「상태 새로고침」을 누르세요.';
       }else if(st.activeJob && !TERMINAL_STATES.includes(st.activeJob.state)){
         schedulePoll(jobId, pendingMeta || st.activePending);
         st.hostedStatus = '연결을 다시 확인하는 중…';
@@ -1631,7 +1573,7 @@
         st.lastTerminalState = 'failed';
         st.hostedStatus = '';
         if(error?.kind === 'network' || error?.kind === 'timeout'){
-          st.hostedError = '접수 응답을 확인하지 못했습니다. 「내장 BLUE 실행」을 다시 누르면 같은 요청으로 이어집니다.';
+          st.hostedError = '네트워크 오류로 접수 응답을 받지 못했습니다. 「내장 BLUE 실행」을 다시 누르면 같은 요청으로 이어집니다.';
         }else{
           if(pending && !pending.jobId) dropPending(pending.id);
           st.hostedError = describeHostedError(error, 'submit');
@@ -1793,7 +1735,6 @@
         notifyRunsChange(true);
         render();
         focusImportedResult();
-        void mirrorExternalToLedger(saved, art, segInfo, batch);
         return saved;
       }catch(e){
         st.externalError = e?.message || '저장하지 못했습니다.';
@@ -2040,7 +1981,6 @@
         nodes.promptSelect.append(createEl(d.doc, 'option', { value: 'team-file', textContent: 'W8 팀 프롬프트 · ' + st.teamPromptFile.name }));
       }
       appendOptionGroup(nodes.promptSelect, '저장한 BLUE 지시문', st.savedPrompts, v => ({ value: 'saved:' + v.id, text: v.name || '저장 지시문' }));
-      appendOptionGroup(nodes.promptSelect, '공유 BLUE 지시문', st.sharedPrompts, h => ({ value: 'shared:' + h.hash, text: h.name + (h.version ? ' · v' + h.version : '') }));
       nodes.promptSelect.value = st.promptSource;
     }
 
@@ -2099,7 +2039,6 @@
       nodes.hostedRefreshBtn = createEl(d.doc, 'button', { id: 'w8-blue-hosted-refresh', type: 'button', className: 'text-button booth-btn line slim', textContent: '상태 새로고침', hidden: true });
       nodes.hostedRefreshBtn.addEventListener('click', () => { const id = st.activeJob?.id || st.activePending?.jobId; if(id) void refreshHostedJob(id, st.activePending); });
       nodes.hostedSendNote = createEl(d.doc, 'span', { id: 'w8-blue-hosted-send-note', className: 'muted booth-small', textContent: '실행 시 현재 PDF를 검수 서비스에 전송합니다.' });
-      nodes.localPendingNote = createEl(d.doc, 'p', { id: 'w8-blue-local-pending', className: 'muted', hidden: true });
 
       nodes.hostedModel = createEl(d.doc, 'select', { id: 'w8-blue-hosted-model', 'aria-label': '내장 BLUE 모델' });
       nodes.hostedModel.addEventListener('change', () => { st.model = nodes.hostedModel.value; syncHostedEffortSelect(); });
@@ -2122,7 +2061,7 @@
       nodes.hostedPanel = createEl(d.doc, 'div', { id: 'w8-blue-hosted-panel', className: 'hosted-ai' },
         createEl(d.doc, 'div', { className: 'button-row' },
           nodes.hostedRunBtn, nodes.hostedSendNote, nodes.hostedCancelBtn, nodes.hostedRefreshBtn),
-        nodes.hostedStatus, nodes.hostedError, nodes.hostedDisabled, nodes.sessionRow, nodes.loginForm, nodes.hostedAdvanced, nodes.localPendingNote);
+        nodes.hostedStatus, nodes.hostedError, nodes.hostedDisabled, nodes.sessionRow, nodes.loginForm, nodes.hostedAdvanced);
       return nodes.hostedPanel;
     }
     function buildExternalPanel(){
@@ -2347,13 +2286,6 @@
       nodes.hostedRefreshBtn.hidden = !(f.activeJob || st.activePending?.jobId);
       nodes.hostedRefreshBtn.disabled = !!st.busy;
     }
-    function renderLocalPendingNote(){
-      const localP = d.pendingJobsFn()?.read?.('blue');
-      const rec = localP?.status === 'record' ? localP.record : null;
-      const active = !!rec && rec.fileHash === st.artifact?.sha256 && ['open', 'running'].includes(rec.disposition);
-      nodes.localPendingNote.hidden = !active;
-      if(active) nodes.localPendingNote.textContent = '로컬 실행기에서 진행 중인 BLUE 작업(' + rec.requestId.slice(0, 16) + ')이 있습니다.';
-    }
     function renderHostedControls(){
       if(!nodes.hostedPanel) return;
       const isHosted = st.mode === 'hosted';
@@ -2371,7 +2303,6 @@
       nodes.hostedDisabled.hidden = !f.disabled;
       renderHostedSessionUI(f);
       renderHostedButtonsUI(f);
-      renderLocalPendingNote();
     }
     function renderPdfLink(linkUrl){
       if(nodes.externalLinkPreview && nodes.externalLinkAnchor){
