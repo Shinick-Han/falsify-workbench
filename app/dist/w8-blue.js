@@ -1416,6 +1416,19 @@
       st.hostedStatus = data.replayed ? '기존 내장 BLUE 작업을 이어서 확인합니다.' : '내장 BLUE 검수를 시작했습니다.';
       schedulePoll(job.id, st.activePending);
     }
+    function handleHostedSubmitError(error, pending){
+      stopClock();
+      st.jobStartedAt = 0;
+      if(handleSessionEnded(error)) return;
+      st.lastTerminalState = 'failed';
+      st.hostedStatus = '';
+      if(error?.kind === 'network' || error?.kind === 'timeout'){
+        st.hostedError = '네트워크 오류로 접수 응답을 받지 못했습니다. 「내장 BLUE 실행」을 다시 누르면 같은 요청으로 이어집니다.';
+      }else{
+        if(pending && !pending.jobId) dropPending(pending.id);
+        st.hostedError = describeHostedError(error, 'submit');
+      }
+    }
     async function startHostedBlue(){
       if(st.busy || st.hostedGate !== 'ready') return;
       if(!(await ensureAuthToken())){
@@ -1442,17 +1455,7 @@
         });
         await handleHostedSubmitResponse(data, pending);
       }catch(error){
-        stopClock();
-        st.jobStartedAt = 0;
-        if(handleSessionEnded(error)) return;
-        st.lastTerminalState = 'failed';
-        st.hostedStatus = '';
-        if(error?.kind === 'network' || error?.kind === 'timeout'){
-          st.hostedError = '네트워크 오류로 접수 응답을 받지 못했습니다. 「내장 BLUE 실행」을 다시 누르면 같은 요청으로 이어집니다.';
-        }else{
-          if(pending && !pending.jobId) dropPending(pending.id);
-          st.hostedError = describeHostedError(error, 'submit');
-        }
+        handleHostedSubmitError(error, pending);
       }finally{
         st.busy = ''; render();
       }
