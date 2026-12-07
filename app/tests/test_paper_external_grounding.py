@@ -146,6 +146,28 @@ class BibliographyVerificationTests(unittest.TestCase):
         self.assertEqual(out['results'][0]['status'], 'metadata_mismatch')
         self.assertEqual(out['results'][0]['mismatchDetails']['yearDiff'], 5)
 
+    def test_retracted_doi_on_metadata_mismatch_is_counted(self):
+        refs = ['[1] Lee K. Novel immunotherapy for pancreatic cancer. Science. 2023; doi:10.1000/retchimera']
+
+        def mock_transport(provider, path):
+            if provider == 'crossref':
+                data = {'message': {
+                    'DOI': '10.1000/retchimera',
+                    'title': ['Soil microbiome diversity in boreal forests'],
+                    'author': [{'given': 'Maria', 'family': 'Gonzalez'}],
+                    'published': {'date-parts': [[2016]]},
+                    'relation': {'is-retracted-by': [{'id': '10.1000/notice', 'id-type': 'doi'}]},
+                }}
+                return 200, data, sha_json(data)
+            empty = {'resultList': {'result': []}} if provider == 'europepmc' else {'results': []}
+            return 200, empty, sha_json(empty)
+
+        out = peg.verify_bibliography(refs, transport=mock_transport)
+        item = out['results'][0]
+        self.assertEqual((item['status'], item['retracted'], item['retractionType']),
+                         ('metadata_mismatch', True, 'retraction'))
+        self.assertEqual(out['summary']['retractedCount'], 1)
+
 
 class ClaimGroundingTests(unittest.TestCase):
     def setUp(self):

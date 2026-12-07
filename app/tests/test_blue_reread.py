@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'local'))
 import harness
 import blue_service as blue
+import red_service
 
 QUAL = 'Efficacy was assessed only in patients younger than 40 years.'
 CLAIM = 'We conclude that the treatment is effective for all adult patients regardless of age.'
@@ -108,7 +109,9 @@ class RereadTests(unittest.TestCase):
 
     def test_finding_outside_final_context_rejected(self):
         Fake, _ = fake(lambda _: ok(targets=[target('s3', CLAIM)]), lambda _: ok(findings=[finding()]))
-        with self.assertRaises(ValueError): run(paper(), Fake)
+        r = run(paper(), Fake)
+        rc = r['coverage']['resultCoverage']
+        self.assertEqual((r['status'], r['findings'], rc['rejected'] + rc['unresolved']), ('abstain', [], 1))
 
     def test_validated_scan_quote_counts_as_delivered(self):
         scan = lambda p: ok(summary='Methods restrict age.', evidence=[{'segmentId': 's1', 'quote': QUAL, 'relation': 'age limit'}] if QUAL in p else [])
@@ -272,5 +275,78 @@ class RereadTests(unittest.TestCase):
              patch('paper_evidence.default_store', BadHashStore()):
             with self.assertRaisesRegex(ValueError, 'paper_evidence_hash_mismatch'):
                 run(data, FakeHash)
+
+
+class ReanchorTests(unittest.TestCase):
+    def test_unique_formatting_alias_returns_exact_source_span(self):
+        hyphen = 'The cohort was inter-\nnational and followed for two full years.'
+        text = 'Intro. ' + QUAL + ' ' + hyphen + ' End.'
+        cases = [(QUAL, QUAL), (QUAL.replace(' ', ' \n', 1), QUAL), (QUAL.replace('assessed', 'asse\u200bssed'), QUAL),
+                 ('The cohort was international and followed for two full years.', hyphen)]
+        for quote, span in cases:
+            with self.subTest(quote=quote):
+                self.assertEqual(red_service.reanchor_unique_quote(quote, text), span)
+
+    def test_ambiguous_short_or_invented_quote_is_not_reanchored(self):
+        text = QUAL + ' Then again: ' + QUAL.replace(' ', '  ') + ' Short  bit here.'
+        for quote in [QUAL.replace(' ', '\n'),                      # two folded matches
+                      'Short bit\u200b here.',                      # fewer than 24 kept characters
+                      'Efficacy was assessed in all patients regardless of age.']:
+            with self.subTest(quote=quote):
+                self.assertIsNone(red_service.reanchor_unique_quote(quote, text))
+
+    def test_formatting_alias_quotes_pass_scan_and_final(self):
+        spaced, hidden = QUAL.replace(' ', ' \n', 1), QUAL.replace('assessed', 'asse\u200bssed')
+        scan = lambda p: ok(summary='Methods restrict age.', evidence=[
+            {'segmentId': 's1', 'quote': spaced, 'relation': 'age limit'}] if QUAL in p else [])
+        item = finding(evidence_quote=hidden)
+        item['quote'] = CLAIM.replace(' for all', ' \nfor all')
+        Fake, _ = fake(lambda _: ok(targets=[target('s3', CLAIM)]), lambda _: ok(findings=[item]), scan)
+        r = run(paper(), Fake)
+        self.assertEqual((r['status'], len(r['findings'])), ('ok', 1))
+        f = r['findings'][0]
+        self.assertEqual((f['quote'], f['evidence'][0]['quote']), (CLAIM, QUAL))
+        s3 = paper()['segments'][3]['text']
+        self.assertEqual(f['span'], [s3.index(CLAIM), s3.index(CLAIM) + len(CLAIM)])
+
+
+CATEGORIES = ('Table', 'Formula', 'Reference', 'Terminology')
+
+
+def categorized_paper():
+    """12 long pages, three per defect category; each page opens with a unique, previewed anchor."""
+    segments, anchors = [], []
+    for i in range(12):
+        cat = CATEGORIES[i % 4]
+        anchors.append(f'{cat} anchor {i:02d}: the reported value disagrees with page {i + 2}.')
+        segments.append((f'c{i}', f'{cat} p. {i + 1}', anchors[-1] + ' ' + filler(8000, f'{cat.lower()}{i}')))
+    return request(segments), anchors
+
+
+class RereadSlotTests(unittest.TestCase):
+    def test_twelve_category_targets_fit_bounds_and_eight_keep_full_windows(self):
+        limits = blue.review_limits.LOCAL
+        for count, width in ((12, limits['blue_max_context'] // 12), (8, blue.WINDOW)):
+            with self.subTest(count=count):
+                data, anchors = categorized_paper()
+                prompts = {}
+
+                def select(prompt):
+                    prompts['selection'] = prompt
+                    return ok(targets=[target(f'c{i}', anchors[i]) for i in range(count)])
+
+                def final(prompt):
+                    prompts['final'] = prompt
+                    return ok(findings=[])
+                Fake, _ = fake(select, final)
+                r = run(data, Fake)
+                cov = r['coverage']
+                windows = cov['rereadWindows']
+                self.assertEqual((r['status'], cov['reread']['status'], len(windows)), ('ok', 'completed', count))
+                self.assertEqual({w['end'] - w['start'] for w in windows}, {width})
+                self.assertLessEqual(cov['reread']['deliveredChars'], limits['blue_max_context'])
+                self.assertLessEqual(len(prompts['final']), limits['blue_max_prompt'])
+                self.assertIn('do not let one category take every slot', prompts['selection'])
+                self.assertIn('select both the claim and the corresponding table or reference page', prompts['selection'])
 
 if __name__ == '__main__': unittest.main()

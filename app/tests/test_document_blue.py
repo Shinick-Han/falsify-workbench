@@ -1,10 +1,35 @@
+import copy
 import hashlib
+import json
+import subprocess
 import sys
 import threading
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'local'))
 import blue_service as blue
+
+EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
+# Runs a bundle's own build_profile in a child process; the profile JSON is captured instead of written to disk.
+_BUILD_PROFILE = r'''
+import pathlib, sys
+written = []
+pathlib.Path.write_text = lambda self, text, *args, **kwargs: written.append(text)
+import build_profile
+(build_profile.build if hasattr(build_profile, 'build') else build_profile.main)()
+sys.stdout.flush()
+sys.stdout.buffer.write(b'\0' + written[-1].encode('utf-8'))
+'''
+# Stands in for a bundle runner: like evidence_blue_v031/core.py it refuses a prompt without the opt-in marker.
+_OPT_IN_BACKEND = ('import json,sys; inv=json.loads(sys.stdin.buffer.read()); '
+                   'ok=inv["prompt"].startswith("SCRIPT_MEDIATED_EXTERNAL_LITERATURE_V1."); '
+                   'print(json.dumps({"status":"ok","findings":[]}) if ok else "external_service_opt_in_required"); '
+                   'sys.exit(0 if ok else 1)')
+
+
+def built_profile(bundle):
+    out = subprocess.run([sys.executable, '-c', _BUILD_PROFILE], cwd=str(bundle), capture_output=True, check=True)
+    return json.loads(out.stdout.split(b'\0')[-1].decode('utf-8'))
 
 class Fake:
     instances = []
@@ -63,6 +88,36 @@ class BlueTests(unittest.TestCase):
                                          'externalLookup': {'enabled': True, 'providers': providers}}}
             res = blue.run_review(d, lambda _: None, threading.Event(), Fake)
             self.assertEqual(res['coverage']['externalLiterature']['providers'], providers)
+
+    def test_every_evidence_bundle_profile_enables_external_literature(self):
+        bundles = sorted(p.parent for p in EXAMPLES.glob('evidence_blue_v*/build_profile.py'))
+        self.assertLessEqual({f'evidence_blue_v0{n}' for n in range(33, 43)}, {b.name for b in bundles})
+        for bundle in bundles:
+            with self.subTest(bundle.name):
+                self.assertTrue(blue.external_literature_enabled(built_profile(bundle)))
+
+    def test_six_provider_bundle_profile_reaches_backend_with_opt_in(self):
+        profile = built_profile(EXAMPLES / 'evidence_blue_v042')
+        providers = profile['settings']['externalLookup']['providers']
+        self.assertEqual(len(providers), 6)
+        profile['adapter'] = {'type': 'stdio', 'executable': sys.executable, 'args': ['-c', _OPT_IN_BACKEND]}
+        res = blue.run_review({**self.request(), 'executionConsent': True, 'harness': profile},
+                              lambda _: None, threading.Event(), Fake)
+        self.assertEqual((res['status'], res['coverage']['externalLiterature']['providers']), ('ok', providers))
+
+    def test_local_mixed_findings_keep_valid_and_count_rejected(self):
+        quotes = ['Alpha claim holds in every case.', 'Beta value is 12 percent.', 'Gamma method is robust.',
+                  'Delta invented sentence that is not in the source.']
+        findings = [{'id': f'f{i}', 'segmentId': 's0', 'quote': q, 'rationale': 'Reason', 'uncertainty': None,
+                     'evidence': [{'segmentId': 's0', 'quote': q, 'relation': 'self'}]} for i, q in enumerate(quotes)]
+
+        class Mixed(Fake):
+            def infer(self, prompt, schema):
+                return {'status': 'ok', 'response': {'status': 'ok', 'findings': copy.deepcopy(findings)}}
+        res = blue.run_review(self.request(' '.join(quotes[:3])), lambda _: None, threading.Event(), Mixed)
+        rc = res['coverage']['resultCoverage']
+        self.assertEqual((res['status'], [f['quote'] for f in res['findings']], rc['rejected'], rc['unresolved']),
+                         ('ok', quotes[:3], 1, 0))
 
     def test_auto_visual_reread_validation(self):
         import harness

@@ -189,8 +189,14 @@ class EndToEnd(unittest.TestCase):
             with self.subTest(mode):
                 d = request('blue', SEGMENTS)
                 d['harness']['adapter']['target']['args'] = [str(FIXTURES / 'wrapper_compat_bad.py'), mode]
-                with self.assertRaises(ValueError):
-                    run(blue_service, d)
+                if mode == 'abstain-with-items':
+                    with self.assertRaises(ValueError):
+                        run(blue_service, d)
+                    continue
+                result = run(blue_service, d)
+                rc = result['coverage']['resultCoverage']
+                self.assertEqual((result['status'], result['findings'], rc['rejected'] + rc['unresolved']),
+                                 ('abstain', [], 1))
 
 
 class OutputFraming(unittest.TestCase):

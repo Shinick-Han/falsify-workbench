@@ -12,6 +12,7 @@ import re
 import sys
 import time
 import uuid
+from collections import Counter
 
 HERE = Path(__file__).resolve().parent
 PREVIOUS = HERE.parent / 'evidence_blue_v035'
@@ -51,8 +52,7 @@ MAX_PROMPT_CHARS = 100_000
 MAX_GROUNDING_BLOCK_CHARS = 16_000
 
 _REF_HEADING_RE = re.compile(r'^\s*(?:\d+\.?\s+)?(references|bibliography|works\s+cited|참고\s*문헌)\s*:?\s*$', re.IGNORECASE)
-_NUMBERED_REF_LINE_RE = re.compile(r'^\s*(?:\[\d{1,4}\]|\d{1,4}\.)\s+.+(?:19|20)\d{2}|10\.\d{4,9}/')
-_DOI_FIND_RE = re.compile(r'\b(10\.\d{4,9}/[^\s,;\[\]>"]+)', re.IGNORECASE)
+_NUMBERED_REF_LINE_RE = re.compile(r'^\s*(?:\[\d{1,4}\]|\d{1,4}\.)\s+.+(?:19|20)\d{2}')
 
 model_timeout = v035.model_timeout
 
@@ -122,32 +122,28 @@ def _payload_texts(payload):
     return '\n'.join(parts), segments
 
 
+def _repeated_running_lines(lines):
+    """Whitespace-normalized lines seen at least twice: running page headers/footers, never numbered references."""
+    counts = Counter(' '.join(line.split()) for line in lines if line.strip())
+    return {line for line, n in counts.items() if n >= 2 and not _NUMBERED_REF_LINE_RE.search(line)}
+
+
 def extract_prompt_references(paper_text, max_refs=25):
-    """Extract explicit bibliography lines and standalone DOIs from prompt text."""
-    refs, seen_dois, in_ref_section = [], set(), False
-    for raw_line in (paper_text or '').splitlines():
+    """Extract explicit bibliography lines from prompt text; repeated header/footer lines are not references."""
+    refs, in_ref_section = [], False
+    lines = (paper_text or '').splitlines()
+    running = _repeated_running_lines(lines)
+    for raw_line in lines:
         line = raw_line.strip()
-        if not line:
+        if not line or ' '.join(line.split()) in running:
             continue
         if _REF_HEADING_RE.match(line):
             in_ref_section = True
             continue
         if in_ref_section or _NUMBERED_REF_LINE_RE.search(line):
             refs.append(line)
-            for m in _DOI_FIND_RE.finditer(line):
-                cleaned = peg._clean_doi(m.group(1))
-                if cleaned:
-                    seen_dois.add(cleaned.lower())
             if len(refs) >= max_refs:
                 return refs
-    for m in _DOI_FIND_RE.finditer(paper_text or ''):
-        doi = peg._clean_doi(m.group(1))
-        if not doi or doi.lower() in seen_dois:
-            continue
-        seen_dois.add(doi.lower())
-        refs.append({'index': None, 'rawText': f'DOI {doi}', 'doi': doi, 'year': None})
-        if len(refs) >= max_refs:
-            break
     return refs
 
 

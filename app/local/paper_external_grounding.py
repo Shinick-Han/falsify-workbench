@@ -1031,8 +1031,8 @@ def _doi_status_result(parsed, base, cr_receipt, record, cr_rec, epmc_rec):
         return {**base, 'status': 'lookup_failed', 'retrievedRecord': None, 'scope': SCOPE_NOTE, 'retracted': False, 'retractionType': None}
     comp = _compare_record(parsed, record)
     if _is_chimera_mismatch(comp):
-        return {**base, 'status': 'metadata_mismatch', 'retrievedRecord': record, 'mismatchDetails': comp,
-                'retracted': False, 'retractionType': None,
+        ret_meta = _resolve_entry_retraction(parsed['rawText'], [cr_rec, epmc_rec])
+        return {**base, 'status': 'metadata_mismatch', 'retrievedRecord': record, 'mismatchDetails': comp, **ret_meta,
                 'scope': SCOPE_NOTE + ' Retrieved DOI metadata strongly diverges from reference text (D2/chimera candidate).'}
     ret_meta = _resolve_entry_retraction(parsed['rawText'], [cr_rec, epmc_rec])
     return {**base, 'status': 'verified_match', 'retrievedRecord': record, 'matchDetails': comp, 'scope': SCOPE_NOTE, **ret_meta}
