@@ -27,10 +27,7 @@
   const MAX_POLL_FAILURES = 6;
   const MAX_PROMPT_FALLBACK = 32000;
   const MAX_UPLOAD_FALLBACK = 33554432;
-  const MAX_RUNS_STORED = 200;
-  const MAX_PENDING_STORED = 32;
   const MAX_STORE_CHARS = 3800000;
-  const MAX_TEAM_PROMPT_BYTES = 200000;
   const TIMEOUTS = { auth: 20000, upload: 60000, job: 20000, cancel: 20000 };
 
   const DETECTOR_HOSTED = '내장 BLUE';
@@ -60,7 +57,6 @@
   }, null, 2);
 
   const STATE_LABELS = {
-    submitting: '접수 확인 필요',
     queued: '대기 중',
     running: '검수 중',
     cancelling: '취소 중',
@@ -484,9 +480,6 @@
     return data.runs.filter(r => isObj(r) && typeof r.id === 'string' && HEX_64.test(r.fileHash || ''));
   }
   function writeW8Runs(ls, runs){
-    if(runs.length > MAX_RUNS_STORED){
-      return { ok: false, error: '저장 가능한 최대 실행 수(' + MAX_RUNS_STORED + '건)에 도달해 기존 기록을 유지하고 새 기록을 저장하지 않았습니다.' };
-    }
     return writeJson(ls, RUNS_STORE_KEY, { schema: RUNS_STORE_KEY, runs }, MAX_STORE_CHARS);
   }
   function readPendingJobs(ls){
@@ -495,9 +488,6 @@
     return data.jobs.filter(j => isObj(j) && typeof j.id === 'string' && HEX_64.test(j.fileHash || ''));
   }
   function writePendingJobs(ls, jobs){
-    if(jobs.length > MAX_PENDING_STORED){
-      return { ok: false, error: '대기 작업 한도에 도달해 기존 대기 기록을 유지했습니다.' };
-    }
     return writeJson(ls, PENDING_STORE_KEY, { schema: PENDING_STORE_KEY, jobs }, 250000);
   }
 
@@ -879,7 +869,6 @@
       externalModel: '',
       externalStatus: '',
       externalError: '',
-      duplicateDraft: null,
       copyStatus: '',
       filterRunId: 'all',
       filterUnmatchedOnly: false,
@@ -1059,11 +1048,6 @@
     }
     async function loadTeamPromptFile(file){
       if(!file) return;
-      if(Number(file.size) > MAX_TEAM_PROMPT_BYTES){
-        st.hostedError = st.externalError = '팀 프롬프트 파일은 200KB 이하여야 합니다.';
-        render();
-        return;
-      }
       try{
         const raw = await readFileText(file);
         st.teamPromptFile = parseTeamPromptText(raw, file.name);
@@ -1141,26 +1125,15 @@
     }
     function currentToken(){ return st.session ? st.session.token : ''; }
     async function resolveSession(){
-      if(openMode()) return null;
+      // Open mode sends no Authorization header: no login and no guest token.
+      if(openMode()) return { source: 'open', token: '', apiBase: st.apiBase, author: null, expiresAt: '' };
       if(!hookPresent()) return storedPasswordSession();
       const token = await hookToken();
       return token ? { source: 'hook', token, apiBase: st.apiBase, author: null, expiresAt: '' } : null;
     }
-    async function mintGuestToken(){
-      try{
-        const data = await jsonCallOnce('/v1/ai/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', timeout: TIMEOUTS.auth });
-        const token = typeof data?.guest?.token === 'string' ? data.guest.token : '';
-        if(!HEADER_TOKEN_RE.test(token)) return '';
-        st.session = { source: 'hook', token, apiBase: st.apiBase, author: null, expiresAt: cleanStr(data.guest.expiresAt) };
-        return token;
-      }catch(e){ st.hookError = e; return ''; }
-    }
     async function ensureAuthToken(){
-      if(st.session?.token) return st.session.token;
-      if(!openMode() && !hookPresent()) return '';
-      const token = await hookToken();
-      if(token){ st.session = { source: 'hook', token, apiBase: st.apiBase, author: null, expiresAt: '' }; return token; }
-      return openMode() && !hookPresent() && st.apiBase ? mintGuestToken() : '';
+      if(!st.session) st.session = await resolveSession();
+      return !!st.session;
     }
     async function httpCall(path, opts = {}){
       if(!st.apiBase) throw Object.assign(new Error('missing base'), { kind: 'config' });
@@ -1212,10 +1185,14 @@
     function handleSessionEnded(error){
       if(!error || error.status !== 401) return false;
       stopPoll();
-      if(st.session?.source !== 'hook') removeJson(d.ss, HOSTED_SESSION_KEY);
-      st.session = null;
       st.busy = '';
-      st.hostedError = openMode() ? '세션을 다시 받지 못했습니다.' : '세션이 끝났습니다. 다시 로그인하세요.';
+      if(openMode()){
+        st.hostedError = '서버가 요청을 거부했습니다 (401). 잠시 뒤 다시 시도하세요.';
+      }else{
+        if(st.session?.source !== 'hook') removeJson(d.ss, HOSTED_SESSION_KEY);
+        st.session = null;
+        st.hostedError = '세션이 끝났습니다. 다시 로그인하세요.';
+      }
       render();
       return true;
     }
@@ -1601,7 +1578,7 @@
       const pending = upsertPending({
         id: reusePending?.id || makeId('pend', d.cryptoApi),
         apiBase: st.apiBase, fileHash: art.sha256, revision: art.revision, fileName: art.name,
-        uploadId: upload.id, idempotencyKey: key, jobId: reusePending?.jobId || '', state: 'submitting',
+        uploadId: upload.id, idempotencyKey: key, jobId: '', state: 'queued',
         model: st.model, effort: effectiveHostedEffort(), condition: cleanStr(st.condition, 160),
         promptLabel: st.promptLabel, privatePrompt: st.privatePrompt, useEvidence: st.useEvidence === true,
         createdAt: reusePending?.createdAt || nowIso, updatedAt: nowIso
@@ -1622,10 +1599,10 @@
       st.hostedStatus = data.replayed ? '기존 내장 BLUE 작업을 이어서 확인합니다.' : '내장 BLUE 검수를 시작했습니다.';
       schedulePoll(job.id, st.activePending);
     }
-    async function startHostedBlue(reusePending){
+    async function startHostedBlue(){
       if(st.busy || st.hostedGate !== 'ready') return;
       if(!(await ensureAuthToken())){
-        st.hostedError = openMode() ? '게스트 세션을 얻지 못했습니다.' : '먼저 로그인하세요.';
+        st.hostedError = '먼저 로그인하세요.';
         render();
         return;
       }
@@ -1634,9 +1611,11 @@
       const problem = validateHostedLaunch(art);
       if(problem){ st.hostedError = problem; render(); return; }
       st.busy = 'submit'; st.hostedError = ''; st.lastTerminalState = ''; st.jobStartedAt = d.nowFn(); st.hostedStatus = 'PDF 업로드 확인 중…'; render();
-      let pending = reusePending || null;
+      // A submit whose answer never arrived keeps its key, so this click continues that request instead of paying twice.
+      const unanswered = st.activePending && !st.activePending.jobId && st.activePending.fileHash === art.sha256 ? st.activePending : null;
+      let pending = unanswered;
       try{
-        const prep = await prepareHostedPending(art, reusePending);
+        const prep = await prepareHostedPending(art, unanswered);
         pending = prep.pending;
         const prompt = String(st.promptText || '').normalize('NFC').trim();
         st.hostedStatus = '내장 BLUE 작업 접수 중…'; render();
@@ -1649,12 +1628,11 @@
         stopClock();
         st.jobStartedAt = 0;
         if(handleSessionEnded(error)) return;
+        st.lastTerminalState = 'failed';
+        st.hostedStatus = '';
         if(error?.kind === 'network' || error?.kind === 'timeout'){
-          st.hostedStatus = '';
-          st.hostedError = '접수 응답을 확인하지 못했습니다. 같은 요청 키로 다시 확인할 수 있습니다.';
+          st.hostedError = '접수 응답을 확인하지 못했습니다. 「내장 BLUE 실행」을 다시 누르면 같은 요청으로 이어집니다.';
         }else{
-          st.lastTerminalState = 'failed';
-          st.hostedStatus = '';
           if(pending && !pending.jobId) dropPending(pending.id);
           st.hostedError = describeHostedError(error, 'submit');
         }
@@ -1708,12 +1686,7 @@
       if(st.hostedGate !== 'ready' || !st.apiBase) return;
       const pending = pendingForCurrent() || legacyHostedPending(st.artifact?.sha256 || '');
       st.activePending = pending;
-      if(!pending) return;
-      if(!pending.jobId){
-        st.hostedStatus = '이전 접수 상태가 확인되지 않았습니다. 같은 요청 키로 확인할 수 있습니다.';
-        render();
-        return;
-      }
+      if(!pending?.jobId) return;
       if(!st.session && !openMode()){
         st.hostedStatus = '진행 중이던 내장 BLUE 작업이 있습니다. 로그인하면 이어서 확인합니다.';
         render();
@@ -1764,7 +1737,6 @@
         fileName: art.name,
         detector: DETECTOR_EXTERNAL,
         sourceKind: 'external',
-        importFingerprint: meta.fingerprint,
         model: cleanModel(meta.modelInput || batch.model),
         condition: cleanStr(meta.conditionInput || batch.condition, 160),
         promptLabel: st.promptLabel,
@@ -1806,25 +1778,12 @@
       st.artifactStale = false;
       const modelInput = cleanModel(opts.model !== undefined ? opts.model : st.externalModel);
       const conditionInput = cleanStr(opts.condition !== undefined ? opts.condition : st.condition, 160);
-      const fingerprint = await digestText(art.sha256 + '\n' + modelInput + '\n' + conditionInput + '\n' + raw, d.cryptoApi, d.Encoder);
-      const existingList = currentRunsRaw(art.sha256);
-      const dupIdx = existingList.findIndex(r => r.importFingerprint && r.importFingerprint === fingerprint);
-      if(dupIdx >= 0 && opts.forceNewRun !== true){
-        st.duplicateDraft = { raw, model: modelInput, condition: conditionInput };
-        st.filterRunId = existingList[dupIdx].id;
-        st.externalError = '';
-        st.externalStatus = '이미 기록된 동일한 응답(#' + (dupIdx + 1) + ')을 열었습니다.';
-        render();
-        focusImportedResult();
-        return existingList[dupIdx];
-      }
-      st.duplicateDraft = null;
       const segInfo = await ensureSegments(art);
       const batch = parseExternalBatch(raw, art, segInfo, modelInput, conditionInput);
       const invalid = validateExternalBatch(batch, raw);
       if(invalid){ st.externalError = invalid; render(); return null; }
       try{
-        const saved = upsertW8Run(buildExternalRecord(art, batch, segInfo, { raw, fingerprint, modelInput, conditionInput }));
+        const saved = upsertW8Run(buildExternalRecord(art, batch, segInfo, { raw, modelInput, conditionInput }));
         st.lastTerminalState = '';
         st.externalError = '';
         st.externalStatus = externalSummaryLine(saved, batch);
@@ -2134,15 +2093,11 @@
       nodes.sessionRow = createEl(d.doc, 'div', { id: 'w8-blue-session-row', className: 'hosted-ai-session', hidden: true }, nodes.sessionText, nodes.logoutBtn);
 
       nodes.hostedRunBtn = createEl(d.doc, 'button', { id: 'w8-blue-hosted-run', type: 'button', className: 'button primary booth-btn ink wide', textContent: '내장 BLUE 실행', disabled: true });
-      nodes.hostedRunBtn.addEventListener('click', () => { void startHostedBlue(null); });
+      nodes.hostedRunBtn.addEventListener('click', () => { void startHostedBlue(); });
       nodes.hostedCancelBtn = createEl(d.doc, 'button', { id: 'w8-blue-hosted-cancel', type: 'button', className: 'button secondary booth-btn line slim', textContent: '실행 취소', hidden: true });
       nodes.hostedCancelBtn.addEventListener('click', () => { void cancelHostedBlue(); });
       nodes.hostedRefreshBtn = createEl(d.doc, 'button', { id: 'w8-blue-hosted-refresh', type: 'button', className: 'text-button booth-btn line slim', textContent: '상태 새로고침', hidden: true });
       nodes.hostedRefreshBtn.addEventListener('click', () => { const id = st.activeJob?.id || st.activePending?.jobId; if(id) void refreshHostedJob(id, st.activePending); });
-      nodes.hostedResumeBtn = createEl(d.doc, 'button', { id: 'w8-blue-hosted-resume', type: 'button', className: 'button secondary booth-btn line slim', textContent: '접수 확인 / 같은 키로 재전송', hidden: true });
-      nodes.hostedResumeBtn.addEventListener('click', () => { if(st.activePending) void startHostedBlue(st.activePending); });
-      nodes.hostedDiscardPendingBtn = createEl(d.doc, 'button', { id: 'w8-blue-hosted-discard-pending', type: 'button', className: 'text-button booth-btn line slim', textContent: '대기 기록 정리', hidden: true });
-      nodes.hostedDiscardPendingBtn.addEventListener('click', () => { if(st.activePending){ dropPending(st.activePending.id, st.activePending.jobId); st.lastTerminalState = ''; st.hostedStatus = '대기 기록을 정리했습니다.'; st.hostedError = ''; render(); } });
       nodes.hostedSendNote = createEl(d.doc, 'span', { id: 'w8-blue-hosted-send-note', className: 'muted booth-small', textContent: '실행 시 현재 PDF를 검수 서비스에 전송합니다.' });
       nodes.localPendingNote = createEl(d.doc, 'p', { id: 'w8-blue-local-pending', className: 'muted', hidden: true });
 
@@ -2166,7 +2121,7 @@
 
       nodes.hostedPanel = createEl(d.doc, 'div', { id: 'w8-blue-hosted-panel', className: 'hosted-ai' },
         createEl(d.doc, 'div', { className: 'button-row' },
-          nodes.hostedRunBtn, nodes.hostedSendNote, nodes.hostedCancelBtn, nodes.hostedRefreshBtn, nodes.hostedResumeBtn, nodes.hostedDiscardPendingBtn),
+          nodes.hostedRunBtn, nodes.hostedSendNote, nodes.hostedCancelBtn, nodes.hostedRefreshBtn),
         nodes.hostedStatus, nodes.hostedError, nodes.hostedDisabled, nodes.sessionRow, nodes.loginForm, nodes.hostedAdvanced, nodes.localPendingNote);
       return nodes.hostedPanel;
     }
@@ -2196,12 +2151,6 @@
       nodes.externalAnswer = createEl(d.doc, 'textarea', { id: 'w8-blue-external-answer', rows: 6, spellcheck: false, placeholder: '내 AI 응답(JSON · Markdown 표 · 텍스트)을 붙여넣으세요.', 'aria-label': '외부 AI 응답 텍스트' });
       nodes.externalImportBtn = createEl(d.doc, 'button', { id: 'w8-blue-external-import', type: 'button', className: 'button primary', textContent: '응답 가져오기' });
       nodes.externalImportBtn.addEventListener('click', () => { void importExternalText(nodes.externalAnswer.value); });
-      nodes.externalForceBtn = createEl(d.doc, 'button', { id: 'w8-blue-external-force-new', type: 'button', className: 'button secondary', textContent: '별도 실행으로 추가', hidden: true });
-      nodes.externalForceBtn.addEventListener('click', () => {
-        if(!st.duplicateDraft) return;
-        const draft = st.duplicateDraft;
-        void importExternalText(draft.raw, { model: draft.model, condition: draft.condition, forceNewRun: true });
-      });
       nodes.externalStatus = createEl(d.doc, 'p', { id: 'w8-blue-external-status', className: 'form-feedback', role: 'status', 'aria-live': 'polite' });
       nodes.externalError = createEl(d.doc, 'p', { id: 'w8-blue-external-error', className: 'form-feedback error', role: 'alert', hidden: true });
 
@@ -2209,7 +2158,7 @@
         createEl(d.doc, 'div', { className: 'button-row' }, nodes.copyBtn, nodes.downloadPdfBtn),
         nodes.externalLinkPreview, nodes.copyStatus, nodes.copyFallback,
         createEl(d.doc, 'label', { for: 'w8-blue-external-answer' }, 'AI 응답 붙여넣기', nodes.externalAnswer),
-        createEl(d.doc, 'div', { className: 'button-row' }, nodes.externalImportBtn, nodes.externalForceBtn),
+        createEl(d.doc, 'div', { className: 'button-row' }, nodes.externalImportBtn),
         createEl(d.doc, 'div', { className: 'hosted-ai-grid' },
           createEl(d.doc, 'label', { for: 'w8-blue-external-file' }, '응답 파일 불러오기', nodes.externalFile),
           createEl(d.doc, 'label', { for: 'w8-blue-external-model' }, '사용한 모델명 (선택)', nodes.externalModel)),
@@ -2375,7 +2324,6 @@
       const hasFile = !!(st.artifact?.file || (st.artifact && readCachedUpload(st.artifact.sha256)));
       return {
         disabled, signed, open, allowed, activeJob,
-        unconfirmedPending: !activeJob && !!st.activePending && !st.activePending.jobId,
         canRun: !disabled && (open || signed) && allowed && hasFile && cleanStr(st.promptText).length > 0 && !st.busy && !activeJob
       };
     }
@@ -2398,10 +2346,6 @@
       nodes.hostedCancelBtn.disabled = !!st.busy;
       nodes.hostedRefreshBtn.hidden = !(f.activeJob || st.activePending?.jobId);
       nodes.hostedRefreshBtn.disabled = !!st.busy;
-      nodes.hostedResumeBtn.hidden = !f.unconfirmedPending;
-      nodes.hostedResumeBtn.disabled = !!st.busy;
-      nodes.hostedDiscardPendingBtn.hidden = !f.unconfirmedPending;
-      nodes.hostedDiscardPendingBtn.disabled = !!st.busy;
     }
     function renderLocalPendingNote(){
       const localP = d.pendingJobsFn()?.read?.('blue');
@@ -2456,7 +2400,6 @@
       }
       nodes.externalImportBtn.disabled = !hasArt;
       nodes.externalFile.disabled = !hasArt;
-      nodes.externalForceBtn.hidden = !st.duplicateDraft;
       nodes.copyStatus.textContent = st.copyStatus || '';
       nodes.externalStatus.textContent = st.externalStatus || '';
       nodes.externalError.textContent = st.externalError || '';
@@ -2711,9 +2654,8 @@
       if(lead) nodes.verdictTitle.append(lead);
       nodes.verdictTitle.append(createEl(d.doc, 'b', { textContent: strong }));
     }
-    function checkingTicketCopy(activeJob, queued, unconfirmed){
+    function checkingTicketCopy(activeJob, queued){
       if(st.busy === 'submit') return { state: st.hostedStatus || 'PDF 업로드 확인 중…', step: 'AI가 앞뒤 문장과 표를 대조하는 중' };
-      if(unconfirmed) return { state: '접수 응답을 확인하지 못했어요', step: '「접수 확인 / 같은 키로 재전송」으로 이어갈 수 있어요' };
       if(queued) return { state: 'AI 검증 차례를 기다리는 중', step: '차례가 오면 AI가 앞뒤 문장과 표를 대조해요' };
       return { state: activeJob ? 'AI가 논문을 읽는 중' : (st.hostedStatus || 'AI 검증을 준비하는 중'), step: 'AI가 앞뒤 문장과 표를 대조하는 중' };
     }
@@ -2740,10 +2682,9 @@
     function renderCheckingTicket(allRuns){
       const activeJob = st.activeJob && !TERMINAL_STATES.includes(st.activeJob.state) ? st.activeJob : null;
       const pending = st.activePending;
-      const unconfirmed = !activeJob && !st.busy && Boolean(pending && !pending.jobId);
       const queued = Boolean(activeJob && activeJob.state === 'queued');
       const meta = checkingTicketMeta(allRuns, activeJob, pending);
-      const copy = checkingTicketCopy(activeJob, queued, unconfirmed);
+      const copy = checkingTicketCopy(activeJob, queued);
       nodes.ticketSection.hidden = false;
       nodes.ticket.setAttribute('data-state', 'pending');
       nodes.ticketLive.setAttribute('data-state', 'pending');
@@ -2755,14 +2696,13 @@
       nodes.ticketStubCode.textContent = meta.stubCode;
       nodes.ticketStubDate.textContent = formatDateDot(d.nowFn());
       nodes.ticketWait.hidden = false;
-      nodes.ticketWait.setAttribute('data-poll', unconfirmed || st.pollFailures >= MAX_POLL_FAILURES ? 'stopped' : 'live');
+      nodes.ticketWait.setAttribute('data-poll', st.pollFailures >= MAX_POLL_FAILURES ? 'stopped' : 'live');
       nodes.ticketResult.hidden = true;
       nodes.ticketSteps.hidden = false;
       nodes.verdictBox.hidden = true;
       nodes.ticketState.textContent = copy.state;
       nodes.ticketStepCheck.textContent = copy.step;
-      if(unconfirmed){ stopClock(); nodes.ticketElapsed.textContent = '확인 필요'; }
-      else startClock(checkingStartMs(activeJob, pending));
+      startClock(checkingStartMs(activeJob, pending));
       drawTicketBarcode(meta.barcode);
     }
     function failureTicketCopy(cancelled){
@@ -2841,7 +2781,7 @@
     function renderTicket(allRuns){
       if(!nodes.ticketSection) return;
       const f = hostedViewFlags();
-      const checking = st.busy === 'submit' || f.activeJob || f.unconfirmedPending;
+      const checking = st.busy === 'submit' || f.activeJob;
       if(checking){
         renderCheckingTicket(allRuns);
         return;
@@ -2860,7 +2800,7 @@
     function activeCompletedRun(allRuns){
       if(!st.artifact || !allRuns.length) return null;
       const f = hostedViewFlags();
-      if(st.busy === 'submit' || f.activeJob || f.unconfirmedPending) return null;
+      if(st.busy === 'submit' || f.activeJob) return null;
       if(st.lastTerminalState === 'failed' || st.lastTerminalState === 'cancelled') return null;
       const idx = st.filterRunId !== 'all' ? allRuns.findIndex(r => r.id === st.filterRunId) : -1;
       return idx >= 0 ? allRuns[idx] : allRuns[allRuns.length - 1];
@@ -2882,7 +2822,7 @@
     function launcherState(count) {
       if (!count) return 'empty';
       const flags = hostedViewFlags();
-      if (st.busy === 'submit' || flags.activeJob || flags.unconfirmedPending) return 'checking';
+      if (st.busy === 'submit' || flags.activeJob) return 'checking';
       if (['failed', 'cancelled'].includes(st.lastTerminalState)) return 'retry';
       return 'results';
     }
@@ -2890,7 +2830,7 @@
       const hash = st.artifact?.sha256 || null;
       const count = allRuns.length;
       const state = launcherState(count);
-      const attention = st.externalError || st.hostedError || (st.duplicateDraft ? 'duplicate' : '');
+      const attention = st.externalError || st.hostedError;
       const changedPaper = hash !== layout.hash;
       if (changedPaper || !count) {
         nodes.findingsDetails.open = false;
@@ -2978,7 +2918,6 @@
     function resetForNewArtifact(nextArt, preserveCopyEpoch){
       st.filterRunId = 'all';
       st.filterUnmatchedOnly = false;
-      st.duplicateDraft = null;
       st.externalStatus = '';
       st.externalError = '';
       st.copyStatus = '';

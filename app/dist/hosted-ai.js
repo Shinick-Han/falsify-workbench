@@ -26,7 +26,6 @@
   const DEFAULT_BLUE_P2_PROMPT='첨부한 PDF와 구조화 표·그림 근거를 교차 대조해 독립 검증을 수행하세요. 본문-표-그림 수치 불일치, 참고문헌·등록부 왜곡, 논리 비약을 원문 인용과 근거로 구분해 보고하세요.';
   const MAX_EDITS=100;
   const MAX_VISUAL_EDITS=12;
-  const MAX_JOB_BODY_BYTES=60000;
   const STATE_LABELS={queued:'대기 중',running:'실행 중',cancelling:'취소 중',cancelled:'취소됨',completed:'완료',failed:'실패',interrupted:'중단됨(불완전)'};
   const GEMINI_BLUE_MODEL='gemini-4-neon-high';
   const GEMINI_BLUE_EFFORT='high';
@@ -269,7 +268,7 @@
       selection:{}, selectionVersion:0,
       editedStatus:'', originalInput:null, blueSource:null, useEvidence:true,
       pollTimer:null, pollAttempt:0, pollFailures:0, downloadStatus:'', timers:new Set(),
-      hookError:null, recordedJobs:new Set(), lastLedgerRedId:null, lastLedgerRunId:null, handoffSourceRunId:null,
+      recordedJobs:new Set(), lastLedgerRedId:null, lastLedgerRunId:null, handoffSourceRunId:null,
       pendingExternal:null, applyEdits:new Map(), announcedApply:new Set()
     };
     const nodes={};
@@ -310,48 +309,12 @@
       return !!(config&&config.openAccess&&config.openAccess.enabled===true);
     }
     function hookPresent(){const provider=providerFn();return !!provider&&typeof provider.token==='function';}
-    function safeHookError(error){
-      const status=Number(error&&error.status)||0;
-      const code=allowlistedCode(error&&error.code);
-      const retry=Number(error&&error.retryAfter);
-      const out={status,code};
-      if(Number.isFinite(retry)&&retry>0&&retry<=86400) out.retryAfter=Math.ceil(retry);
-      return out;
-    }
     async function hookToken(){
       const provider=providerFn();
       if(!provider||typeof provider.token!=='function') return '';
       let value=null;
-      try{value=await provider.token();}catch(error){
-        value=null;
-        state.hookError=safeHookError(error);
-      }
-      const token=typeof value==='string'&&HEADER_TOKEN_RE.test(value)?value:'';
-      if(token) state.hookError=null;
-      return token;
-    }
-    function hookSessionActive(opts){
-      return !!(opts&&!opts.refreshed&&state.session&&state.session.source==='hook');
-    }
-    async function refreshHookSession(){
-      const provider=providerFn();
-      if(provider&&typeof provider.invalidate==='function'){
-        try{provider.invalidate();}catch{}
-      }
-      const token=await hookToken();
-      if(!token){state.session=null;return '';}
-      state.session={source:'hook',token,apiBase:state.apiBase,author:null,expiresAt:''};
-      return token;
-    }
-    async function withHookRetry(run,opts={}){
-      try{
-        return await run(opts);
-      }catch(error){
-        if(!(error&&error.status===401&&hookSessionActive(opts))) throw error;
-        const token=await refreshHookSession();
-        if(!token) throw error;
-        return run(Object.assign({},opts,{token,refreshed:true}));
-      }
+      try{value=await provider.token();}catch{value=null;}
+      return typeof value==='string'&&HEADER_TOKEN_RE.test(value)?value:'';
     }
 
     function storedSession(){
@@ -372,7 +335,8 @@
     function sessionLabel(){
       const s=state.session;
       if(!s) return '';
-      if(s.source==='hook') return openMode()?'로그인 없이 사용 중':'로그인됨(페이지 세션)';
+      if(s.source==='open') return '로그인 없이 사용 중';
+      if(s.source==='hook') return '로그인됨(페이지 세션)';
       const author=s.author||{};
       const name=safeName(author.displayName||author.username)||'사용자';
       const user=safeName(author.username);
@@ -437,7 +401,7 @@
         return text?JSON.parse(text):null;
       }catch{return null;}
     }
-    async function jsonCallOnce(path,opts={}){
+    async function jsonCall(path,opts={}){
       const res=await http(path,opts);
       const data=await readJsonBody(res);
       if(!res.ok) throw errorFromResponse(res,data);
@@ -445,9 +409,6 @@
         throw Object.assign(Error('unexpected response'),{kind:'protocol'});
       }
       return data;
-    }
-    async function jsonCall(path,opts={}){
-      return withHookRetry(next=>jsonCallOnce(path,next),opts);
     }
 
     function failureSuffix(error){
@@ -540,23 +501,15 @@
       state.status=message;
       render();
     }
-    /* A 401 means the Falsify session is no longer valid: end it once, everywhere, instead of leaving a
-       signed-in panel. The deterministic key lets the same inputs reload the server job after re-login. */
+    /* A 401 ends only the login: the chosen file, results and candidate selection stay on screen. */
     function sessionEnded(error){
       if(!error||error.status!==401) return false;
       stopPoll();
-      if(state.session&&state.session.source!=='hook') dropSessionStores();
-      state.session=null;
-      state.gate='ready';
       state.busy='';
-      state.downloadStatus='';
-      state.editedStatus='';
-      /* Owner-scoped in-memory review/apply state belongs to the ended session; do not carry it across
-         a re-login. The server keeps the job, and the same inputs derive the same key after re-login. */
-      state.job=null;state.jobKind='review';state.upload=null;state.file=null;state.fileSha='';state.fileError='';
-      state.originalInput=null;state.blueSource=null;
-      resetReview();
-      fail(openMode()?'세션을 다시 받지 못했습니다. 페이지를 새로 고친 뒤 다시 시도하세요.':'세션이 끝났습니다. 다시 로그인해 주세요.');
+      if(openMode()){fail('서버가 요청을 거부했습니다 (401). 잠시 뒤 다시 시도하세요.');return true;}
+      if(state.session&&state.session.source==='password') dropStore(SESSION_KEY);
+      state.session=null;
+      fail('세션이 끝났습니다. 다시 로그인해 주세요.');
       return true;
     }
 
@@ -769,11 +722,6 @@
     }
 
     /* ---------- session ---------- */
-    function showGuestStartError(){
-      if(!(openMode()&&!state.session&&state.hookError)) return;
-      state.error=describe(state.hookError,'guest');
-      render();
-    }
     async function start(){
       state.gate='checking';
       state.status='웹 실행 상태를 확인하는 중…';
@@ -803,7 +751,6 @@
       }
       state.session=await resolveSession();
       await probe();
-      showGuestStartError();
       await restore();
       await flushPendingExternal();
       render();
@@ -817,21 +764,14 @@
     function finish(){if(readyResolve){readyResolve({state:snapshot()});readyResolve=null;}}
 
     async function resolveSession(){
-      if(openMode()) return null;
+      /* Open mode sends no Authorization header: the server serves it without a login or guest token. */
+      if(openMode()) return {source:'open',token:'',apiBase:state.apiBase,author:null,expiresAt:''};
       if(hookPresent()){
         const token=await hookToken();
         if(token) return {source:'hook',token,apiBase:state.apiBase,author:null,expiresAt:''};
         return null;
       }
       return storedSession();
-    }
-    async function openBearer(){
-      if(state.session&&state.session.token) return state.session.token;
-      if(!openMode()) return '';
-      const token=await hookToken();
-      if(!token) return '';
-      state.session={source:'hook',token,apiBase:state.apiBase,author:null,expiresAt:''};
-      return token;
     }
 
     function normalizeAuthor(value){
@@ -1165,7 +1105,7 @@
       return {
         apiBase:entry.apiBase,key:entry.key,role:entry.role==='blue'?'blue':'red',
         uploadId:entryText(entry.uploadId),sha256:entryText(entry.sha256),
-        jobId:entryText(entry.jobId),pending:entry.pending===true,
+        jobId:entryText(entry.jobId),pending:entry.pending===true,done:entry.done===true,
         kind:entry.kind==='apply'?'apply':'review',
         reviewJobId:entryText(entry.reviewJobId),
         model:shortEntryText(entry.model,64),effort:shortEntryText(entry.effort,16),
@@ -1193,11 +1133,6 @@
       }
       writeStore(RUNS_KEY,{runs:doc.runs,active:doc.active});
     }
-    function activateRun(digest){
-      const doc=readRunsDoc();
-      if(!doc.runs[digest]) return;
-      writeStore(RUNS_KEY,{runs:doc.runs,active:digest});
-    }
     /* A 404 means this owner has no such job any more. Forget only the job binding so the next explicit
        run may submit again with the same key; the key itself is kept (an unrecorded key replays safely). */
     function clearActiveJob(digest){
@@ -1209,6 +1144,15 @@
       entry.pending=false;
       writeStore(RUNS_KEY,{runs:doc.runs,active:doc.active});
     }
+    /* A finished job releases its key: the next run of the same inputs is a new request. */
+    function finishRun(){
+      const doc=readRunsDoc();
+      const entry=doc.runs[state.activeDigest];
+      if(!entry||entry.done) return;
+      entry.done=true;
+      writeStore(RUNS_KEY,{runs:doc.runs,active:doc.active});
+    }
+    function newJobKey(){return 'fssjob-'+cryptoApi.randomUUID();}
     function resetReview(){
       resetCandidates();
       state.reviewUpload=null;
@@ -1277,9 +1221,9 @@
       if(input.effort) body.effort=input.effort;
       return body;
     }
-    function saveReviewRun(digest,input,upload,jobId,pending){
+    function saveReviewRun(digest,key,input,upload,jobId,pending){
       saveRun(digest,{
-        key:'fssjob-'+digest.slice(0,40),role:input.role,uploadId:upload.id,
+        key,role:input.role,uploadId:upload.id,
         sha256:upload.sha256,jobId:jobId||'',pending:pending===true,kind:'review',
         model:input.model,effort:input.effort
       });
@@ -1293,20 +1237,11 @@
       if(!job||typeof job.id!=='string'||!job.id) throw Object.assign(Error('bad job'),{kind:'protocol'});
       return {job,replayed:data.replayed===true};
     }
-    async function pendingReviewDigest(digest,input,upload){
-      if(digest) return digest;
-      const known=upload||state.upload;
-      return known?await digestOf(reviewKeyInput(input.role,known,input)):'';
-    }
-    async function handleReviewFailure(error,digest,input,upload){
+    function handleReviewFailure(error,digest,key,input,upload){
       if(sessionEnded(error)) return;
       if(error&&error.kind==='local'&&error.message){fail(error.message);return;}
       if(error&&(error.kind==='network'||error.kind==='timeout')){
-        try{
-          const nextDigest=await pendingReviewDigest(digest,input,upload);
-          const known=upload||state.upload;
-          if(nextDigest&&known) saveReviewRun(nextDigest,input,known,'',true);
-        }catch{}
+        if(key) saveReviewRun(digest,key,input,upload,'',true);
         fail('제출 응답을 확인하지 못했습니다. 자동으로 다시 보내지 않았습니다. 같은 입력으로 다시 실행하면 기존 요청 키를 재사용합니다.');
         return;
       }
@@ -1326,41 +1261,33 @@
       return false;
     }
     async function run(){
-      if(state.busy||state.gate!=='ready'||!state.capabilities) return;
-      if(!state.session&&!await openBearer()){showGuestStartError();return;}
+      if(state.busy||state.gate!=='ready'||!state.capabilities||!state.session) return;
       const input=reviewInputs();
       if(refuseClosedReview(input)) return;
       const problem=reviewInputProblem(input.prompt);
       if(problem){fail(problem);return;}
       state.busy='upload';state.error='';state.downloadStatus='';state.editedStatus='';
       setStatus('파일을 서버에 등록하는 중…');
-      let upload=null,digest='';
+      let upload=null,digest='',key='';
       try{
         upload=await ensureUpload();
         digest=await digestOf(reviewKeyInput(input.role,upload,input));
         state.activeDigest=digest;
-        const key='fssjob-'+digest.slice(0,40);
         state.jobKind='review';
         if(input.role==='red') state.reviewUpload=upload;
+        /* Only a run that may still be in progress keeps its key; anything finished gets a fresh one. */
         const existing=readRunsDoc().runs[digest];
-        if(existing&&existing.jobId&&!existing.pending){
-          activateRun(digest);
-          state.status='이미 접수한 작업을 다시 불러옵니다. 새 호출은 없습니다.';
-          render();
-          state.busy='';
-          await refreshJob(existing.jobId);
-          return;
-        }
+        key=existing&&!existing.done?existing.key:newJobKey();
         state.busy='submit';
         setStatus('작업을 접수하는 중…');
         const body=reviewBody(input.role,input,upload,key);
         const {job,replayed}=await submitReviewJob(body);
-        saveReviewRun(digest,input,upload,job.id,false);
+        saveReviewRun(digest,key,input,upload,job.id,false);
         state.busy='';
         if(input.role==='red') resetCandidates();
         applyJob(job,{replayed});
       }catch(error){
-        await handleReviewFailure(error,digest,input,upload);
+        handleReviewFailure(error,digest,key,input,upload);
       }finally{
         state.busy='';render();
       }
@@ -1526,15 +1453,6 @@
       if(effort) body.effort=effort;
       return body;
     }
-    function serializedBodySize(body){
-      const serialized=JSON.stringify(body);
-      const bytes=Encoder?new Encoder().encode(serialized).byteLength:serialized.length;
-      if(bytes>MAX_JOB_BODY_BYTES){
-        throw Object.assign(Error('job body too large'),{kind:'local',
-          message:'선택한 변경이 한 요청 크기 한도(약 60KB)를 넘습니다. 일부 후보만 선택해 다시 적용하세요.'});
-      }
-      return serialized;
-    }
     function applySelectionProblem(edits,visualEdits){
       if(!edits.length&&!visualEdits.length) return '적용할 후보를 선택하세요.';
       if(edits.length>MAX_EDITS||visualEdits.length>MAX_VISUAL_EDITS){
@@ -1542,10 +1460,10 @@
       }
       return '';
     }
-    function saveApplyRun(digest,review,reviewUpload,model,effort,jobId,pending){
+    function saveApplyRun(digest,key,review,reviewUpload,model,effort,jobId){
       saveRun(digest,{
-        key:'fssjob-'+digest.slice(0,40),role:'red',uploadId:reviewUpload.id,
-        sha256:reviewUpload.sha256,jobId:jobId||'',pending:pending===true,kind:'apply',
+        key,role:'red',uploadId:reviewUpload.id,
+        sha256:reviewUpload.sha256,jobId,pending:false,kind:'apply',
         reviewJobId:review.id,model,effort
       });
     }
@@ -1555,16 +1473,6 @@
       const job=data.job&&typeof data.job==='object'?data.job:null;
       if(!job||typeof job.id!=='string'||!job.id) throw Object.assign(Error('bad job'),{kind:'protocol'});
       return {job,replayed:data.replayed===true};
-    }
-    async function handleApplyFailure(error,digest,review,reviewUpload,model,effort){
-      if(sessionEnded(error)) return;
-      const network=error&&(error.kind==='network'||error.kind==='timeout');
-      if(network){
-        try{ if(digest) saveApplyRun(digest,review,reviewUpload,model,effort,'',true); }catch{}
-        fail('적용 제출 응답을 확인하지 못했습니다. 자동으로 다시 보내지 않았습니다. 같은 후보 선택으로 다시 적용하면 기존 요청 키를 재사용합니다.');
-        return;
-      }
-      fail(describe(error,'apply'));
     }
     function resolvedApplyChoice(){
       const redRole=currentRole()==='red';
@@ -1578,9 +1486,8 @@
       return {model,effort};
     }
     async function applySelection(){
-      if(state.busy||state.gate!=='ready'||!state.capabilities) return;
+      if(state.busy||state.gate!=='ready'||!state.capabilities||!state.session) return;
       if(boothInsteadOfAi()){fail(BOOTH_NOTE);return;}
-      if(!state.session&&!await openBearer()){showGuestStartError();return;}
       const blocker=applyBlocker();
       if(blocker){fail(blocker);return;}
       const picked=selectedEntries();
@@ -1592,33 +1499,20 @@
       state.busy='apply';state.error='';state.editedStatus='';
       setStatus('선택한 변경을 PDF에 적용하는 작업을 접수하는 중…');
       render();
-      let digest='';
       try{
-        digest=await digestOf(applyKeyInput(reviewUpload,model,effort,edits,visualEdits));
+        const digest=await digestOf(applyKeyInput(reviewUpload,model,effort,edits,visualEdits));
         state.activeDigest=digest;
-        const key='fssjob-'+digest.slice(0,40);
-        const existing=readRunsDoc().runs[digest];
-        if(existing&&existing.jobId&&!existing.pending){
-          rememberApplyEdits(existing.jobId,picked.text);
-          activateRun(digest);
-          state.jobKind='apply';
-          state.status='이미 접수한 적용 작업을 다시 불러옵니다.';
-          render();
-          state.busy='';
-          await refreshJob(existing.jobId);
-          return;
-        }
+        const key=newJobKey();
         const body=applyBody(reviewUpload,key,model,effort,edits,visualEdits);
-        const serialized=serializedBodySize(body);
-        const {job,replayed}=await submitApplyJob(serialized);
-        saveApplyRun(digest,review,reviewUpload,model,effort,job.id,false);
+        const {job,replayed}=await submitApplyJob(JSON.stringify(body));
+        saveApplyRun(digest,key,review,reviewUpload,model,effort,job.id);
         rememberApplyEdits(job.id,picked.text);
         state.jobKind='apply';
         state.busy='';
         applyJob(job,{replayed});
         state.status='선택한 변경을 적용하는 작업을 접수했습니다. 완료되면 수정본 PDF를 BLUE로 넘길 수 있습니다.';
       }catch(error){
-        await handleApplyFailure(error,digest,review,reviewUpload,model,effort);
+        if(!sessionEnded(error)) fail(describe(error,'apply'));
       }finally{
         state.busy='';render();
       }
@@ -1629,6 +1523,7 @@
       if(TERMINAL_STATES.includes(state.job.state)){
         stopPoll();
         state.pollAttempt=0;
+        finishRun();
         if(state.jobKind==='review'&&state.job.role==='red') adoptReview(state.job);
         return;
       }
@@ -1694,7 +1589,10 @@
         ?'이미 접수된 작업을 다시 불러왔습니다.'
         :'작업이 접수되었습니다. 진행 상태를 계속 확인합니다.';
       if(!TERMINAL_STATES.includes(job.state)) schedulePoll();
-      else if(state.jobKind==='review'&&job.role==='red') adoptReview(job);
+      else{
+        finishRun();
+        if(state.jobKind==='review'&&job.role==='red') adoptReview(job);
+      }
       render();
     }
     async function cancel(){
@@ -1741,9 +1639,9 @@
         state.busy='';render();
       }
     }
-    async function artifactBlobOnce(jobId,artifact,opts={}){
+    async function artifactBlob(jobId,artifact){
       const res=await http('/v1/ai/jobs/'+encodeURIComponent(jobId)+'/artifacts/'+encodeURIComponent(artifact.id),{
-        token:opts.token||currentToken(),timeout:TIMEOUTS.artifact
+        token:currentToken(),timeout:TIMEOUTS.artifact
       });
       if(!res.ok){
         const error=Error('http '+res.status);
@@ -1753,9 +1651,6 @@
         throw error;
       }
       return res.blob();
-    }
-    async function artifactBlob(jobId,artifact){
-      return withHookRetry(opts=>artifactBlobOnce(jobId,artifact,opts));
     }
     function editedArtifact(){
       const job=state.job;
@@ -1854,13 +1749,7 @@
       state.jobKind='apply';
       state.reviewUpload=reviewUploadDescriptor(entry,upload);
       if(upload) state.upload=upload;
-      if(typeof entry.jobId!=='string'||!entry.jobId){
-        if(entry.pending===true){
-          state.status='이전 적용 제출의 접수 여부를 확인하지 못했습니다. 같은 후보 선택으로 다시 적용하면 기존 요청 키를 재사용합니다.';
-          render();
-        }
-        return;
-      }
+      if(!entry.jobId) return;
       state.status='이전 적용 작업을 불러오는 중…';
       render();
       await refreshJob(entry.jobId);
@@ -2039,7 +1928,7 @@
             el('button',{id:'hosted-ai-open-review',type:'button',className:'button secondary',textContent:'검수(H1)에서 결과 판정하기'}))),
         el('section',{id:'hosted-ai-artifacts-section',hidden:true,'aria-label':'결과 파일'},
           el('h3',{textContent:'결과 파일'}),
-          el('p',{className:'muted',textContent:openMode()?'게스트 세션으로 인증해 내려받습니다.':'로그인 세션으로 인증해 내려받습니다.'}),
+          el('p',{className:'muted',textContent:openMode()?'로그인 없이 내려받습니다.':'로그인 세션으로 인증해 내려받습니다.'}),
           el('ul',{id:'hosted-ai-artifacts',className:'hosted-ai-items'}),
           el('p',{id:'hosted-ai-download-status',className:'form-feedback',role:'status','aria-live':'polite'})),
         el('section',{id:'hosted-ai-edited-section',hidden:true,'aria-label':'수정본과 BLUE 연결'},
@@ -2505,7 +2394,6 @@
       setHidden(nodes.error,!state.error);
     }
     function missingSessionText(){
-      if(openMode()) return '게스트 세션을 받지 못했습니다. 잠시 뒤 다시 확인하세요.';
       if(hookPresent()) return '페이지 로그인 세션을 찾지 못했습니다. 로그인한 뒤 다시 확인하세요.';
       return '로그인 세션이 없습니다. 아이디와 비밀번호로 로그인하세요.';
     }
@@ -2948,20 +2836,15 @@
       return {gate:state.gate,signed:!!state.session,busy:state.busy,jobId:state.job?state.job.id:'',hasCapabilities:!!state.capabilities};
     }
 
-    async function paperToken(){
-      if(openMode()) return openBearer();
-      if(!currentToken()&&hookPresent()) await refreshHookSession();
-      return currentToken();
-    }
     async function paperAuth(){
       if(!state.apiBase) await ready;
-      const token=await paperToken();
-      if(!state.apiBase||!token){
+      if(!state.session&&hookPresent()) state.session=await resolveSession();
+      if(!state.apiBase||!state.session){
         const error=Error('auth');
         error.httpStatus=401;
         throw error;
       }
-      return {apiBase:state.apiBase,token};
+      return {apiBase:state.apiBase,token:currentToken()};
     }
     paperAuthImpl=paperAuth;
     wireSharedWorkspace();

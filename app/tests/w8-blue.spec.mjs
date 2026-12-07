@@ -796,7 +796,7 @@ test('bridges legacy experiment-ledger BLUE runs and falsify:hosted-blue-result 
   assert.equal(h.api.runs().length, 2); // window.FalsifyW8Blue.runs() matches!
 });
 
-test('network failure on hosted submit preserves idempotencyKey for safe manual retry', async () => {
+test('network failure on hosted submit keeps the idempotencyKey for the next run click, with no guest token', async () => {
   const ls = makeStorage();
   const ss = makeStorage();
   let attempt = 0;
@@ -824,17 +824,29 @@ test('network failure on hosted submit preserves idempotencyKey for safe manual 
   h.host.querySelector('#w8-blue-hosted-run').click();
   await new Promise(r => setTimeout(r, 40));
 
-  assert.equal(h.host.querySelector('#w8-blue-hosted-resume').hidden, false);
+  assert.equal(h.host.querySelector('#w8-blue-hosted-resume'), null);
+  assert.equal(h.host.querySelector('#w8-blue-hosted-discard-pending'), null);
+  assert.match(h.host.querySelector('#w8-blue-hosted-error').textContent, /다시 누르면 같은 요청으로 이어집니다/);
   assert.equal(h.handle.runs().length, 0);
 
-  // Manual retry reuses the EXACT same idempotencyKey!
-  h.host.querySelector('#w8-blue-hosted-resume').click();
+  // The ordinary run button reuses the EXACT same idempotencyKey: no separate manual button.
+  assert.equal(h.host.querySelector('#w8-blue-hosted-run').disabled, false);
+  h.host.querySelector('#w8-blue-hosted-run').click();
   await new Promise(r => setTimeout(r, 40));
 
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
   assert.equal(h.handle.runs().length, 1);
-  assert.equal(h.host.querySelector('#w8-blue-hosted-resume').hidden, true);
+
+  // A finished run releases the key: the next click is a new request.
+  h.host.querySelector('#w8-blue-hosted-run').click();
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(keys.length, 3);
+  assert.notEqual(keys[2], keys[0]);
+
+  // Open mode goes straight to the API: no guest token is issued and no Authorization header is sent.
+  assert.equal(h.calls.some(c => c.path === '/v1/ai/guest'), false);
+  assert.equal(h.calls.every(c => !(c.headers && c.headers.Authorization)), true);
 });
 
 test('empty doc bootstrap catches thrown artifact error cleanly and recovers on refresh', async () => {
@@ -979,7 +991,7 @@ test('external BLUE saves individual findings from a clipped JSON response and r
   assert.match(h.host.querySelector('#w8-blue-external-status').textContent, /지적 2건/);
 });
 
-test('durable external dedupe survives reload while explicit re-run creates a distinct run, and storage limit never truncates old runs', async () => {
+test('re-importing the same external response adds a new run at once, and a long history is never truncated', async () => {
   const ls = makeStorage();
   const payload = JSON.stringify({ findings: [{ id: 'D-1', page: 1, quote: '10/40 (35.0%)', rationale: 'Pct error' }] });
 
@@ -994,7 +1006,7 @@ test('durable external dedupe survives reload while explicit re-run creates a di
   assert.equal(h1.handle.runs().length, 1);
   h1.handle.destroy();
 
-  // Reload in a brand-new instance and re-import the exact same response -> deduped across reload!
+  // Reload in a brand-new instance and re-import the exact same response -> recorded as Run #2 with one click.
   const h2 = createHarness({ ls, config: { hostedAi: { enabled: false } } });
   await h2.handle.ready;
   h2.host.querySelector('#w8-blue-tab-external').click();
@@ -1004,13 +1016,8 @@ test('durable external dedupe survives reload while explicit re-run creates a di
   h2.host.querySelector('#w8-blue-external-import').click();
   await new Promise(r => setTimeout(r, 30));
 
-  assert.equal(h2.handle.runs().length, 1);
-  assert.equal(h2.host.querySelector('#w8-blue-external-force-new').hidden, false);
-  assert.match(h2.host.querySelector('#w8-blue-external-status').textContent, /이미 기록된 동일한 응답/);
-
-  // Explicit user click on '별도 실행으로 추가' records a genuine distinct Run #2!
-  h2.host.querySelector('#w8-blue-external-force-new').click();
-  await new Promise(r => setTimeout(r, 30));
+  assert.equal(h2.host.querySelector('#w8-blue-external-force-new'), null);
+  assert.equal(h2.host.querySelector('#w8-blue-external-error').hidden, true);
   const runsAfterForce = h2.handle.runs();
   assert.equal(runsAfterForce.length, 2);
   assert.equal(runsAfterForce[0].runNumber, 1);
@@ -1018,7 +1025,7 @@ test('durable external dedupe survives reload while explicit re-run creates a di
   assert.notEqual(runsAfterForce[0].id, runsAfterForce[1].id);
   h2.handle.destroy();
 
-  // Verify storage limit refuses write instead of silently dropping old runs
+  // 200 stored runs are not a limit: run 201 is saved and no old run is dropped
   const seeded = Array.from({ length: 200 }, (_, i) => ({
     id: 'old-run-' + i,
     fileHash: PDF_V1_SHA,
@@ -1036,15 +1043,12 @@ test('durable external dedupe survives reload while explicit re-run creates a di
   h3.host.querySelector('#w8-blue-tab-external').click();
   h3.host.querySelector('#w8-blue-external-answer').value = payload;
   h3.host.querySelector('#w8-blue-external-import').click();
-  for(let i = 0; i < 40 && h3.host.querySelector('#w8-blue-external-error').hidden; i++){
-    await new Promise(r => setTimeout(r, 10));
-  }
+  await new Promise(r => setTimeout(r, 60));
 
   const storedAfter = JSON.parse(fullLs.getItem(W8Blue.RUNS_STORE_KEY)).runs;
-  assert.equal(storedAfter.length, 200);
+  assert.equal(storedAfter.length, 201);
   assert.equal(storedAfter[0].id, 'old-run-0'); // oldest run was NOT silently truncated!
-  assert.equal(h3.host.querySelector('#w8-blue-external-error').hidden, false);
-  assert.match(h3.host.querySelector('#w8-blue-external-error').textContent, /기존 기록을 유지/);
+  assert.equal(h3.host.querySelector('#w8-blue-external-error').hidden, true);
 });
 
 test('FLS-18 v6 team prompt download link and Blue_공통프롬프트_v6.txt condition label', async () => {
