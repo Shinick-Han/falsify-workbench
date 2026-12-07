@@ -95,6 +95,28 @@ async function verifyMyAi(page, mobile) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
 }
 
+// 원문에서 보기 opens the blinded BLUE PDF beside the results, renders the quoted page and highlights it.
+async function verifyBlueReader(page) {
+  await page.locator('#w8-blue-findings-summary').click();
+  await page.locator('#w8-blue-findings-list').getByRole('button', {name:'원문에서 보기'}).first().click();
+  const viewer = page.locator('#blue-paper-viewer');
+  await viewer.locator('.blue-quote-highlight').first().waitFor();
+  assert.ok(await viewer.isVisible());
+  assert.equal(await page.locator('#blue-page-label').textContent(), '1 / 1쪽');
+  assert.equal(await page.locator('#blue-highlight-text').textContent(), '1쪽에서 인용 구간을 강조했습니다.');
+  const main = page.locator('#w8-review-main');
+  const noOverflow = () => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+  let [paper, results] = [await viewer.boundingBox(), await main.boundingBox()];
+  assert.ok(paper.x + paper.width <= results.x, 'desktop shows the PDF beside the results');
+  assert.ok(await noOverflow(), 'desktop split view has no horizontal overflow');
+  const size = page.viewportSize();
+  await page.setViewportSize({width:390, height:844});
+  [paper, results] = [await viewer.boundingBox(), await main.boundingBox()];
+  assert.ok(paper.y + paper.height <= results.y, 'narrow screens stack the PDF above the results');
+  assert.ok(await noOverflow(), 'mobile stacked view has no horizontal overflow');
+  await page.setViewportSize(size);
+}
+
 async function makeShareLink(page) {
   await page.locator('#w8-archive').evaluate(node => { node.open = true; });
   await page.getByRole('button', {name:'공유 링크 만들기'}).click();
@@ -363,7 +385,7 @@ async function verifyPaperSync(page, mobile) {
   await page.locator('[data-w8-field="participant"]').fill('동기화테스터');
   const csvDownload = page.waitForEvent('download');
   await page.locator('[data-w8-action="download"]').click();
-  assert.equal((await csvDownload).suggestedFilename(), 'Blue_W8_동기화테스터_A.csv');
+  assert.equal((await csvDownload).suggestedFilename(), 'Blue_W8_동기화테스터.csv');
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
 
   // Reload restores encrypted session + synced link without redundant PUT or retro-publishing.
@@ -387,6 +409,9 @@ async function run() {
     page.setDefaultTimeout(15000);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
+    let blueFileEvents = 0;
+    await page.exposeBinding('__w8BlueFile', () => { blueFileEvents++; });
+    await page.addInitScript(() => document.addEventListener('falsify:blue-file', () => window.__w8BlueFile(), true));
     await context.route('https://**/*', route => new URL(route.request().url()).origin === url.origin ? route.continue() : route.abort());
     await page.goto(url.href + '#red');
     await page.waitForFunction(() => document.documentElement.dataset.boothStep === 'pick');
@@ -430,6 +455,7 @@ async function run() {
       const response = {role:'blue', findings:[{id:'f1',quote:'28',rationale:'Compare this height with the reported difference.'}]};
       await page.locator('#w8-blue-external-answer').fill(JSON.stringify(response));
       await page.locator('#w8-blue-external-import').click();
+      await verifyBlueReader(page);
       await page.locator('#w8-blue-edit-results details > summary').first().click();
       const verdicts = page.locator('#w8-blue-edit-results select');
       await verdicts.first().waitFor();
@@ -461,6 +487,7 @@ async function run() {
     await verifyLinkedCopies(page, mobile);
     await verifyFullArchive(page, mobile);
     await verifyPaperSync(page, mobile);
+    assert.equal(blueFileEvents, 0, 'workbench edit and review never hand a file over through falsify:blue-file');
     assert.deepEqual(errors, []);
     console.log(`${engine} ${browser.version()} verified direct and external AI edits, download and reload · ${hash}`);
   } finally { await browser.close(); }

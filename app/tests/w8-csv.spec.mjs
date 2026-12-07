@@ -222,16 +222,18 @@ test('no findings in completed runs produces header-only BOM CSV', () => {
   assert.equal(parseCsv(csv).length, 1);
 });
 
-test('filename follows Blue_W8_<이름>_<조건>.csv with A/B/C study condition and sanitizes unsafe characters', () => {
-  assert.equal(W8.buildFilename('홍길동'), 'Blue_W8_홍길동_A.csv');
+test('filename follows Blue_W8_<이름>[_<조건>].csv: A/B/C suffix only for a study condition, unsafe characters sanitized', () => {
+  assert.equal(W8.buildFilename('홍길동'), 'Blue_W8_홍길동.csv');
+  assert.equal(W8.buildFilename('홍길동', 'W8-Custom'), 'Blue_W8_홍길동.csv');
   assert.equal(W8.buildFilename('홍길동', 'A'), 'Blue_W8_홍길동_A.csv');
   assert.equal(W8.buildFilename('홍길동', 'B'), 'Blue_W8_홍길동_B.csv');
   assert.equal(W8.buildFilename('홍길동', 'B 자유'), 'Blue_W8_홍길동_B.csv');
   assert.equal(W8.buildFilename('홍길동', 'W8-B'), 'Blue_W8_홍길동_B.csv');
   assert.equal(W8.buildFilename('홍길동', 'C'), 'Blue_W8_홍길동_C.csv');
-  assert.equal(W8.buildFilename('  Alice Kim  '), 'Blue_W8_Alice_Kim_A.csv');
-  assert.equal(W8.buildFilename('../bad:name*?"<>|'), 'Blue_W8_bad_name_A.csv');
-  assert.equal(W8.buildFilename('   '), 'Blue_W8_참가자_A.csv');
+  assert.equal(W8.buildFilename('  Alice Kim  '), 'Blue_W8_Alice_Kim.csv');
+  assert.equal(W8.buildFilename('../bad:name*?"<>|'), 'Blue_W8_bad_name.csv');
+  assert.equal(W8.buildFilename('   '), 'Blue_W8_참가자.csv');
+  assert.equal(W8.buildFilename('   ', 'C'), 'Blue_W8_참가자_C.csv');
 });
 
 test('unmatched findings are preserved and multiple evidence items are grouped into one cell', () => {
@@ -506,16 +508,19 @@ test('mount works without OAuth, autofills participant/condition once, updates o
   assert.equal(boxes.length, 1);
   assert.equal(boxes[0].checked, true);
 
-  // Downloading without participant shows inline Korean feedback without alert/modal.
+  // Downloading without a participant name saves locally under the default 참가자 name.
   const dlBtn = ctrl.element.find(n => n.getAttribute('data-w8-action') === 'download');
   const participantInput = ctrl.element.find(n => n.getAttribute('data-w8-field') === 'participant');
   const conditionInput = ctrl.element.find(n => n.getAttribute('data-w8-field') === 'condition');
   const statusEl = ctrl.element.find(n => n.getAttribute('data-w8-status') === 'true');
 
+  assert.equal(conditionInput.value, 'A', 'study condition autofilled from the first run');
   dlBtn.click();
-  assert.equal(downloaded.length, 0);
-  assert.match(statusEl.textContent, /참가자 이름/);
-  assert.equal(participantInput.focused, true);
+  assert.equal(downloaded.length, 1);
+  assert.equal(downloaded[0].filename, 'Blue_W8_참가자_A.csv');
+  assert.equal(downloaded[0].participant, '');
+  assert.match(statusEl.textContent, /Blue_W8_참가자_A\.csv 저장됨/);
+  assert.equal(JSON.parse(storage.getItem(W8.STORAGE_KEY)).condition, 'A', 'download still persists inputs');
 
   // Fill participant & condition once -> persisted to storage.
   participantInput.value = '홍길동';
@@ -524,11 +529,11 @@ test('mount works without OAuth, autofills participant/condition once, updates o
   conditionInput.dispatchEvent(new Event('input'));
 
   dlBtn.click();
-  assert.equal(downloaded.length, 1);
-  assert.equal(downloaded[0].filename, 'Blue_W8_홍길동_A.csv');
-  assert.equal(downloaded[0].participant, '홍길동');
-  assert.equal(downloaded[0].condition, 'W8-A');
-  assert.equal(downloaded[0].csv.charCodeAt(0), 0xfeff);
+  assert.equal(downloaded.length, 2);
+  assert.equal(downloaded[1].filename, 'Blue_W8_홍길동_A.csv');
+  assert.equal(downloaded[1].participant, '홍길동');
+  assert.equal(downloaded[1].condition, 'W8-A');
+  assert.equal(downloaded[1].csv.charCodeAt(0), 0xfeff);
 
   // Add second run and dispatch falsify:w8-runs-change.
   currentRuns = [
@@ -546,8 +551,8 @@ test('mount works without OAuth, autofills participant/condition once, updates o
   boxes[0].checked = false;
   boxes[0].dispatchEvent(new Event('change'));
   dlBtn.click();
-  assert.equal(downloaded.length, 2);
-  assert.deepEqual(downloaded[1].runs.map(r => r.id), ['r2']);
+  assert.equal(downloaded.length, 3);
+  assert.deepEqual(downloaded[2].runs.map(r => r.id), ['r2']);
 
   // Remounting autofills saved participant and condition automatically without asking again.
   ctrl.destroy();
@@ -561,6 +566,32 @@ test('mount works without OAuth, autofills participant/condition once, updates o
   assert.equal(ctrl2.element.find(n => n.getAttribute('data-w8-field') === 'participant').value, '홍길동');
   assert.equal(ctrl2.element.find(n => n.getAttribute('data-w8-field') === 'condition').value, 'W8-A');
   ctrl2.destroy();
+});
+
+test('team submit still requires a participant name while local download does not', async () => {
+  const { doc, host, storage } = createDom();
+  const submitted = [];
+  const downloaded = [];
+  const ctrl = W8.mount(host, {
+    document: doc,
+    storage,
+    runs: () => [makeSampleRun({ id: 'r1', runNumber: 1 })],
+    download: payload => downloaded.push(payload),
+    onSubmit: async payload => { submitted.push(payload); return {}; },
+  });
+  const participantInput = ctrl.element.find(n => n.getAttribute('data-w8-field') === 'participant');
+  const statusEl = ctrl.element.find(n => n.getAttribute('data-w8-status') === 'true');
+
+  ctrl.element.find(n => n.getAttribute('data-w8-action') === 'submit').click();
+  await new Promise(r => setImmediate(r));
+  assert.equal(submitted.length, 0);
+  assert.match(statusEl.textContent, /참가자 이름을 입력하세요/);
+  assert.equal(participantInput.focused, true);
+
+  ctrl.element.find(n => n.getAttribute('data-w8-action') === 'download').click();
+  assert.equal(downloaded.length, 1);
+  assert.equal(downloaded[0].filename, 'Blue_W8_참가자_A.csv');
+  ctrl.destroy();
 });
 
 test('mount with onSubmit shows concise privacy disclosure, sends full payload, renders receipt links, and allows download on failure', async () => {
@@ -750,7 +781,7 @@ test('browser script globals, default Blob download, zero-finding run, partial r
   assert.equal(createdBlobs[0].type, 'text/csv;charset=utf-8');
   assert.equal(createdBlobs[0].parts[0], '\uFEFF' + EXPECTED_HEADER + '\r\n');
   const dlAnchor = createdAnchors.at(-1);
-  assert.equal(dlAnchor.download, 'Blue_W8_윤테스터_A.csv');
+  assert.equal(dlAnchor.download, 'Blue_W8_윤테스터.csv');
   assert.equal(dlAnchor.href, 'blob:w8-test-1');
   assert.deepEqual(revokedUrls, ['blob:w8-test-1']);
 
@@ -841,8 +872,9 @@ test('user-selected condition B updates filename/rows, clearing falls back to pe
   const summaryEl = ctrl.element.find(n => n.getAttribute('data-w8-summary') === 'true');
   const dlBtn = ctrl.element.find(n => n.getAttribute('data-w8-action') === 'download');
 
-  // Non-study run condition ("공통 프롬프트 v6") must not overwrite default study condition "A".
-  assert.equal(conditionInput.value, 'A');
+  // Non-study run condition ("공통 프롬프트 v6") does not fill the empty study condition.
+  assert.equal(conditionInput.value, '');
+  assert.match(summaryEl.textContent, /파일명 Blue_W8_참가자\.csv/);
 
   participantInput.value = '김연구';
   participantInput.dispatchEvent(new Event('input'));
