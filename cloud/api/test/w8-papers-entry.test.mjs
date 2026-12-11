@@ -313,7 +313,7 @@ describe('w8-papers-entry delegated handlers and CORS', () => {
     const raw = readFileSync(path.join(apiRoot, 'wrangler.w8-papers.jsonc'), 'utf8');
     assert.match(raw, /"name"\s*:\s*"falsify-w8-papers"/);
     assert.match(raw, /"main"\s*:\s*"src\/w8-papers-entry\.js"/);
-    assert.match(raw, /"ALLOWED_ORIGINS"\s*:\s*"https:\/\/shinick-han\.github\.io"/);
+    assert.match(raw, /"ALLOWED_ORIGINS"\s*:\s*"https:\/\/pseudo-lab\.github\.io,https:\/\/shinick-han\.github\.io"/);
     assert.match(raw, /"W8_PDF_STORE_BASE"\s*:\s*"https:\/\/falsify-runtime\.shinick\.dev\/w8-archive"/);
     assert.equal(/"W8_PDF_STORE_TOKEN"\s*:/.test(raw), false);
     assert.equal(/"CONFLUENCE_SESSION_KEY"\s*:/.test(raw), false);

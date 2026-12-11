@@ -19,7 +19,7 @@
   ],
   "vars": {
     // Exact GitHub Pages app origin only; never wildcard for writes.
-    "ALLOWED_ORIGINS": "https://shinick-han.github.io",
+    "ALLOWED_ORIGINS": "https://pseudo-lab.github.io,https://shinick-han.github.io",
     "CONFLUENCE_ONLY": "true",
     // Required by ai-gateway.mjs for POST /v1/ai/guest; all other /v1/ai/* routes are blocked by w8-papers-entry.js.
     "AI_HOSTING_ENABLED": "true",
