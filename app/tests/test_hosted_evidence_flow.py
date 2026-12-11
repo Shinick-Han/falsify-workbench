@@ -38,9 +38,10 @@ def sha(raw):
 
 
 class FakeProvider:
-    def __init__(self):
+    def __init__(self, blue_findings=()):
         self.prompts = []
         self.red = None
+        self.blue_findings = list(blue_findings)
 
     def __call__(self, request, timeout):
         body = request['body']
@@ -64,7 +65,7 @@ class FakeProvider:
             self.red = candidate
             response = {'status': 'ok', 'candidates': [candidate], 'visualEdits': []}
         else:
-            response = {'status': 'ok', 'findings': []}
+            response = {'status': 'ok', 'findings': self.blue_findings}
         return {'status': 200, 'headers': {'request-id': 'req-evidence-flow'},
                 'body': json.dumps({'model': body['model'], 'stop_reason': 'end_turn',
                                     'content': [{'type': 'text', 'text': json.dumps(response)}],
@@ -208,6 +209,7 @@ class HostedEvidenceFlowTests(unittest.TestCase):
                             if 'SOURCE_PDF_STRUCTURED_EVIDENCE_V1' in prompt
                             and 'Group' in prompt]
             self.assertTrue(blue_prompts, 'BLUE did not receive structured evidence from the edited PDF')
+            self.assertIn('UNVERIFIED_LAYER0_FORENSIC_SIGNALS_V1', blue_prompts[-1])
             self.assertIn('Group', blue_prompts[-1])
             self.assertNotIn('Groups', blue_prompts[-1])
             self.assertIn('Figure 1. Mark', blue_prompts[-1])

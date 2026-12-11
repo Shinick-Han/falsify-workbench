@@ -1012,8 +1012,20 @@ def _run_hosted_blue(data, text_batches, images, initial_refs, policy, final, in
                                statuses, limits, harness, harness_hash, usage_totals, provider_state, images,
                                visual_observations, structured=structured)
 
+
+def _with_sensor_advisory(prompt, advisory, max_chars, visual_refs):
+    visual_reserve = len(_visual_prompt_suffix(visual_refs)) if visual_refs else 0
+    cap = max_chars - len(prompt) - visual_reserve - 1
+    if cap <= 0:
+        return prompt
+    block = advisory(cap) if callable(advisory) else advisory
+    if len(block) > cap:
+        block = block[:cap + 1].rpartition('\n')[0]
+    return block + '\n' + prompt if block else prompt
+
+
 def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_factory=ClaudeBackend,
-               hosted_factory=None, agy_socket=None):
+               hosted_factory=None, agy_socket=None, *, sensor_advisory=None):
     mode, chunks, required, structured, harness, harness_hash, images, limits = _plan_review(data)
     allow_occ = data.get('allowOccurrenceTargeting') is True
     schema = RESULT if not limits['hosted'] and not allow_occ else result_schema(limits, allow_occ)
@@ -1052,6 +1064,8 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         nonlocal calls
         if cancelled.is_set(): raise ReviewCancelled('BLUE 취소됨. 결과 폐기', usage_totals, provider_state['request_id'], provider_state['models'])
         if calls >= min(required, budget): raise ValueError('BLUE 호출 예산 초과')
+        if sensor_advisory is not None:
+            prompt = _with_sensor_advisory(prompt, sensor_advisory, limits['blue_max_prompt'], call_refs)
         if len(prompt) > limits['blue_max_prompt']: raise ValueError('BLUE 프롬프트 상한 초과. 호출하지 않습니다.')
         progress({'completedCalls': calls, 'requiredCalls': required, 'phase': phase})
         calls += 1
