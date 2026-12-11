@@ -115,6 +115,23 @@ class El extends EventTarget {
   click(){
     if(!this.disabled) this.dispatchEvent(new Event('click'));
   }
+  get classList(){
+    return { toggle: (name, enabled) => {
+      const names = new Set(this.className.split(/\s+/).filter(Boolean));
+      if(enabled) names.add(name);
+      else names.delete(name);
+      this.className = [...names].join(' ');
+    } };
+  }
+  closest(selector){
+    const selectors = selector.split(',').map(s => s.trim());
+    for(let n = this; n; n = n.parent){
+      if(selectors.includes(n.tagName.toLowerCase())) return n;
+      if(selectors.includes('[contenteditable]') && n.getAttribute('contenteditable') !== null) return n;
+    }
+    return null;
+  }
+  scrollIntoView(options){ this.scrollBlock = options.block; }
   focus(){}
   select(){}
   *walk(){
@@ -1885,6 +1902,166 @@ test('BLUE results: 맞음 badge and counts, verdict chips, Korean labels, evide
   const runInputs = h.host.querySelector('#w8-blue-runs-list').findAll(n => n.tagName === 'INPUT').map(n => n.name);
   assert.deepEqual(runInputs, ['run-model-2', 'run-cond-2'], 'run #2 is the active run filter');
   assert.equal(h.host.querySelector('#w8-blue-prompt-text').rows, 7);
+});
+
+function savedBlueRuns(...runs){
+  const schema = W8Blue.RUNS_STORE_KEY;
+  return makeStorage({ [schema]: JSON.stringify({ schema,
+    runs: runs.map((findings, i) => ({ id: 'run-' + i, fileHash: PDF_V1_SHA, findings }))
+  }) });
+}
+
+const buttonNamed = (root, text) => root.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+const hasClass = (node, name) => node.className.split(/\s+/).includes(name);
+
+test('hosted trust metadata survives reload, while older runs retain their original metadata', async () => {
+  const ls = savedBlueRuns([{ id: 'legacy', pageIndex: 0, quote: 'old quote' }]);
+  const config = { hostedAi: { enabled: false } };
+  const h = createHarness({ ls, config });
+  await h.handle.ready;
+  const summary = { schema: 'falsify.blue-defect-sensor.v1', tier: 'P0', signalCount: 3,
+    byFamily: { D1: 2, D2: 1 }, truncated: true };
+  const before = new Promise(resolve => h.doc.addEventListener('falsify:w8-runs-change', resolve, { once: true }));
+  h.doc.dispatchEvent(new CustomEvent('falsify:hosted-blue-result', { detail: { fileHash: PDF_V1_SHA,
+    job: { id: 'trust', role: 'blue', state: 'completed', createdAt: '2026-01-01', result: {
+      findings: ['exact', 'normalized', 'unverified', 'unexpected'].map((quoteStatus, i) => ({ ...FIVE_FINDINGS[i], quoteStatus })),
+      sensorSummary: { ...summary, privatePrompt: 'PRIVATE_FIXTURE_PROMPT',
+        byFamily: { ...summary.byFamily, D3: -1, D5: 1.5, misc: 99 } },
+      prompt: 'PRIVATE_FIXTURE_PROMPT', coverage: { resultCoverage: { rejected: 4 } }
+    } }
+  } }));
+  await before;
+  const raw = ls.getItem(W8Blue.RUNS_STORE_KEY);
+  const run = JSON.parse(raw).runs[1];
+  assert.deepEqual(run.sensorSummary, summary);
+  assert.deepEqual(run.findings.map(f => f.quoteStatus), ['exact', 'normalized', 'unverified', '']);
+  assert.equal(run.raw, undefined);
+  assert.ok(!raw.includes('PRIVATE_FIXTURE_PROMPT'));
+  h.handle.destroy();
+
+  const reload = createHarness({ ls, config });
+  await reload.handle.ready;
+  const { host } = reload;
+  const panel = host.querySelector('#w8-blue-results');
+  const list = host.querySelector('#w8-blue-findings-list');
+  const sensor = panel.find(n => hasClass(n, 'w8-blue-sensor-box'));
+  assert.equal(sensor.tagName, 'DETAILS');
+  assert.equal(sensor.children[0].textContent, 'Layer-0 자동 점검 (신호 3건)');
+  assert.equal(sensor.children[1].textContent, 'D1 2건 · D2 1건');
+  assert.ok(!list.find(n => n === sensor));
+  assert.deepEqual(list.findAll(n => hasClass(n, 'w8-blue-trust-tag')).map(n => n.textContent),
+    ['원문 일치', '원문 일치', '인용 미검증']);
+  assert.match(host.querySelector('#w8-blue-runs-list').textContent, /제외 4건/);
+  panel.find(n => n.tagName === 'BUTTON' && n.textContent.startsWith('#1 ')).click();
+  assert.ok(!panel.find(n => hasClass(n, 'w8-blue-sensor-box') || hasClass(n, 'w8-blue-trust-tag')));
+  assert.equal(list.children.length, 1);
+
+  const updated = JSON.parse(raw);
+  updated.runs[1].sensorSummary = { ...summary, signalCount: 0, byFamily: {} };
+  ls.setItem(W8Blue.RUNS_STORE_KEY, JSON.stringify(updated));
+  buttonNamed(panel, '전체 실행 (2)').click();
+  assert.ok(!panel.find(n => hasClass(n, 'w8-blue-sensor-box')));
+});
+
+test('consensus requires a folded quote, page and verdict shared by distinct runs', async () => {
+  const finding = (id, quote, pageIndex = 0, verdictLabel = '아님') => ({ id, quote, pageIndex, verdictLabel });
+  const ls = savedBlueRuns([
+    finding('a', '  Some  CAFÉ '), finding('dup1', 'single run'), finding('dup2', 'single run'),
+    finding('opp1', 'opposite'), finding('blank1', ' '), finding('noPage1', 'same', null)
+  ], [
+    finding('b', 'some cafe\u0301'), finding('opp2', 'opposite', 0, '확인필요'), finding('otherPage', 'some café', 2),
+    finding('blank2', ''), finding('noPage2', 'same', null)
+  ]);
+  const h = createHarness({ ls, config: { hostedAi: { enabled: false } } });
+  await h.handle.ready;
+  h.sandbox.FalsifyW8Matcher = require('../dist/w8-matcher.js');
+  await h.handle.refresh();
+  const bar = h.host.querySelector('#w8-blue-run-filters');
+  assert.deepEqual(bar.children.map(n => n.getAttribute('aria-label')), ['실행', '필터']);
+  const list = h.host.querySelector('#w8-blue-findings-list');
+  assert.equal(list.findAll(n => hasClass(n, 'is-compact')).length, 0);
+  const badges = list.findAll(n => hasClass(n, 'consensus'));
+  assert.deepEqual(badges.map(n => n.textContent), ['합의 (2개 실행)', '합의 (2개 실행)']);
+  buttonNamed(bar, '합의만 (2)').click();
+  assert.deepEqual(list.children.map(n => n.getAttribute('data-finding-id')), ['a', 'b']);
+  buttonNamed(bar, '위치 미지정만 (2)').click();
+  assert.equal(list.textContent, '선택한 필터 조건에 맞는 지적이 없습니다.');
+});
+
+test('filtered findings drive the stepper, keyboard, compact mode and bidirectional page events', async () => {
+  const ls = savedBlueRuns([], [
+    { id: 'one', pageIndex: 0, verdictLabel: '아님' }, { id: 'two', pageIndex: 0, verdictLabel: '아님' },
+    { id: 'five', pageIndex: 4, verdictLabel: '아님' }, { id: 'missing', pageIndex: null, verdictLabel: '확인필요' }
+  ]);
+  const h = createHarness({ ls, config: { hostedAi: { enabled: false } } });
+  h.doc.body.id = 'w8-review';
+  const counts = [], located = [];
+  h.doc.addEventListener('falsify:blue-page-counts', e => counts.push({ ...e.detail.countsByPage }));
+  h.doc.addEventListener('falsify:blue-locate', e => located.push(e.detail.page));
+  await h.handle.ready;
+  const list = h.host.querySelector('#w8-blue-findings-list');
+  const details = h.host.querySelector('#w8-blue-findings-details');
+  const bar = h.host.querySelector('#w8-blue-run-filters');
+  const active = () => list.find(n => hasClass(n, 'is-active'));
+  const stepper = () => details.find(n => hasClass(n, 'w8-blue-stepper'));
+  const key = (letter, target = h.doc.body, props = {}) => {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key: letter, ...props });
+    Object.defineProperty(event, 'target', { value: target });
+    h.doc.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  assert.deepEqual(counts.at(-1), { 1: 2, 5: 1 });
+  assert.equal(list.children.length, 5);
+  bar.find(n => n.tagName === 'BUTTON' && n.textContent.startsWith('#1 ')).click();
+  assert.deepEqual(counts.at(-1), {});
+  assert.equal(stepper(), null);
+  buttonNamed(bar, '전체 실행 (2)').click();
+  assert.equal(stepper().children[1].textContent, '0 / 4');
+  buttonNamed(stepper(), '다음 →').click();
+  assert.equal(active().getAttribute('data-finding-key'), 'run-1:0');
+  assert.equal(stepper().children[1].textContent, '1 / 4');
+  buttonNamed(stepper(), '← 이전').click();
+  assert.equal(active().getAttribute('data-finding-id'), 'missing');
+  assert.equal(key('J'), true);
+  assert.equal(key('j'), true);
+  assert.equal(key('K'), true);
+  assert.deepEqual(located, [1, undefined, 1, 1, 1]);
+  for(const tag of ['input', 'textarea', 'select']) assert.equal(key('j', h.doc.createElement(tag)), false);
+  const editable = h.doc.createElement('div'), child = h.doc.createElement('span');
+  editable.setAttribute('contenteditable', 'true');
+  editable.append(child);
+  assert.equal(key('k', child), false);
+  for(const modifier of ['ctrlKey', 'altKey', 'metaKey']) assert.equal(key('k', h.doc.body, { [modifier]: true }), false);
+  h.doc.body.hidden = true;
+  assert.equal(key('j'), false);
+  h.doc.body.hidden = false;
+  assert.equal(active().getAttribute('data-finding-id'), 'one');
+
+  buttonNamed(stepper(), '간략히 보기').click();
+  assert.equal(buttonNamed(stepper(), '자세히 보기').getAttribute('aria-pressed'), 'true');
+  assert.ok(list.children.every(card => hasClass(card, 'is-compact')));
+  buttonNamed(stepper(), '자세히 보기').click();
+  assert.ok(list.children.every(card => !hasClass(card, 'is-compact')));
+  details.open = false;
+  h.doc.dispatchEvent(new CustomEvent('falsify:blue-page-select', { detail: { page: 5 } }));
+  assert.equal(active().getAttribute('data-finding-id'), 'five');
+  assert.equal(active().scrollBlock, 'nearest');
+  assert.equal(details.open, true);
+  assert.equal(stepper().children[1].textContent, '3 / 4');
+  assert.equal(located.length, 5);
+
+  buttonNamed(bar, '위치 미지정만 (1)').click();
+  assert.equal(stepper(), null);
+  assert.equal(key('j'), false);
+  buttonNamed(bar, '아님 (0)').click();
+  assert.equal(buttonNamed(bar, '아님 (0)').getAttribute('aria-pressed'), 'true');
+  assert.equal(list.textContent, '선택한 필터 조건에 맞는 지적이 없습니다.');
+  assert.deepEqual(counts.at(-1), {});
+  h.setArtifact(null);
+  const priorCount = counts.length;
+  await h.handle.refresh();
+  assert.ok(counts.length > priorCount);
+  assert.deepEqual(counts.at(-1), {});
 });
 
 test('grading evidence offers 원문에서 보기 and grading controls carry deterministic names', async () => {

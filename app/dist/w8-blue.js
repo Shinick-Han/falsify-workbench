@@ -495,6 +495,20 @@
   }
 
   /* ---------- normalizing hosted & external findings (zero silent dropping) ---------- */
+  function cleanQuoteStatus(value){
+    return ['exact', 'normalized', 'unverified'].includes(value) ? value : '';
+  }
+  function cleanSensorSummary(value){
+    if(!isObj(value) || !Number.isInteger(value.signalCount) || value.signalCount < 0) return null;
+    const byFamily = {};
+    for(const family of ['D1', 'D2', 'D3', 'D4', 'D4-1', 'D5', 'D6', 'D7', 'S1']){
+      const count = value.byFamily?.[family];
+      if(Number.isInteger(count) && count > 0) byFamily[family] = count;
+    }
+    return { schema: cleanStr(value.schema), tier: cleanStr(value.tier), signalCount: value.signalCount,
+      byFamily, truncated: value.truncated === true };
+  }
+
   function normalizeHostedFinding(item, idx, segments){
     const src = isObj(item) ? item : { rationale: cleanStr(item) };
     const pageIndex = resolvePageIndex(src, segments);
@@ -502,6 +516,7 @@
       id: cleanFindingId(src, idx),
       pageIndex,
       locationLabel: resolveLocationLabel(src, segments),
+      quoteStatus: cleanQuoteStatus(src.quoteStatus),
       findingType: cleanStr(src.findingType || src.defectFamily || src.type, 120),
       verdictLabel: cleanStr(src.verdictLabel || src.verdict, 80),
       severity: cleanStr(src.severity, 80),
@@ -752,6 +767,9 @@
       filterRunId: 'all',
       filterUnmatchedOnly: false,
       filterVerdict: 'all',
+      compactFindings: false,
+      activeFindingKey: '',
+      consensusOnly: false,
       lastEmittedSig: null,
       destroyed: false,
       timers: new Set(),
@@ -768,6 +786,7 @@
     const d = resolveDeps(host, options);
     const st = createInitialState();
     const nodes = {};
+    let visibleEntries = [];
 
     function later(fn, ms){
       const id = d.setT(() => { st.timers.delete(id); if(!st.destroyed) fn(); }, ms);
@@ -1242,6 +1261,7 @@
         privatePrompt: meta.privatePrompt === true,
         status: job.state === 'interrupted' ? 'interrupted' : (cleanStr(job.result?.status, 32) || 'ok'),
         partial: isPartial,
+        sensorSummary: cleanSensorSummary(job.result?.sensorSummary),
         coverage: isObj(job.result?.coverage) ? clone(job.result.coverage) : null,
         createdAt: job.createdAt || ts,
         updatedAt: ts,
@@ -2166,7 +2186,7 @@
         nodes.launcherDetails);
 
       nodes.resultsSummary = createEl(d.doc, 'p', { id: 'w8-blue-results-summary', className: 'booth-small muted', role: 'status', 'aria-live': 'polite' });
-      nodes.runFilterBar = createEl(d.doc, 'div', { id: 'w8-blue-run-filters', className: 'booth-chips w8-blue-filters', role: 'group', 'aria-label': '실행 필터' });
+      nodes.runFilterBar = createEl(d.doc, 'div', { id: 'w8-blue-run-filters', className: 'w8-blue-filters', role: 'group', 'aria-label': '실행 필터' });
       nodes.compareWrap = createEl(d.doc, 'div', { id: 'w8-blue-compare-wrap', className: 'ledger-table-wrap', hidden: true });
       nodes.runsList = createEl(d.doc, 'div', { id: 'w8-blue-runs-list', className: 'w8-blue-runs-list' });
       nodes.findingsList = createEl(d.doc, 'div', { id: 'w8-blue-findings-list', className: 'hosted-ai-candidates booth-findings' });
@@ -2175,8 +2195,9 @@
         createEl(d.doc, 'div', {}, nodes.resultsTitle, nodes.resultsSummary));
 
       nodes.findingsSummary = createEl(d.doc, 'summary', { id: 'w8-blue-findings-summary', className: 'w8-blue-fold-summary', textContent: 'AI 전체 지적 보기' });
+      nodes.findingTools = createEl(d.doc, 'div');
       nodes.findingsDetails = createEl(d.doc, 'details', { id: 'w8-blue-findings-details', className: 'booth-more w8-blue-fold' },
-        nodes.findingsSummary, nodes.findingsList);
+        nodes.findingsSummary, nodes.findingTools, nodes.findingsList);
       nodes.findingsDetails.open = false;
 
       nodes.runsSummary = createEl(d.doc, 'summary', { id: 'w8-blue-runs-summary', className: 'w8-blue-fold-summary', textContent: '실행 상세' });
@@ -2303,6 +2324,11 @@
           createEl(d.doc, 'th', { textContent: '지적 쪽' }))), tbody));
     }
 
+    function appendRejectedCount(card, rejected){
+      if(Number.isInteger(rejected) && rejected > 0){
+        card.append(createEl(d.doc, 'span', { className: 'w8-blue-trust-tag', textContent: '제외 ' + rejected + '건' }));
+      }
+    }
     function buildRunCard(run, runNumber){
       const unmatched = run.findings.filter(f => f.pageIndex === null).length;
       const parts = ['#' + runNumber, run.detector || 'BLUE', cleanModel(run.model) || '모델 미입력', cleanStr(run.condition) || '조건 미입력', '지적 ' + run.findings.length + '건'];
@@ -2313,6 +2339,7 @@
 
       const card = createEl(d.doc, 'article', { className: 'hosted-ai-candidate', 'data-run-id': run.id },
         createEl(d.doc, 'p', { className: 'hosted-ai-candidate-head' }, createEl(d.doc, 'strong', { textContent: parts.join(' · ') })));
+      appendRejectedCount(card, run.coverage?.resultCoverage?.rejected);
       if(run.zeroDropSummary){
         const z = run.zeroDropSummary;
         card.append(createEl(d.doc, 'p', { className: 'blue-zerodrop-audit muted', textContent: 'Zero-Drop: 1단계 ' + z.stage1Count + ' · 해소 ' + z.resolvedOkCount + ' · 보고 ' + z.reportedDefectCount + ' · 복원 ' + z.recoveredCount }));
@@ -2416,7 +2443,25 @@
         segSelect ? createEl(d.doc, 'label', {}, '원문 구간 연결', segSelect) : null,
         createEl(d.doc, 'div', { className: 'button-row' }, saveBtn));
     }
-    function buildFindingCard(run, runNumber, f, findingIndex, segments){
+    function appendFindingBadges(head, f, agreement){
+      if(agreement >= 2) head.append(createEl(d.doc, 'span', {
+        className: 'booth-edit-verdict consensus', textContent: '합의 (' + agreement + '개 실행)'
+      }));
+      if(!cleanQuoteStatus(f.quoteStatus)) return;
+      const warn = f.quoteStatus === 'unverified';
+      head.append(createEl(d.doc, 'span', { className: 'w8-blue-trust-tag ' + (warn ? 'is-warn' : 'is-ok'),
+        textContent: warn ? '인용 미검증' : '원문 일치' }));
+    }
+    function buildSensorSummaryCard(runs){
+      const run = runs.find(r => r.id === st.filterRunId) || runs.at(-1);
+      const summary = run?.sensorSummary;
+      if(!summary?.signalCount) return null;
+      const breakdown = Object.entries(summary.byFamily).map(([key, n]) => key + ' ' + n + '건').join(' · ');
+      return createEl(d.doc, 'details', { className: 'red-help w8-blue-sensor-box' },
+        createEl(d.doc, 'summary', { textContent: 'Layer-0 자동 점검 (신호 ' + summary.signalCount + '건)' }),
+        createEl(d.doc, 'p', { textContent: breakdown }));
+    }
+    function buildFindingCard(run, runNumber, f, findingIndex, segments, agreement){
       const fid = cleanStr(f.id) || ('F-' + (findingIndex + 1));
       const modelSub = cleanModel(run.model);
       const badgeInfo = findingVerdictInfo(f);
@@ -2426,6 +2471,7 @@
           modelSub ? createEl(d.doc, 'small', { className: 'booth-mono-meta', textContent: modelSub + (run.condition ? ' · ' + run.condition : '') }) : null),
         createEl(d.doc, 'span', { className: 'booth-edit-verdict ' + badgeInfo.kind, textContent: badgeInfo.text }));
       const card = createEl(d.doc, 'article', { className: 'hosted-ai-candidate booth-declared-item w8-finding-card', 'data-run-id': run.id, 'data-finding-id': fid }, head);
+      appendFindingBadges(head, f, agreement);
       appendFindingBody(card, f);
       if(f.quote || Number.isInteger(f.pageIndex) || f.locationLabel){
         const locBtn = createEl(d.doc, 'button', { type: 'button', className: 'button secondary booth-btn line slim', textContent: '원문에서 보기' });
@@ -2437,48 +2483,86 @@
       return card;
     }
 
-    function appendRunChoices(allRuns){
+    function appendRunChoices(group, allRuns){
       const allBtn = createEl(d.doc, 'button', { type: 'button', className: st.filterRunId === 'all' ? 'booth-chip on' : 'booth-chip', 'aria-pressed': String(st.filterRunId === 'all'), textContent: '전체 실행 (' + allRuns.length + ')' });
       allBtn.addEventListener('click', () => { st.lastTerminalState = ''; st.filterRunId = 'all'; renderResults(); });
-      nodes.runFilterBar.append(allBtn);
+      group.append(allBtn);
       allRuns.forEach((r, i) => {
         const label = '#' + (i + 1) + ' ' + (r.detector || 'BLUE') + (cleanModel(r.model) ? ' · ' + cleanModel(r.model) : '') + ' (' + r.findings.length + ')';
         const btn = createEl(d.doc, 'button', { type: 'button', className: st.filterRunId === r.id ? 'booth-chip on' : 'booth-chip', 'aria-pressed': String(st.filterRunId === r.id), textContent: label });
         btn.addEventListener('click', () => { st.lastTerminalState = ''; st.filterRunId = r.id; renderResults(); });
-        nodes.runFilterBar.append(btn);
+        group.append(btn);
       });
     }
     const VERDICT_CHOICES = [['caught', '아님'], ['partial', '확인필요'], ['ok', '맞음']];
-    function appendVerdictChoices(findings){
-      const counts = {};
-      for(const f of findings){ const kind = findingVerdictInfo(f).kind; counts[kind] = (counts[kind] || 0) + 1; }
-      const present = VERDICT_CHOICES.filter(([kind]) => counts[kind]);
-      if(present.length < 2){ st.filterVerdict = 'all'; return false; }
-      if(!counts[st.filterVerdict]) st.filterVerdict = 'all';
-      const chip = (value, text) => {
-        const on = st.filterVerdict === value;
-        const btn = createEl(d.doc, 'button', { type: 'button', className: on ? 'booth-chip on' : 'booth-chip', 'aria-pressed': String(on), textContent: text });
-        btn.addEventListener('click', () => { st.filterVerdict = value; renderResults(); });
-        nodes.runFilterBar.append(btn);
-      };
-      chip('all', '전체');
-      for(const [kind, label] of present) chip(kind, label + ' (' + counts[kind] + ')');
-      return true;
+    function consensusKey(f){
+      if(!Number.isInteger(f.pageIndex) || f.pageIndex < 0) return '';
+      const kind = findingVerdictInfo(f).kind;
+      const quote = root.FalsifyW8Matcher?.fold?.(f.quote) ?? cleanStr(f.quote).toLowerCase().replace(/\s+/g, ' ');
+      return quote && kind !== 'excluded' ? f.pageIndex + '|' + kind + '|' + quote : '';
     }
-    function renderFilterButtons(allRuns, totalUnmatched, runFindings){
+    function computeConsensusMap(runs){
+      const voters = new Map();
+      for(const run of runs){
+        for(const f of run.findings){
+          const key = consensusKey(f);
+          if(!key) continue;
+          if(!voters.has(key)) voters.set(key, new Set());
+          voters.get(key).add(run.id);
+        }
+      }
+      return voters;
+    }
+    function filterGroup(label){
+      return createEl(d.doc, 'div', { className: 'w8-blue-filter-group booth-chips', role: 'group', 'aria-label': label },
+        createEl(d.doc, 'span', { className: 'w8-blue-filter-label', textContent: label }));
+    }
+    function filterChip(group, text, on, select){
+      const btn = createEl(d.doc, 'button', { type: 'button', className: on ? 'booth-chip on' : 'booth-chip',
+        'aria-pressed': String(on), textContent: text });
+      btn.addEventListener('click', () => { select(); renderResults(); });
+      group.append(btn);
+    }
+    function matchesConditions(entry){
+      return (!st.filterUnmatchedOnly || entry.f.pageIndex === null) && (!st.consensusOnly || entry.agreement >= 2);
+    }
+    function appendVerdictChoices(group, entries){
+      const available = new Set(entries.map(entry => entry.kind));
+      const present = VERDICT_CHOICES.filter(([kind]) => available.has(kind));
+      if(present.length < 2 || !available.has(st.filterVerdict)) st.filterVerdict = 'all';
+      if(present.length < 2) return;
+      const counts = {};
+      for(const entry of entries.filter(matchesConditions)) counts[entry.kind] = (counts[entry.kind] || 0) + 1;
+      const chip = (kind, label) => filterChip(group, label, st.filterVerdict === kind, () => { st.filterVerdict = kind; });
+      chip('all', '전체');
+      for(const [kind, label] of present) chip(kind, label + ' (' + (counts[kind] || 0) + ')');
+    }
+    function appendConditionChoices(group, entries, allRuns){
+      const unmatched = entries.filter(e => e.f.pageIndex === null).length;
+      const agreed = entries.filter(e => e.agreement >= 2).length;
+      if(unmatched || st.filterUnmatchedOnly){
+        filterChip(group, '위치 미지정만 (' + unmatched + ')', st.filterUnmatchedOnly,
+          () => { st.filterUnmatchedOnly = !st.filterUnmatchedOnly; });
+      }
+      if(allRuns.length < 2) st.consensusOnly = false;
+      if(agreed || st.consensusOnly){
+        filterChip(group, '합의만 (' + agreed + ')', st.consensusOnly, () => { st.consensusOnly = !st.consensusOnly; });
+      }
+    }
+    function renderFilterButtons(allRuns, entries){
       const compare = allRuns.length > 1;
       nodes.resultsTitle.textContent = compare ? '검수 결과 · 전체 실행 비교' : '항목별 AI 검증 결과';
       nodes.resultsSummary.hidden = !compare;
-      if(compare) appendRunChoices(allRuns);
-      if(totalUnmatched > 0){
-        const umBtn = createEl(d.doc, 'button', { type: 'button', className: st.filterUnmatchedOnly ? 'booth-chip on' : 'booth-chip', 'aria-pressed': String(st.filterUnmatchedOnly), textContent: '위치 미지정만 (' + totalUnmatched + ')' });
-        umBtn.addEventListener('click', () => { st.filterUnmatchedOnly = !st.filterUnmatchedOnly; renderResults(); });
-        nodes.runFilterBar.append(umBtn);
-      }else{
-        st.filterUnmatchedOnly = false;
+      if(compare){
+        const group = filterGroup('실행');
+        appendRunChoices(group, allRuns);
+        nodes.runFilterBar.append(group);
       }
-      const verdictChips = appendVerdictChoices(runFindings);
-      nodes.runFilterBar.hidden = !compare && !totalUnmatched && !verdictChips;
+      const filters = filterGroup('필터');
+      appendConditionChoices(filters, entries, allRuns);
+      appendVerdictChoices(filters, entries);
+      if(filters.children.length > 1) nodes.runFilterBar.append(filters);
+      nodes.runFilterBar.hidden = !nodes.runFilterBar.children.length;
     }
     function collectOpenDetails(container, keyFn){
       const openKeys = new Set();
@@ -2492,39 +2576,116 @@
       }
       return openKeys;
     }
-    function findingVisible(f){
-      if(st.filterUnmatchedOnly && f.pageIndex !== null) return false;
-      return st.filterVerdict === 'all' || findingVerdictInfo(f).kind === st.filterVerdict;
+    function resultPairs(allRuns){
+      const votes = computeConsensusMap(allRuns);
+      return allRuns.map((run, i) => ({ run, runNumber: i + 1 }))
+        .filter(({run}) => st.filterRunId === 'all' || run.id === st.filterRunId)
+        .map(pair => ({ ...pair, entries: pair.run.findings.map((f, index) => ({
+          f, index, key: pair.run.id + ':' + index, kind: findingVerdictInfo(f).kind,
+          agreement: votes.get(consensusKey(f))?.size || 0
+        })) }));
     }
-    function renderVisibleFindings(visiblePairs, segments, openKeys){
-      let count = 0;
-      for(const { run, runNumber } of visiblePairs){
-        if(!run.findings.length){
-          if(!st.filterUnmatchedOnly && st.filterVerdict === 'all'){
-            nodes.findingsList.append(createEl(d.doc, 'article', { className: 'hosted-ai-candidate booth-declared-item w8-finding-card', 'data-run-id': run.id },
-              createEl(d.doc, 'div', { className: 'booth-declared-head hosted-ai-candidate-head' },
-                createEl(d.doc, 'strong', { className: 'booth-klab w8-finding-head', textContent: '#' + runNumber + ' ' + (run.detector || 'BLUE') + ' · 지적 0건' }),
-                createEl(d.doc, 'span', { className: 'booth-edit-verdict excluded', textContent: '지적 0건' })),
-              createEl(d.doc, 'p', { className: 'booth-txt', textContent: '지적 없이 완료된 실행입니다.' })));
-          }
-          continue;
-        }
-        run.findings.forEach((f, idx) => {
-          if(!findingVisible(f)) return;
-          count++;
-          const card = buildFindingCard(run, runNumber, f, idx, segments);
-          const fid = card.getAttribute('data-finding-id');
-          if(openKeys && openKeys.has(run.id + '|' + fid)){
-            const det = card.querySelector('details');
-            if(det) det.open = true;
-          }
-          nodes.findingsList.append(card);
-        });
+    function emptyRunCard(run, runNumber){
+      return createEl(d.doc, 'article', { className: 'hosted-ai-candidate booth-declared-item w8-finding-card', 'data-run-id': run.id },
+        createEl(d.doc, 'div', { className: 'booth-declared-head hosted-ai-candidate-head' },
+          createEl(d.doc, 'strong', { className: 'booth-klab w8-finding-head', textContent: '#' + runNumber + ' ' + (run.detector || 'BLUE') + ' · 지적 0건' }),
+          createEl(d.doc, 'span', { className: 'booth-edit-verdict excluded', textContent: '지적 0건' })),
+        createEl(d.doc, 'p', { className: 'booth-txt', textContent: '지적 없이 완료된 실행입니다.' }));
+    }
+    function appendVisibleEntry(entry, pair, segments, openKeys){
+      const card = buildFindingCard(pair.run, pair.runNumber, entry.f, entry.index, segments, entry.agreement);
+      if(openKeys.has(entry.key)) card.querySelector('details').open = true;
+      card.setAttribute('data-finding-key', entry.key);
+      entry.card = card;
+      visibleEntries.push(entry);
+      nodes.findingsList.append(card);
+    }
+    function findingVisible(entry){
+      return matchesConditions(entry) && (st.filterVerdict === 'all' || entry.kind === st.filterVerdict);
+    }
+    function emptyFilterMessage(){
+      return st.filterUnmatchedOnly && !st.consensusOnly && st.filterVerdict === 'all'
+        ? '선택한 실행에는 위치 미지정 지적이 없습니다.' : '선택한 필터 조건에 맞는 지적이 없습니다.';
+    }
+    function renderVisibleFindings(pairs, segments, openKeys){
+      const filtered = st.filterUnmatchedOnly || st.consensusOnly || st.filterVerdict !== 'all';
+      for(const pair of pairs){
+        if(!pair.entries.length && !filtered) nodes.findingsList.append(emptyRunCard(pair.run, pair.runNumber));
+        for(const entry of pair.entries.filter(findingVisible)) appendVisibleEntry(entry, pair, segments, openKeys);
       }
-      if(st.filterUnmatchedOnly && count === 0){
-        nodes.findingsList.append(createEl(d.doc, 'p', { className: 'muted', textContent: '선택한 실행에는 위치 미지정 지적이 없습니다.' }));
+      if(filtered && !visibleEntries.length){
+        nodes.findingsList.append(createEl(d.doc, 'p', { className: 'muted', textContent: emptyFilterMessage() }));
       }
-      return count;
+      return visibleEntries.length;
+    }
+    function updateActiveFinding(index){
+      const previous = visibleEntries.find(e => e.key === st.activeFindingKey);
+      if(previous){
+        previous.card.classList.toggle('is-active', false);
+        previous.card.removeAttribute('aria-current');
+      }
+      const next = visibleEntries[index];
+      st.activeFindingKey = next?.key || '';
+      if(next){
+        next.card.classList.toggle('is-active', true);
+        next.card.setAttribute('aria-current', 'true');
+      }
+      if(nodes.stepPosition) nodes.stepPosition.textContent = (index + 1) + ' / ' + visibleEntries.length;
+    }
+    function activateEntry(index){
+      updateActiveFinding(index);
+      nodes.findingsDetails.open = true;
+      visibleEntries[index].card.scrollIntoView({ block: 'nearest' });
+    }
+    function stepFinding(direction){
+      const n = visibleEntries.length;
+      const current = visibleEntries.findIndex(entry => entry.key === st.activeFindingKey);
+      const start = current < 0 && direction < 0 ? 0 : current;
+      const index = (start + direction + n) % n;
+      activateEntry(index);
+      locateFinding(visibleEntries[index].f);
+    }
+    function stepOnKey(event){
+      const panel = d.doc.getElementById('w8-review');
+      if(panel?.hidden !== false || visibleEntries.length < 2) return;
+      if(event.ctrlKey || event.metaKey || event.altKey) return;
+      if(event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
+      const key = event.key?.toLowerCase();
+      if(key !== 'j' && key !== 'k') return;
+      event.preventDefault();
+      stepFinding(key === 'j' ? 1 : -1);
+    }
+    function applyCompactMode(button){
+      button.textContent = st.compactFindings ? '자세히 보기' : '간략히 보기';
+      button.setAttribute('aria-pressed', String(st.compactFindings));
+      for(const card of nodes.findingsList.children){
+        if(card.tagName !== 'ARTICLE') continue;
+        card.classList.toggle('is-compact', st.compactFindings);
+      }
+    }
+    function buildStepperBar(entries){
+      if(!entries.length) return null;
+      const compact = createEl(d.doc, 'button', { type: 'button', className: 'booth-chip' });
+      compact.addEventListener('click', () => { st.compactFindings = !st.compactFindings; applyCompactMode(compact); });
+      applyCompactMode(compact);
+      if(entries.length < 2) return st.compactFindings ? compact : null;
+      const step = (label, direction) => {
+        const btn = createEl(d.doc, 'button', { type: 'button', className: 'booth-chip', textContent: label });
+        btn.addEventListener('click', () => stepFinding(direction));
+        return btn;
+      };
+      nodes.stepPosition = createEl(d.doc, 'span', { 'aria-live': 'polite' });
+      return createEl(d.doc, 'div', { className: 'w8-blue-stepper button-row' },
+        step('← 이전', -1), nodes.stepPosition, step('다음 →', 1), compact);
+    }
+    function publishPageCounts(){
+      const countsByPage = {};
+      for(const {f} of visibleEntries){
+        if(!Number.isInteger(f.pageIndex) || f.pageIndex < 0) continue;
+        const page = f.pageIndex + 1;
+        countsByPage[page] = (countsByPage[page] || 0) + 1;
+      }
+      emitEvent('falsify:blue-page-counts', { countsByPage });
     }
     function drawTicketBarcode(code){
       const canvas = nodes.ticketBarcode;
@@ -2746,8 +2907,8 @@
       const hostedCount = allRuns.filter(r => r.detector === DETECTOR_HOSTED).length;
       const extCount = allRuns.filter(r => r.detector === DETECTOR_EXTERNAL).length;
       nodes.resultsSummary.textContent = '전체 실행 ' + allRuns.length + '건 (내장 ' + hostedCount + ' · 내 AI ' + extCount + ') · 전체 지적 ' + totalFindings + '건' + (totalUnmatched ? ' · 위치 미지정 ' + totalUnmatched + '건' : '');
-      const visiblePairs = allRuns.map((r, i) => ({ run: r, runNumber: i + 1 })).filter(p => st.filterRunId === 'all' || p.run.id === st.filterRunId);
-      renderFilterButtons(allRuns, totalUnmatched, visiblePairs.flatMap(p => p.run.findings));
+      const visiblePairs = resultPairs(allRuns);
+      renderFilterButtons(allRuns, visiblePairs.flatMap(pair => pair.entries));
       renderComparisonTable(allRuns);
       for(const { run, runNumber } of visiblePairs){
         const runCard = buildRunCard(run, runNumber);
@@ -2758,6 +2919,8 @@
         nodes.runsList.append(runCard);
       }
       const visibleFindingCount = renderVisibleFindings(visiblePairs, st.segmentsByHash.get(st.artifact.sha256)?.segments || [], openFindingKeys);
+      appendKids(nodes.findingTools, [buildSensorSummaryCard(allRuns), buildStepperBar(visibleEntries)]);
+      updateActiveFinding(visibleEntries.findIndex(e => e.key === st.activeFindingKey));
       if(nodes.findingsSummary){
         const label = st.filterUnmatchedOnly
           ? 'AI 전체 지적 보기 (위치 미지정 ' + visibleFindingCount + '건)'
@@ -2772,14 +2935,14 @@
     }
     function renderResults(){
       const openRunMetaIds = collectOpenDetails(nodes.runsList, el => el.getAttribute('data-run-id'));
-      const openFindingKeys = collectOpenDetails(nodes.findingsList, el => {
-        const rid = el.getAttribute('data-run-id');
-        const fid = el.getAttribute('data-finding-id');
-        return rid && fid ? rid + '|' + fid : '';
-      });
+      const openFindingKeys = collectOpenDetails(nodes.findingsList, el => el.getAttribute('data-finding-key'));
+      clearNode(nodes.findingTools);
+      visibleEntries = [];
+      nodes.stepPosition = null;
       clearNode(nodes.runFilterBar); clearNode(nodes.runsList); clearNode(nodes.findingsList);
       const allRuns = st.artifact ? currentRunsRaw(st.artifact.sha256) : [];
       nodes.bodyGrid.setAttribute('data-results', allRuns.length ? 'ready' : 'empty');
+      if(!allRuns.length) publishPageCounts();
       if(!st.artifact){
         nodes.resultsSummary.textContent = 'PDF를 열면 이 문서의 BLUE 실행과 지적이 여기에 모입니다.';
         nodes.compareWrap.hidden = true;
@@ -2797,6 +2960,7 @@
         return;
       }
       renderResultsContent(allRuns, openRunMetaIds, openFindingKeys);
+      publishPageCounts();
     }
 
     function render(){
@@ -2816,6 +2980,9 @@
       st.filterRunId = 'all';
       st.filterUnmatchedOnly = false;
       st.filterVerdict = 'all';
+      st.compactFindings = false;
+      st.activeFindingKey = '';
+      st.consensusOnly = false;
       st.externalStatus = '';
       st.externalError = '';
       st.copyStatus = '';
@@ -2872,6 +3039,13 @@
         fileHash: detail.fileHash, fileName: detail.fileName || st.artifact?.name || 'hosted.pdf',
         model: detail.job.model || '', effort: detail.job.effort || '', condition: '', promptLabel: '내장 BLUE', privatePrompt: false
       }).then(() => { if(!st.destroyed) renderResults(); }).catch(() => {});
+    });
+    onDoc('keydown', stepOnKey);
+    onDoc('falsify:blue-page-select', event => {
+      const page = event.detail?.page;
+      if(!Number.isInteger(page) || page < 1) return;
+      const index = visibleEntries.findIndex(e => e.f.pageIndex === page - 1);
+      if(index >= 0) activateEntry(index);
     });
     onDoc('falsify:w8-artifact-change', () => { void refresh(); });
     onDoc('falsify:w8-paper-change', event => {
