@@ -194,6 +194,7 @@ html[data-w8-workbench] .skip-link:not(:focus) { clip-path: inset(50%); opacity:
 #w8-review .w8-blue-filter-group { flex-basis: 100%; }
 #w8-review .w8-blue-filter-label { font-size: 12px; font-weight: 600; color: var(--ev-muted); text-transform: uppercase; font-variant-numeric: tabular-nums; }
 #w8-review .w8-blue-stepper { padding: 6px 0; font-size: 13px; font-variant-numeric: tabular-nums; }
+#w8-review .w8-blue-stepper .booth-chip { width: auto; flex: none; }
 #w8-review details.w8-blue-sensor-box { margin: 0; padding: 8px 12px; border: 1px solid var(--ev-hair); border-radius: 8px; background: var(--ev-soft); }
 #w8-review details.w8-blue-sensor-box > summary { cursor: pointer; font-size: 13px; font-weight: 600; }
 #w8-review .w8-blue-fold { min-width: 0; max-width: 100%; }
