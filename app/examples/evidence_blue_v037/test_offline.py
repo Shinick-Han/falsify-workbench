@@ -163,6 +163,28 @@ def _mock_ct_transport(nct_id):
 
 
 class OfflineV037Tests(unittest.TestCase):
+    def test_grounding_uses_body_references_and_note_identifiers(self):
+        cited = 'Smith, A. (2020). Follow-up study. https://doi.org/10.1234/cited'
+        payload = {
+            'segments': [{'id': 's0', 'text': 'Article DOI: 10.9999/self-paper'},
+                         {'id': 'supp-1-0', 'text': 'Supplemental methods.'}],
+            'rereadWindows': [{'segmentId': 's1', 'text':
+                'References\n' + cited + '\nJournal of Tests | https://doi.org/10.9999/self-paper'}],
+            'allChunkNotes': [{'evidence': [{'quote': cited}, {'quote': 'Trial NCT01234567'}]}],
+        }
+        prompt = runner.MARKER + '. ' + json.dumps(payload)
+        grounding = runner._run_triage_and_grounding(
+            prompt, registry_transport=lambda _id: (404, None, 'a' * 64),
+            bib_transport=lambda provider, path: (404, None, 'b' * 64),
+        )[1]
+        self.assertEqual(grounding['nctIds'], ['NCT01234567'])
+        results = grounding['bibliographyVerification']['results']
+        self.assertEqual([entry['rawText'] for entry in results], [cited])
+
+    def test_positional_reference_limit(self):
+        text = 'References\nFirst A. (2019). First study.\nSecond B. (2020). Second study.'
+        self.assertEqual(runner.v036.extract_prompt_references(text, 1), ['First A. (2019). First study.'])
+
     def setUp(self):
         self._net_patcher = patch.object(socket, 'create_connection', side_effect=no_network)
         self._net_patcher.start()

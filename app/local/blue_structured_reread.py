@@ -215,13 +215,9 @@ def trim_reread_items(records, max_chars):
     """Shrink already-formatted rereadEvidenceItems to fit a tighter prompt budget."""
     kept = list(records)
     while kept and len(json.dumps(kept, ensure_ascii=False)) > max_chars:
-        last = kept[-1]
-        table = last.get('table') if isinstance(last, dict) else None
-        if isinstance(table, dict) and table.get('cells'):
-            table['cells'] = table['cells'][:len(table['cells']) // 2]
-            table['cellsTruncated'] = True
-        else:
-            kept.pop()
+        last = kept.pop()
+        if isinstance(last, dict):
+            kept = _fit_record_to_budget(kept, last, max_chars)
     return kept
 
 

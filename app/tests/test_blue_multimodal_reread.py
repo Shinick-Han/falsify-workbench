@@ -196,6 +196,22 @@ def reread_table(rows=30, cols=8):
 
 
 class RereadTableTrimTests(unittest.TestCase):
+    def test_retrim_preserves_headers_and_fits_each_budget_boundary(self):
+        headers = [{'row': 0, 'text': 'Model'}, {'row': 2, 'header': True, 'text': 'Unit'}]
+        body = [{'row': i, 'text': str(i)} for i in range(1, 5)]
+        meta = {'itemId': 'table', 'type': 'table'}
+        records = [{**meta, 'table': {'cells': body + headers}}]
+        summary = [{**meta, 'headers': ['Model', 'Unit']}]
+        with_headers = [{**meta, 'table': {'cells': headers, 'cellsTruncated': True}}]
+        with_body = [{**meta, 'table': {'cells': headers + body[:2], 'cellsTruncated': True}}]
+        for expected in (records, with_body, with_headers, summary, [meta], []):
+            budget = len(json.dumps(expected, ensure_ascii=False))
+            with self.subTest(budget=budget):
+                trimmed = bsr.trim_reread_items(records, budget)
+                self.assertEqual(trimmed, expected)
+                self.assertLessEqual(len(json.dumps(trimmed, ensure_ascii=False)), budget)
+        self.assertEqual(bsr.trim_reread_items(records * 2, 2), [])
+
     def test_reread_cells_drop_bbox_and_default_spans_but_keep_item_bbox(self):
         head, item = reread_table(rows=3)
         records = bsr.format_reread_items('p', 'ab' * 32, ['t-late'], store=TableStoreDouble(item))

@@ -280,6 +280,26 @@ class CorpusTests(unittest.TestCase):
 
 
 class SensorBenchmarkTests(unittest.TestCase):
+    def test_v5_sensor_baseline(self):
+        report = bench.run_benchmark_suite('sensor', corpus_version='v5')
+        gold = report['goldSummary']
+        holdout = report['holdoutSummary']
+        source = report['sourceCases']
+        built = source['built']
+        scored = [row['caseId'] for row in report['caseResults']]
+        self.assertCountEqual(scored, [*CASE_IDS, *built])
+        if source['skipped']:
+            self.assertEqual(built, [])
+            for entry in source['skipped']:
+                self.assertIn(entry['reason'], ('matplotlib_missing', 'pdflatex_missing', 'pymupdf_missing'))
+        else:
+            self.assertTrue(built)
+        self.assertEqual(gold['caseCount'], 18 + len(built))
+        self.assertEqual(holdout['caseCount'], 14)
+        self.assertEqual(gold['byDifficulty']['L1']['recall'], 1.0)
+        self.assertEqual(gold['byDifficulty']['L2']['recall'], 1.0)
+        self.assertEqual(holdout['pureFpRatePerPaper'], 0.0)
+
     def test_sensor_mode_layer0_recall_and_clean_holdout(self):
         report = bench.run_benchmark_suite(mode='sensor', corpus_version='v4')
         self.assertEqual(report['schema'], bench.SCHEMA)

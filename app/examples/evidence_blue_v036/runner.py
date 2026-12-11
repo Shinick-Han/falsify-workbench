@@ -106,15 +106,12 @@ def check_settings(settings):
 
 def _payload_texts(payload):
     segments = []
-    parts = []
-    for item in payload.get('segments', []):
-        if isinstance(item, dict) and isinstance(item.get('text'), str):
-            segments.append({'id': item.get('id'), 'text': item['text']})
-            parts.append(item['text'])
-    for win in payload.get('rereadWindows', []):
-        if isinstance(win, dict) and isinstance(win.get('text'), str):
-            segments.append({'id': win.get('segmentId'), 'text': win['text']})
-            parts.append(win['text'])
+    for group, id_key in (('segments', 'id'), ('rereadWindows', 'segmentId')):
+        for item in payload.get(group, []):
+            if isinstance(item, dict) and isinstance(item.get('text'), str):
+                segments.append({'id': item.get(id_key), 'text': item['text'],
+                                 'pageIndex': item.get('pageIndex', len(segments))})
+    parts = [segment['text'] for segment in segments]
     for note in payload.get('allChunkNotes', []):
         for ev in note.get('evidence', []):
             if isinstance(ev, dict) and isinstance(ev.get('quote'), str):
@@ -128,17 +125,48 @@ def _repeated_running_lines(lines):
     return {line for line, n in counts.items() if n >= 2 and not _NUMBERED_REF_LINE_RE.search(line)}
 
 
-def extract_prompt_references(paper_text, max_refs=25):
+def _metadata_doi(line):
+    """Recognize a DOI field on its own or in a pipe-delimited journal footer."""
+    fields = line.split('|')
+    if _NUMBERED_REF_LINE_RE.match(line) or re.search(r'\b(?:19|20)\d{2}[a-z]?[).,]+\s+\w', fields[0]):
+        return None
+    for field in fields:
+        field = re.sub(r'^(?:(?:article|paper|front[- ]page)\s+)?doi\s*:\s*', '', field.strip(), flags=re.I)
+        if peg._DOI_RE.fullmatch(field):
+            return peg._clean_doi(field).lower()
+    return None
+
+
+def _segment_references(segments):
+    # Restore delivery order after v037+ partitions main and supplement segments.
+    segments = sorted(segments, key=lambda seg: seg.get('sourceIndex', 0))
+    front = '\n'.join(seg['text'] for index, seg in enumerate(segments) if seg.get('pageIndex', index) == 0)
+    front_dois = set()
+    for line in front.splitlines():
+        if _REF_HEADING_RE.match(line):
+            break
+        doi = _metadata_doi(line)
+        if doi:
+            front_dois.add(doi)
+    body = '\n'.join(seg['text'] for seg in segments)
+    return extract_prompt_references(body, self_dois=front_dois)
+
+
+def extract_prompt_references(paper_text, max_refs=25, *, self_dois=()):
     """Extract explicit bibliography lines from prompt text; repeated header/footer lines are not references."""
     refs, in_ref_section = [], False
     lines = (paper_text or '').splitlines()
     running = _repeated_running_lines(lines)
+    known_dois = {doi.lower() for doi in self_dois}
+    known_dois.update(doi for line in running if (doi := _metadata_doi(line)))
     for raw_line in lines:
         line = raw_line.strip()
-        if not line or ' '.join(line.split()) in running:
-            continue
         if _REF_HEADING_RE.match(line):
             in_ref_section = True
+            continue
+        if not line or ' '.join(line.split()) in running:
+            continue
+        if known_dois and _metadata_doi(line) in known_dois:
             continue
         if in_ref_section or _NUMBERED_REF_LINE_RE.search(line):
             refs.append(line)
@@ -208,7 +236,7 @@ def _run_external_grounding(prompt, registry_transport=None, bib_transport=None)
     payload = v033.v2.document_payload(prompt)
     paper_text, segments = _payload_texts(payload)
     nct_ids = pct.extract_trial_ids(paper_text)
-    refs = extract_prompt_references(paper_text)
+    refs = _segment_references(segments)
     if not nct_ids and not refs:
         return {'enabled': True, 'nctIds': [], 'refCount': 0, 'groundingAppended': False}, ''
     trials = _fetch_trials(nct_ids, registry_transport) if nct_ids else []

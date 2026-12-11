@@ -133,10 +133,10 @@ def _attach_raw(triage, main_segs, supp_segs):
 
 def _oracle_records(paper_text, main_segs, supp_segs, registry_transport, bib_transport, identifier_fetcher):
     nct_ids = v037.pct.extract_trial_ids(paper_text)
-    refs = v036.extract_prompt_references(paper_text)
+    all_segs = main_segs + supp_segs
+    refs = v036._segment_references(all_segs)
     trials = v036._fetch_trials(nct_ids, registry_transport) if nct_ids else []
     comparisons = v037.pct.compare_paper_with_registry(paper_text, trials) if trials else None
-    all_segs = [{'id': seg['id'], 'text': seg['text']} for seg in main_segs + supp_segs]
     bib, claims = v036._verify_bib_and_claims(refs, all_segs, bib_transport)
     retracted = v037._extract_retracted_refs(bib)
     extracted = v037.pri.extract_scientific_identifiers(paper_text)
