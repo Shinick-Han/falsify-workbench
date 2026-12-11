@@ -78,6 +78,7 @@ test('BLUE PDF reader resolves page hints, finds quotes across pages, and highli
     [{str:'Abstract text on page one.',hasEOL:true}],
     [{str:' Subgroup mortality was 14.2% (p = 0.041).',hasEOL:true}]
   ];
+  let renders=0;
   const fakePdfLib={
     GlobalWorkerOptions:{},
     TextLayer:class{
@@ -91,7 +92,7 @@ test('BLUE PDF reader resolves page hints, finds quotes across pages, and highli
         numPages:2,
         getPage:async n=>({
           getViewport:({scale})=>({width:600*scale,height:800*scale,scale}),
-          render:()=>({promise:Promise.resolve()}),
+          render:()=>{renders++;return {promise:Promise.resolve()};},
           getTextContent:async()=>({items:pagesData[n-1]})
         })
       }),
@@ -100,6 +101,10 @@ test('BLUE PDF reader resolves page hints, finds quotes across pages, and highli
   };
   const ctx={
     document:doc,CustomEvent,Event,EventTarget,URL,
+    ResizeObserver:class{
+      constructor(callback){this.callback=callback;}
+      observe(node){node.notifyResize=this.callback;}
+    },
     FalsifyPreview:{defaultImport:async()=>fakePdfLib,pdfParams:d=>({data:d}),fitScale:()=>1},
     FalsifyChangeMarks:require('../dist/paper-change-marks.js')
   };
@@ -112,10 +117,23 @@ test('BLUE PDF reader resolves page hints, finds quotes across pages, and highli
   for(let i=0;i<40&&!ctx.FalsifyBlueReader.getState()?.hasPdf;i++)await new Promise(r=>setTimeout(r,10));
   assert.equal(ctx.FalsifyBlueReader.getState().page,1);
   assert.equal(viewBlue.dataset.blueLayout,'split');
+  const counts=(target,countsByPage)=>target.dispatchEvent(new CustomEvent('falsify:blue-page-counts',{detail:{countsByPage}}));
+  const findingsBtn=doc.getElementById('blue-page-findings-btn');
+  assert.equal(findingsBtn.hidden,true);
+  counts(doc,{1:3,2:0});
+  assert.equal(findingsBtn.hidden,false);
+  assert.equal(findingsBtn.textContent,'이 쪽 지적 3건');
+  const selected=new Promise(resolve=>doc.addEventListener('falsify:blue-page-select',e=>resolve(e.detail),{once:true}));
+  findingsBtn.dispatchEvent(new Event('click'));
+  assert.deepEqual({...await selected},{page:1});
+  counts(doc,{});
+  assert.equal(findingsBtn.hidden,true);
+  counts(doc,{1:3,2:0});
 
   doc.dispatchEvent(new CustomEvent('falsify:blue-locate',{detail:{quote:'mortality was 14.2% (p = 0.041)'}}));
   for(let i=0;i<40&&ctx.FalsifyBlueReader.getState()?.page!==2;i++)await new Promise(r=>setTimeout(r,10));
   assert.equal(ctx.FalsifyBlueReader.getState().page,2,'jumped automatically to page 2 containing quote');
+  assert.equal(findingsBtn.hidden,true);
   const stage=doc.getElementById('blue-reader-stage');
   const highlight=stage.find(n=>n.className==='blue-quote-highlight');
   assert.ok(highlight,'highlight overlay rect painted on target page');
@@ -144,16 +162,44 @@ test('BLUE PDF reader resolves page hints, finds quotes across pages, and highli
   const highlightBar=doc2.getElementById('blue-highlight-bar'),highlightText=doc2.getElementById('blue-highlight-text');
   assert.equal(highlightBar.hidden,false);
   assert.equal(highlightText.textContent,'원문에서 해당 문구를 찾지 못했습니다.');
+  const splitBtn=doc2.getElementById('blue-split-toggle');
+  splitBtn.dispatchEvent(new Event('click'));
+  assert.equal(await reader.locate({quote:'Abstract text on page one.'}),true);
+  assert.equal(reader.getState().split,false);
+  assert.equal(review.dataset.blueLayout,'stack');
+  assert.equal(viewer.scrolled,true);
+  splitBtn.dispatchEvent(new Event('click'));
+  viewer.scrolled=undefined;
+  const workbenchBadge=doc2.getElementById('blue-page-findings-btn');
+  counts(doc2,{1:3});
+  assert.equal(workbenchBadge.hidden,false);
   // Narrow screens stack the viewer: a new PDF opens collapsed with a fresh banner; 원문에서 보기 expands it and scrolls to it.
   ctx.matchMedia=()=>({matches:true});
-  assert.equal(await reader.openFile({...file,name:'revised.pdf'}),true);
+  const nextFile=reader.openFile({...file,name:'revised.pdf'});
+  assert.equal(workbenchBadge.hidden,true,'new file immediately clears the badge');
+  assert.equal(await nextFile,true);
+  assert.equal(workbenchBadge.hidden,true,'old page counts stay cleared after loading');
   assert.equal(highlightBar.hidden,true,'opening a new PDF clears the previous banner');
   assert.equal(highlightText.textContent,'');
   assert.equal(viewer.dataset.collapsed,'true','stacked mode opens the viewer collapsed');
+  const drawsBeforeResize=renders;
+  viewer.clientWidth=420;
+  doc2.getElementById('blue-reader-stage').clientWidth=390;
+  viewer.notifyResize();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(renders,drawsBeforeResize,'collapsed resize skips drawing the page');
+  const collapseBtn=doc2.getElementById('blue-viewer-collapse');
+  collapseBtn.dispatchEvent(new Event('click'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(renders,drawsBeforeResize+1,'expanding fits the page to its new width once');
+  collapseBtn.dispatchEvent(new Event('click'));
   assert.equal(await reader.locate({quote:'mortality was 14.2% (p = 0.041)'}),true);
   assert.equal(viewer.dataset.collapsed,'false','원문에서 보기 expands the viewer');
   assert.equal(viewer.scrolled,true,'stacked mode brings the viewer into view');
+  counts(doc2,{2:1});
+  assert.equal(workbenchBadge.hidden,false);
   reader.clear();
+  assert.equal(workbenchBadge.hidden,true);
   assert.equal(viewer.hidden,true);
   assert.equal(ctx.FalsifyBlueReader.getState().page,2,'index.html auto-boot instance is untouched');
 });

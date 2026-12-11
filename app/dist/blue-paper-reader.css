@@ -9,6 +9,7 @@
 .blue-reader-toolbar{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 #blue-paper-viewer .blue-reader-toolbar .button.secondary{min-height:44px;padding:0 8px;border:1px solid var(--ev-hair,var(--line))}
 .blue-reader-status:empty{display:none}
+.blue-page-findings-btn{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--blue-ink,#246388)}
 .blue-reader-page,.blue-reader-zoom{font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;padding:0 4px;color:var(--ink)}
 .blue-highlight-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;padding:8px 12px;background:var(--surface);border-left:4px solid var(--blue-ink,#246388);border-radius:4px;font-size:12px;color:var(--ink)}
 .blue-reader-stage{margin-top:12px;background:var(--surface);border:1px solid var(--line);border-radius:4px;padding:12px;max-height:68vh;overflow:auto;scrollbar-gutter:stable;display:grid;justify-items:center}
@@ -24,6 +25,7 @@
   .blue-split-toggle{display:none}
 }
 @media(min-width:1100px){
+  .blue-reader-toolbar{flex-wrap:nowrap}
   #blue-paper-viewer .blue-reader-toolbar .button.secondary{min-height:36px}
   :is(#view-blue,#w8-review)[data-blue-layout="split"] .blue-viewer-collapse{display:none}
   :is(#view-blue,#w8-review)[data-blue-layout="split"] .blue-reader-body{display:contents}

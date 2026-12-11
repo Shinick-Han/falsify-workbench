@@ -381,7 +381,8 @@ test('the workbench prompt drops the booth-only 1-5 edit and character limits in
     const p = M.buildPrompt({paperId: LOCAL, title: 'study.pdf'}, {lang});
     assert.match(p, new RegExp('"paperId":"' + LOCAL + '"'));
     assert.doesNotMatch(p, /1~5|1–5|1 to 5|300|600|500/, lang);
-    assert.match(p, lang === 'ko' ? /replace는 바꿀 글자입니다\(한 줄로\)/ : /replace \(on one line\)/, lang);
+    assert.match(p, lang === 'ko' ? /find에는 여러 줄의 원문도 줄바꿈까지 그대로/ : /find, copy the source text exactly, including line breaks/, lang);
+    assert.match(p, lang === 'ko' ? /replace에는 바꿀 글자를 한 줄로/ : /replace on a single line/, lang);
   }
 });
 
