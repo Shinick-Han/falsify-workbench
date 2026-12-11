@@ -150,6 +150,16 @@ async function verifyBlueReader(page) {
   assert.equal(await collapse.getAttribute('aria-expanded'), 'true');
   await stageFits();
   await page.setViewportSize(size);
+  const split = page.locator('#blue-split-toggle');
+  await split.click();
+  await collapse.click();
+  await locateButton.click();
+  await viewer.locator('.blue-quote-highlight').first().waitFor();
+  assert.equal(await collapse.getAttribute('aria-expanded'), 'true');
+  assert.equal(await page.locator('#w8-review').getAttribute('data-blue-layout'), 'stack');
+  [paper, results] = [await viewer.boundingBox(), await main.boundingBox()];
+  assert.ok(paper.y + paper.height <= results.y, 'locating a quote preserves the selected one-column layout on desktop');
+  await split.click();
 }
 
 async function makeShareLink(page) {
@@ -451,8 +461,14 @@ async function run() {
     await page.goto(url.href + '#red');
     await page.waitForFunction(() => document.documentElement.dataset.boothStep === 'pick');
     assert.equal(new URL(page.url()).hash, '');
+    assert.equal(await page.locator('#w8-recent').evaluate(el => getComputedStyle(el).display), 'none');
     await page.locator('#w8-example').click();
     await edit(page, /^18$/, '28', mobile);
+    if (!mobile) {
+      const session = await page.locator('#w8-session').boundingBox();
+      const sync = await page.locator('#w8-sync').boundingBox();
+      assert.ok(Math.abs(sync.x - session.x) <= 1 && Math.abs(sync.width - session.width) <= 1, 'sync bar aligns with the desktop RED editor');
+    }
     await edit(page, /^24$/, '34', mobile);
     const downloadStarted = page.waitForEvent('download');
     await page.locator('#w8-download').click();
@@ -471,6 +487,8 @@ async function run() {
       assert.ok(await newcomer.locator('#w8-intake').isVisible());
       assert.equal(await newcomer.evaluate(() => window.FalsifyW8Paper.state().ready), false);
     }
+    await newcomer.locator('#w8-recent').waitFor();
+    assert.equal(await newcomer.locator('#w8-recent').evaluate(el => getComputedStyle(el).display), 'grid');
     await newcomer.locator('#w8-recent-paper').selectOption({label:'Seedling growth.pdf'});
     await newcomer.locator('#w8-name').filter({hasText:'Seedling growth.pdf'}).waitFor();
     assert.equal(hash, await newcomer.evaluate(async () => (await window.FalsifyW8Paper.artifact()).sha256));

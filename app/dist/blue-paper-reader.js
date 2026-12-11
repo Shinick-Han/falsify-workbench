@@ -105,10 +105,12 @@
     const prevBtn=makeBtn('blue-page-prev','이전 쪽');prevBtn.disabled=true;
     const pageLabel=el('span','blue-reader-page','0 / 0쪽');pageLabel.id='blue-page-label';
     const nextBtn=makeBtn('blue-page-next','다음 쪽');nextBtn.disabled=true;
+    const findingsBtn=makeBtn('blue-page-findings-btn','','button secondary blue-page-findings-btn');
+    findingsBtn.hidden=true;
     const zoomOut=makeBtn('blue-zoom-out','축소');
     const zoomLabel=el('span','blue-reader-zoom','100%');zoomLabel.id='blue-zoom-label';
     const zoomIn=makeBtn('blue-zoom-in','확대');
-    toolbar.append(prevBtn,pageLabel,nextBtn,zoomOut,zoomLabel,zoomIn);
+    toolbar.append(prevBtn,pageLabel,nextBtn,zoomOut,zoomLabel,zoomIn,findingsBtn);
 
     const highlightBar=el('div','blue-highlight-bar');
     highlightBar.id='blue-highlight-bar';highlightBar.hidden=true;
@@ -125,7 +127,7 @@
     aside.append(head,body);
     if(typeof flow.before==='function')flow.before(aside);
     else viewHost.insertBefore?.(aside,flow);
-    return {aside,title,splitBtn,collapseBtn,prevBtn,pageLabel,nextBtn,zoomOut,zoomLabel,zoomIn,highlightBar,highlightText,clearHighlightBtn,stage,status};
+    return {aside,title,splitBtn,collapseBtn,prevBtn,pageLabel,nextBtn,zoomOut,zoomLabel,zoomIn,findingsBtn,highlightBar,highlightText,clearHighlightBtn,stage,status};
   }
 
   function resolveBlueHosts(doc,suppliedView,suppliedFlow){
@@ -148,7 +150,7 @@
 
     const state={
       epoch:0,renderSeq:0,file:null,pdfDoc:null,loadingTask:null,opening:null,
-      page:1,pages:0,zoomIdx:1,split:true,activeQuote:'',stageWidth:0,pageTextCache:new Map()
+      page:1,pages:0,pageCounts:{},zoomIdx:1,split:true,activeQuote:'',stageWidth:0,pageTextCache:new Map()
     };
     const isLive=(epoch,seq)=>epoch===state.epoch&&seq===state.renderSeq;
     const isStacked=()=>viewHost.dataset?.blueLayout!=='split'||Boolean(root.matchMedia?.('(max-width:1099px)').matches);
@@ -180,11 +182,15 @@
       ui.zoomIn.disabled=!ready||state.zoomIdx>=ZOOMS.length-1;
       ui.pageLabel.textContent=ready?state.page+' / '+state.pages+'쪽':'0 / 0쪽';
       ui.zoomLabel.textContent=Math.round(ZOOMS[state.zoomIdx]*100)+'%';
+      const n=state.pageCounts[state.page]||0;
+      ui.findingsBtn.hidden=!(ready&&n>0);
+      if(!ui.findingsBtn.hidden)ui.findingsBtn.textContent='이 쪽 지적 '+n+'건';
     }
 
     function destroyDoc(){
       const old=state.loadingTask;
       state.loadingTask=null;state.pdfDoc=null;state.pages=0;state.pageTextCache.clear();
+      state.pageCounts={};
       if(typeof old?.destroy==='function')Promise.resolve().then(()=>old.destroy()).catch(()=>{});
     }
 
@@ -420,7 +426,7 @@
     async function locate(detail){
       if(state.opening)await state.opening;
       if(!detail||!state.pdfDoc)return false;
-      state.split=true;syncSplitMode();setCollapsed(false);
+      setCollapsed(false);
       if(isStacked())ui.aside.scrollIntoView?.({behavior:'smooth',block:'start'});
       const quote=String(detail.quote||detail.excerpt||detail.before||'').trim();
       state.activeQuote=quote;
@@ -467,6 +473,9 @@
     }
 
     function wireControls(){
+      ui.findingsBtn.addEventListener('click',()=>{
+        doc.dispatchEvent(new CustomEvent('falsify:blue-page-select',{detail:{page:state.page}}));
+      });
       ui.prevBtn.addEventListener('click',()=>{if(state.page>1)void renderPage(state.page-1,state.activeQuote);});
       ui.nextBtn.addEventListener('click',()=>{if(state.page<state.pages)void renderPage(state.page+1,state.activeQuote);});
       ui.zoomOut.addEventListener('click',()=>{if(state.zoomIdx>0){state.zoomIdx--;void renderPage(state.page,state.activeQuote);}});
@@ -484,11 +493,18 @@
         const nextWidth=Math.round(ui.aside.clientWidth);
         const changed=nextWidth!==lastAsideWidth;
         lastAsideWidth=nextWidth;
-        if(changed&&nextWidth>0&&state.pdfDoc&&!ui.aside.hidden)void renderPage(state.page,state.activeQuote);
+        if(changed&&nextWidth>0&&state.pdfDoc&&!ui.aside.hidden&&ui.aside.dataset.collapsed!=='true')void renderPage(state.page,state.activeQuote);
       }).observe(ui.aside);
     }
 
     function wireDocumentEvents(){
+      doc.addEventListener?.('falsify:blue-page-counts',ev=>{
+        state.pageCounts={};
+        for(const [page,count] of Object.entries(ev.detail?.countsByPage||{})){
+          if(/^[1-9]\d*$/.test(page)&&Number.isSafeInteger(count)&&count>0)state.pageCounts[page]=count;
+        }
+        syncToolbar();
+      });
       doc.addEventListener?.('falsify:blue-file',ev=>{if(ev?.detail?.file)void openFile(ev.detail.file);});
       doc.addEventListener?.('falsify:blue-state',ev=>{
         const f=resolveBlueStateFile(ev);
