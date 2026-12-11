@@ -154,6 +154,7 @@ def _normalize_segment(item, idx, id_key='id'):
     page_idx = raw_page if isinstance(raw_page, int) and not isinstance(raw_page, bool) and raw_page >= 0 else idx
     entry = {
         'id': seg_id,
+        'sourceIndex': idx,
         'label': str(item.get('label') or f'Segment {idx + 1}'),
         'text': item['text'],
         'pageIndex': page_idx,
@@ -436,11 +437,11 @@ def _run_triage_and_grounding(prompt, registry_transport=None, bib_transport=Non
         return empty_triage, empty_eg, ''
     payload = v033.v2.document_payload(prompt)
     paper_text, main_segs, supp_segs = _partition_payload(payload)
-    all_segs = [{'id': s['id'], 'text': s['text']} for s in main_segs + supp_segs]
+    all_segs = main_segs + supp_segs
 
     triage_rec, stat_sigs, id_off_sigs, supp_sigs = _run_layer0_triage(paper_text, main_segs, supp_segs)
     nct_ids = pct.extract_trial_ids(paper_text)
-    refs = v036.extract_prompt_references(paper_text)
+    refs = v036._segment_references(all_segs)
     trials = v036._fetch_trials(nct_ids, registry_transport) if nct_ids else []
     comparisons = pct.compare_paper_with_registry(paper_text, trials) if trials else None
     bib, claims = v036._verify_bib_and_claims(refs, all_segs, bib_transport)
