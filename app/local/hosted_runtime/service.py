@@ -14,6 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from .blue_sensor_bridge import (annotate_quote_status, format_sensor_advisory,
+                                 run_hosted_blue_sensor, summarize_sensor)
 from .config import EFFORTS, RuntimeConfig, provider_for_model
 from .evidence import (EvidenceError, apply_edits as apply_evidence_edits,
                        artifact as evidence_artifact, check_text_ambiguity,
@@ -797,6 +799,13 @@ class RuntimeService:
             self._finish_cancelled(request)
             return
         evidence = self._prepare_evidence(request, upload, raw)
+        sensor = None
+        sensor_advisory = None
+        if request.role == 'blue' and evidence is not None and not request.cancelled.is_set():
+            sensor = run_hosted_blue_sensor(self.evidence_store, evidence['paperId'], upload['sha256'])
+            self.store.add_artifact(request.owner_id, request.job_id, 'sensor.json',
+                                    'application/json', _json_bytes(sensor))
+            sensor_advisory = lambda cap: format_sensor_advisory(sensor, cap)
         if request.cancelled.is_set():
             self._finish_cancelled(request)
             return
@@ -816,7 +825,7 @@ class RuntimeService:
             paper_evidence=evidence_handle_value,
             file_hash=upload['sha256'] if evidence_handle_value is not None else None,
         )
-        result = self._run_engine(envelope, request)
+        result = self._run_engine(envelope, request, sensor_advisory=sensor_advisory)
         if request.cancelled.is_set():
             self._finish_cancelled(request, usage=_usage(result),
                                    provider_request_id=_provider_request_id(result),
@@ -824,6 +833,9 @@ class RuntimeService:
             return
         if not self._review_result_ok(result, request.role):
             raise ServiceError('invalid_output', 502)
+        if sensor is not None:
+            annotate_quote_status(result, raw)
+            result['sensorSummary'] = summarize_sensor(sensor)
         self._complete_review(request, upload, raw, result)
 
     @staticmethod
@@ -928,13 +940,15 @@ class RuntimeService:
         provider = provider_for_model(request.model)
         return provider != 'agy-cli' and not _provider_key_configured(provider)
 
-    def _run_engine(self, data, request):
+    def _run_engine(self, data, request, *, sensor_advisory=None):
         progress = self._progress_callback(request)
         if self.review_runner is not None:
             return self.review_runner(data, progress, request.cancelled)
         module_name = 'red_service' if request.role == 'red' else 'blue_service'
         module = importlib.import_module(module_name)
         kwargs = {}
+        if sensor_advisory is not None:
+            kwargs['sensor_advisory'] = sensor_advisory
         if self.backend_factory is not None:
             kwargs['backend_factory'] = self.backend_factory
         if (request.role == 'blue' and self.config.agy_socket is not None
