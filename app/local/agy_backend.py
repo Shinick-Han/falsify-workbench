@@ -42,8 +42,19 @@ from cli_backend import _search_path
 from experiments.selfplay_codex import strict_json_object
 
 PROVIDER = 'agy-cli'
+BASE_MODEL = 'gemini-4-neon'
 DEFAULT_MODEL = 'gemini-4-neon-high'
 DEFAULT_EFFORT = 'high'
+NEON_EFFORTS = ('low', 'medium', 'high', 'xhigh')
+
+
+def resolve_cli_model(model, effort):
+    """Map a supported AGY model+effort pair to the concrete ``agy --model`` id."""
+    if model == DEFAULT_MODEL and effort == DEFAULT_EFFORT:
+        return DEFAULT_MODEL
+    if model == BASE_MODEL and effort in NEON_EFFORTS:
+        return f'{BASE_MODEL}-{effort}'
+    raise ValueError('config_error')
 SOCKET_ENV = 'HOSTED_AI_AGY_SOCKET'
 MAX_UNIX_SOCKET_PATH_BYTES = 107
 MAX_IMAGES = 64
@@ -797,12 +808,11 @@ class AgyBackend:
         _validate_bounds(max_calls, timeout_seconds, max_prompt_chars, max_tokens, max_images)
         self.model = DEFAULT_MODEL if model is None else model
         self.effort = DEFAULT_EFFORT if effort is None else effort
-        if self.model != DEFAULT_MODEL:
-            raise ValueError('config_error')
-        if self.effort != DEFAULT_EFFORT:
-            raise ValueError('config_error')
+        self._cli_model = resolve_cli_model(self.model, self.effort)
         # Isolated mode is the broker's own local CLI path: never route to (or recurse into) a socket.
         self.socket_path = None if isolate_home else _resolve_socket_path(socket_path, transport, executable)
+        if self.socket_path and self.model != DEFAULT_MODEL:
+            raise ValueError('config_error')
         self.isolate_home, self.tmp_root, self.source_home = bool(isolate_home), tmp_root, source_home
         self.max_calls = max_calls
         self.timeout_seconds = float(timeout_seconds)
@@ -868,7 +878,7 @@ class AgyBackend:
         return list(executable) + [
             '--input-format', 'stream-json',
             '--output-format', 'stream-json',
-            '--model', self.model,
+            '--model', self._cli_model,
             '--effort', self.effort,
             '--disable-slash-commands',
             '--settings', _STRICT_SETTINGS_JSON,
@@ -1036,7 +1046,7 @@ class AgyBackend:
         if _looks_like_refusal(finished_reason, agy_status, diag_text.lower()):
             _set_error(result, 'invalid_request')
             return
-        if stream['protocol_error'] or observed_models != [self.model]:
+        if stream['protocol_error'] or observed_models != [self._cli_model]:
             _set_error(result, 'protocol_violation')
             return
 

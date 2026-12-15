@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+AGY_FLEX_MODEL = 'gemini-4-neon'
+AGY_FLEX_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 DEFAULT_MODELS = ('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5')
 DEFAULT_MAX_UPLOAD_BYTES = 33554432
 DEFAULT_MAX_CONCURRENCY = 2
@@ -35,13 +37,18 @@ def provider_for_model(model):
     """Identify the provider for a supported model family."""
     if not isinstance(model, str) or not model:
         return None
-    if model == 'gemini-4-neon-high':
+    if model in (AGY_FLEX_MODEL, 'gemini-4-neon-high'):
         return 'agy-cli'
     if model.startswith('claude-'):
         return 'anthropic'
     if model.startswith('gpt-') or (len(model) > 1 and model[0] == 'o' and model[1].isdigit()):
         return 'openai'
     return None
+
+
+def valid_agy_effort(model, effort):
+    """``gemini-4-neon`` accepts low..xhigh; legacy ``gemini-4-neon-high`` stays fixed at high."""
+    return effort in AGY_FLEX_EFFORTS if model == AGY_FLEX_MODEL else effort == 'high'
 
 
 def _allowlist_providers(models):

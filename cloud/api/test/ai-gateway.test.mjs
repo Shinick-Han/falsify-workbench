@@ -2886,7 +2886,7 @@ test('paper runtime errors pass through allowlisted codes and drop malformed bod
 
 test('exact gemini-4-neon-high maps to agy-cli, defaults BLUE via AI_BLUE_DEFAULT_MODEL, fixes high effort and stays BLUE-only', async () => {
   assert.equal(providerForModel('gemini-4-neon-high'), 'agy-cli');
-  assert.equal(providerForModel('gemini-4-neon'), null);
+  assert.equal(providerForModel('gemini-4-neon'), 'agy-cli');
   assert.equal(providerForModel('gemini-4-neon-high-extra'), null);
 
   const ordered = aiSettings({
@@ -2904,8 +2904,8 @@ test('exact gemini-4-neon-high maps to agy-cli, defaults BLUE via AI_BLUE_DEFAUL
 
   const wranglerRaw = readFileSync(path.join(apiRoot, 'wrangler.jsonc'), 'utf8');
   const wranglerJson = JSON.parse(wranglerRaw.split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n'));
-  assert.ok(wranglerJson.vars.AI_MODELS.split(',').includes('gemini-4-neon-high'));
-  assert.equal(wranglerJson.vars.AI_BLUE_DEFAULT_MODEL, 'gemini-4-neon-high');
+  assert.ok(wranglerJson.vars.AI_MODELS.split(',').includes('gemini-4-neon'));
+  assert.equal(wranglerJson.vars.AI_BLUE_DEFAULT_MODEL, 'gemini-4-neon');
   assert.equal(wranglerJson.env.staging.vars.AI_BLUE_DEFAULT_MODEL, undefined);
   assert.equal(wranglerJson.env.event.vars.AI_BLUE_DEFAULT_MODEL, undefined);
   assert.equal(String(wranglerJson.env.event.vars.AI_MODELS || '').includes('gemini-4-neon-high'), false);

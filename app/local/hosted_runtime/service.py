@@ -19,7 +19,7 @@ from review_limits import hosted_profile
 from .blue_sensor_bridge import (annotate_quote_status, format_sensor_advisory,
                                  run_hosted_blue_sensor, summarize_sensor)
 from .blue_visual_crops import select_hosted_blue_visual_crops
-from .config import EFFORTS, RuntimeConfig, provider_for_model
+from .config import EFFORTS, RuntimeConfig, provider_for_model, valid_agy_effort
 from .evidence import (EvidenceError, apply_edits as apply_evidence_edits,
                        artifact as evidence_artifact, check_text_ambiguity,
                        configure_store, handle as evidence_handle,
@@ -1095,7 +1095,7 @@ class RuntimeService:
         upload_id = _job_upload_id(body)
         model, effort = _job_model(self.config, body)
         if provider_for_model(model) == 'agy-cli':
-            _require(role == 'blue' and effort == 'high')
+            _require(role == 'blue' and valid_agy_effort(model, effort))
         max_calls = _job_budget(body, apply_only, self.config.max_calls)
         _job_harness(body)
         edits, visual_edits = _job_edits(body, role, apply_only)

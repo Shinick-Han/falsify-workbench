@@ -466,5 +466,28 @@ class IsolatedBackendTests(unittest.TestCase):
         self.assertEqual(backend.infer('p', SCHEMA)['error_code'], 'auth_required')
 
 
+    def test_agy_flex_neon_maps_effort_to_cli_model(self):
+        seen = {}
+        text = json.dumps(RESPONSE)
+
+        def transport(command, **options):
+            seen['command'] = command
+            events = [{'event': 'init', 'conversation_id': 'c2', 'init': {'permission_mode': 'strict', 'model': 'gemini-4-neon-xhigh'}},
+                      {'event': 'result', 'result': {'conversation_id': 'c2', 'status': 'SUCCESS', 'response': text,
+                                                     'structured_output': RESPONSE}}]
+            return {'returncode': 0, 'stdout': '\n'.join(json.dumps(e) for e in events), 'stderr': ''}
+
+        backend = AgyBackend(model='gemini-4-neon', effort='xhigh', transport=transport, executable=['agy'], **self.iso)
+        result = backend.infer('p', SCHEMA)
+        self.assertEqual(result['status'], 'ok', result)
+        self.assertEqual(result['model'], 'gemini-4-neon')
+        self.assertEqual(seen['command'][seen['command'].index('--model') + 1], 'gemini-4-neon-xhigh')
+        self.assertEqual(seen['command'][seen['command'].index('--effort') + 1], 'xhigh')
+        with self.assertRaises(ValueError):
+            AgyBackend(model='gemini-4-neon', effort='max', transport=transport, executable=['agy'], **self.iso)
+        self.assertTrue(cli_broker.allowed_model_effort('agy-cli', 'gemini-4-neon', 'low'))
+        self.assertFalse(cli_broker.allowed_model_effort('agy-cli', 'gemini-4-neon', 'max'))
+
+
 if __name__ == '__main__':
     unittest.main()

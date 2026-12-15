@@ -33,13 +33,12 @@ import time
 
 from agy_backend import (
     AgyBackend,
-    DEFAULT_EFFORT as AGY_EFFORT,
-    DEFAULT_MODEL as AGY_MODEL,
     _FIXED_ERRORS,
     _RETRYABLE_ERRORS,
     _apply_broker_metadata,
     _prepare_schema,
     _validate_json_object,
+    resolve_cli_model,
     validate_socket_path,
 )
 from agy_broker import (
@@ -108,7 +107,11 @@ _USAGE_KEY_RE = re.compile(r'[a-z][a-z0-9_]{0,63}', re.ASCII)
 def allowed_model_effort(provider, model, effort):
     """Server/client allowlist: fixed AGY pair; Claude/Codex model families with hosted efforts."""
     if provider == 'agy-cli':
-        return model == AGY_MODEL and effort == AGY_EFFORT
+        try:
+            resolve_cli_model(model, effort)
+            return True
+        except ValueError:
+            return False
     if type(model) is not str or not MODEL_PATTERN.fullmatch(model) or effort not in EXTENDED_EFFORTS:
         return False
     if provider == 'claude-cli':

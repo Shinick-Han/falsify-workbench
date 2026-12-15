@@ -208,8 +208,12 @@ def backend(data, role, required, default_factory, claude_factory=None, limits=N
         limits = {'max_calls': required, 'timeout_seconds': 180, 'max_prompt_chars': 100000, **(limits or {})}
         if selected is None:  # Legacy default: identical constructor call.
             return default_factory(**limits)
-        if selected['provider'] == 'agy-cli' and (role != 'blue' or selected['effort'] != 'high'):
-            raise ValueError('Local Gemini BLUE requires high effort')
+        if selected['provider'] == 'agy-cli':
+            from hosted_runtime.config import valid_agy_effort
+            if role != 'blue' or not valid_agy_effort(selected['model'], selected['effort']):
+                msg = ('Local Gemini BLUE requires low..xhigh effort'
+                       if selected['model'] == 'gemini-4-neon' else 'Local Gemini BLUE requires high effort')
+                raise ValueError(msg)
         if cli_socket is not None and value.get('adapter', {}).get('type') == 'hosted':
             return _cli_broker_backend(selected['provider'], cli_socket, limits, selected)
         factory = _select_factory(

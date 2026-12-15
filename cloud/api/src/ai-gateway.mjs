@@ -37,6 +37,8 @@ const STATES = ['queued', 'running', 'cancelling', 'cancelled', 'completed', 'fa
 const DEFAULT_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const GEMINI_BLUE_MODEL = 'gemini-4-neon-high';
+const GEMINI_FLEX_MODEL = 'gemini-4-neon';
+const GEMINI_FLEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const GEMINI_BLUE_PROVIDER = 'agy-cli';
 const GEMINI_BLUE_EFFORT = 'high';
 const SNAPSHOT_PROVIDERS = ['anthropic', 'openai', GEMINI_BLUE_PROVIDER];
@@ -96,10 +98,10 @@ function csv(value, fallback, pattern) {
 }
 
 // claude-* is anthropic. gpt-* and o<digit>* (o3, o3-mini) are openai.
-// Only the exact gemini-4-neon-high id maps to agy-cli (BLUE-only). Anything else is not a provider.
+// Only gemini-4-neon (low..xhigh) and legacy gemini-4-neon-high (fixed high) map to agy-cli (BLUE-only).
 export function providerForModel(model) {
   if (typeof model !== 'string') return null;
-  if (model === GEMINI_BLUE_MODEL) return GEMINI_BLUE_PROVIDER;
+  if (isBlueOnlyModel(model)) return GEMINI_BLUE_PROVIDER;
   if (model.startsWith('claude-')) return 'anthropic';
   if (model.startsWith('gpt-')) return 'openai';
   if (/^o\d/.test(model)) return 'openai';
@@ -107,7 +109,7 @@ export function providerForModel(model) {
 }
 
 function isBlueOnlyModel(model) {
-  return model === GEMINI_BLUE_MODEL;
+  return model === GEMINI_BLUE_MODEL || model === GEMINI_FLEX_MODEL;
 }
 
 function roleModels(settings, role) {
@@ -890,16 +892,17 @@ function validateHarnessAdapter(adapter, settings, role) {
   if (adapter.type !== 'hosted') aiFail(400, 'invalid_request');
   if (adapter.model !== undefined && !roleModels(settings, role).includes(adapter.model)) aiFail(400, 'invalid_request');
   if (adapter.effort !== undefined) {
-    const geminiEffort = isBlueOnlyModel(adapter.model) && adapter.effort === GEMINI_BLUE_EFFORT;
-    if (!settings.efforts.includes(adapter.effort) && !geminiEffort) aiFail(400, 'invalid_request');
+    const allowed = adapter.model === GEMINI_FLEX_MODEL ? GEMINI_FLEX_EFFORTS : settings.efforts;
+    const pinnedHigh = adapter.model === GEMINI_BLUE_MODEL && adapter.effort === GEMINI_BLUE_EFFORT;
+    if (!allowed.includes(adapter.effort) && !pinnedHigh) aiFail(400, 'invalid_request');
   }
 }
 
 function validateHarness(value, { role, prompt, maxCalls, model, effort, settings }) {
   const canonical = {
     schema: 'falsify.harness.v1',
-    id: model === GEMINI_BLUE_MODEL ? 'local-agy' : 'hosted-anthropic',
-    name: model === GEMINI_BLUE_MODEL ? 'Local Gemini (agy)' : 'Hosted Anthropic',
+    id: isBlueOnlyModel(model) ? 'local-agy' : 'hosted-anthropic',
+    name: isBlueOnlyModel(model) ? 'Local Gemini (agy)' : 'Hosted Anthropic',
     version: '1',
     role,
     instructions: prompt,
@@ -1113,14 +1116,18 @@ function normalizePrompt(body, settings) {
   return prompt;
 }
 
-function resolveJobEffort(requested, settings, gemini) {
+function resolveJobEffort(requested, settings, model) {
+  const pinned = model === GEMINI_BLUE_MODEL;
+  const flex = model === GEMINI_FLEX_MODEL;
   if (requested !== undefined) {
     if (typeof requested !== 'string') aiFail(400, 'invalid_request');
-    if (!settings.efforts.includes(requested) && !(gemini && requested === GEMINI_BLUE_EFFORT)) {
+    const allowed = flex ? GEMINI_FLEX_EFFORTS : settings.efforts;
+    if (!allowed.includes(requested) && !(pinned && requested === GEMINI_BLUE_EFFORT)) {
       aiFail(400, 'invalid_request');
     }
   }
-  if (gemini) return GEMINI_BLUE_EFFORT;
+  if (pinned) return GEMINI_BLUE_EFFORT;
+  if (flex) return requested === undefined ? GEMINI_BLUE_EFFORT : requested;
   const effort = requested === undefined ? settings.defaultEffort : requested;
   if (typeof effort !== 'string' || !settings.efforts.includes(effort)) aiFail(400, 'invalid_request');
   return effort;
@@ -1131,7 +1138,7 @@ function selectJobModel(body, settings) {
   const fallbackModel = body.role === 'blue' ? settings.blueDefaultModel : settings.defaultModel;
   const model = body.model === undefined ? fallbackModel : body.model;
   if (typeof model !== 'string' || !allowed.includes(model)) aiFail(400, 'invalid_request');
-  const effort = resolveJobEffort(body.effort, settings, isBlueOnlyModel(model));
+  const effort = resolveJobEffort(body.effort, settings, model);
   return { model, effort };
 }
 
