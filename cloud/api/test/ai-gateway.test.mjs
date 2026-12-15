@@ -1677,7 +1677,7 @@ test('migration 0004 and deployed wrangler keep credentials secret and usage pol
   assert.equal(/"HOSTED_AI_SERVICE_TOKEN"\s*:/.test(wrangler), false, 'the service token is a secret, never a var');
   assert.equal(/"ANTHROPIC_API_KEY"\s*:/.test(wrangler), false);
   assert.equal(wrangler.includes('sk-ant-'), false);
-  assert.match(wrangler, /"AI_RUNTIME_URL": "https:\/\/falsify-runtime\.shinick\.dev\/staging"/);
+  assert.equal(wrangler.split('"AI_RUNTIME_URL": "https://falsify-oci.bitefoundry.dev"').length, 3);
   assert.match(wrangler, /"AI_MAX_UPLOAD_BYTES": "33554432"/);
   assert.equal(wrangler.split('"CONFLUENCE_ONLY": "true"').length, 3);
 });
@@ -2897,7 +2897,8 @@ test('exact gemini-4-neon maps to agy-cli, defaults BLUE via AI_BLUE_DEFAULT_MOD
   const wranglerJson = JSON.parse(wranglerRaw.split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n'));
   assert.ok(wranglerJson.vars.AI_MODELS.split(',').includes('gemini-4-neon'));
   assert.equal(wranglerJson.vars.AI_BLUE_DEFAULT_MODEL, 'gemini-4-neon');
-  assert.equal(wranglerJson.env.staging.vars.AI_BLUE_DEFAULT_MODEL, undefined);
+  assert.equal(wranglerJson.env.staging.vars.AI_BLUE_DEFAULT_MODEL, 'gemini-4-neon');
+  assert.equal(wranglerJson.env.staging.vars.AI_MODELS, wranglerJson.vars.AI_MODELS);
   assert.equal(wranglerJson.vars.AI_PREVIEW_ORIGIN, undefined);
   assert.equal(wranglerJson.vars.AI_ACTIVE_JOBS_PER_OWNER, '15');
   assert.doesNotMatch(wranglerRaw, /trycloudflare\.com/i);
