@@ -9,7 +9,7 @@
     "branch": "main",
     "repository": "https://github.com/Shinick-Han/falsify-pdf-editor",
     "patch": "patches/paragraph-flow-overlay.patch",
-    "patchSha256": "0f170f578391e868b39f54cf02fc4e313325cefc1adb8ec84a7a9b9faf95b845"
+    "patchSha256": "8c3df54c242e148788ca7bdea931c931c177f8a34344c5d4c57a04754d2634b9"
   },
   "upstream": {
     "bentopdfCommit": "3a5f146d1b89d54dc7ca576aa6797c8bd3e42b97",
@@ -84,7 +84,7 @@
   "trust": "locally-supplied-hash-verified-artifacts",
   "editorModuleSha256": {
     "editor.mjs": "e2ee19e041b374aab6444a7af9a6759db92a253b95afa5422dce15c9b8241344",
-    "quality.mjs": "c93b2be9ea27a5c5f1ba6ce3e8b88ef047d09ef9ba6a8260f2160dd13cf064a2",
+    "quality.mjs": "0bed5b9f8b5c8ceec67471fd9513cb734fe031d444192305871883096377cd51",
     "pagination.mjs": "2a1d14b573357c6054fc6434b73fdb7cdf0a57c9abff41fba916fb62e55901ca",
     "inline-preservation.mjs": "7d31fb96575b42a31aae6042b5febaf91481c05647558af279129942f3a518c2",
     "continuation-template.mjs": "815e43e32ce08b46ef531acf0154bdd4c94de98b851526dff46b0b7368926d38",

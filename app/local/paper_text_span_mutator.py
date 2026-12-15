@@ -347,13 +347,14 @@ def _max_line_width(page, page_lines, rect: pymupdf.Rect, matched_line: dict | N
         for ln in page_lines for sp in ln['spans']
         if abs((sp['bbox'][1] + sp['bbox'][3]) / 2.0 - rect_cy) <= tol and sp['bbox'][0] >= rect.x1 - 1.5
     ]
-    right_neighbors.extend(
-        w[0] for w in page.get_text('words')
-        if abs((w[1] + w[3]) / 2.0 - rect_cy) <= tol and w[0] >= rect.x1 - 1.0
-    )
+    line_words = [w for w in page.get_text('words') if abs((w[1] + w[3]) / 2.0 - rect_cy) <= tol]
+    if any(w[0] < rect.x1 - 0.5 and w[2] > rect.x1 + 0.5 for w in line_words):
+        return rect.width
+    right_neighbors.extend(w[0] for w in line_words if w[0] >= rect.x1 - 1.0)
     page_w = float(page.rect.width)
     col = matched_line.get('column', 'full') if matched_line else 'full'
-    col_right = page_w * 0.48 if col == 'left' else page_w - 36.0
+    has_right = any(ln.get('column') == 'right' for ln in page_lines)
+    col_right = page_w * 0.48 if col == 'left' and has_right else page_w - 36.0
     if right_neighbors:
         return max(rect.width, min(col_right, min(right_neighbors) - max(1.2, orig_size * 0.18)) - rect.x0)
     blk_right = matched_line['blockBbox'][2] if matched_line else rect.x1
@@ -479,7 +480,7 @@ def _plan_page_text_op(doc, page, page_lines: list[dict], op: dict, font_idx: in
             ),
         })
     origin_y = float(span['origin'][1]) if span.get('origin') else float(rect.y1 - max(1.0, fitted_size * 0.2))
-    mod_x1 = max(rect.x1, rect.x0 + _layout_end_x(font_metrics, positions, fitted_size))
+    mod_x1 = max(rect.x1, _layout_end_x(font_metrics, positions, fitted_size))
     return {
         'op': op,
         'rect': rect,
