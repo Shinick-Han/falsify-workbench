@@ -544,6 +544,7 @@ def _release_state_lock(path):
 
 class RuntimeService:
     PROGRESS_INTERVAL_SECONDS = 0.5
+    PRUNE_INTERVAL_SECONDS = 600
 
     def __init__(self, config, *, store=None, review_runner=None, backend_factory=None):
         if not isinstance(config, RuntimeConfig):
@@ -555,6 +556,8 @@ class RuntimeService:
         self._events = {}
         self._lock = threading.RLock()
         self._closed = False
+        self._stop_prune = threading.Event()
+        self._prune_thread = None
         self._state_lock_path = _acquire_state_lock(self.store.state_dir)
         configured = False
         try:
@@ -570,12 +573,24 @@ class RuntimeService:
                                                 thread_name_prefix='falsify-hosted')
             from .paper_tools import PaperTools
             self.paper = PaperTools(config)
+            if config.job_retention_seconds > 0:
+                self._prune_thread = threading.Thread(
+                    target=self._prune_loop, name='falsify-hosted-prune', daemon=True)
+                self._prune_thread.start()
         except BaseException:
+            self._stop_prune.set()
             _release_state_lock(self._state_lock_path)
             self._state_lock_path = None
             if configured:
                 release_store()
             raise
+
+    def _prune_loop(self):
+        while not self._stop_prune.wait(self.PRUNE_INTERVAL_SECONDS):
+            try:
+                self.store.prune_jobs(retention_seconds=self.config.job_retention_seconds)
+            except StoreError:
+                pass
 
     # ------------------------------------------------------------------- uploads
     def create_upload(self, owner_id, name, mime, data):
@@ -973,7 +988,7 @@ class RuntimeService:
 
     def _missing_provider_key(self, request):
         """Real engines only. Injected runners stay offline and do not read provider keys."""
-        if self.review_runner is not None:
+        if self.review_runner is not None or self.config.cli_socket is not None:
             return False
         provider = provider_for_model(request.model)
         return provider != 'agy-cli' and not _provider_key_configured(provider)
@@ -994,10 +1009,16 @@ class RuntimeService:
                 kwargs.update(visual_images=visual_images, visual_labels=visual_labels)
         if self.backend_factory is not None:
             kwargs['backend_factory'] = self.backend_factory
+        kwargs.update(self._socket_kwargs(request))
+        return module.run_review(data, progress, request.cancelled, **kwargs)
+
+    def _socket_kwargs(self, request):
+        if self.config.cli_socket is not None and self.backend_factory is None:
+            return {'cli_socket': self.config.cli_socket}
         if (request.role == 'blue' and self.config.agy_socket is not None
                 and provider_for_model(request.model) == 'agy-cli'):
-            kwargs['agy_socket'] = self.config.agy_socket
-        return module.run_review(data, progress, request.cancelled, **kwargs)
+            return {'agy_socket': self.config.agy_socket}
+        return {}
 
     def _progress_callback(self, request):
         last = {'persisted': False, 'phase': None, 'time': 0.0}
@@ -1105,6 +1126,9 @@ class RuntimeService:
             if self._closed:
                 return
             self._closed = True
+        self._stop_prune.set()
+        if self._prune_thread is not None and self._prune_thread.is_alive():
+            self._prune_thread.join(timeout=1.0)
         paper = getattr(self, 'paper', None)
         if paper is not None:
             paper.close()

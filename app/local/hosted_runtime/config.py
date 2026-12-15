@@ -152,7 +152,7 @@ def _check_bind(bind_host, bind_port):
     return int(bind_port)
 
 
-def _check_agy_socket(value):
+def _check_socket(value, env_name):
     if value is None or value == '':
         return None
     if isinstance(value, Path):
@@ -160,14 +160,18 @@ def _check_agy_socket(value):
     elif isinstance(value, str):
         raw = value.strip()
     else:
-        raise ConfigError('HOSTED_AI_AGY_SOCKET must be an absolute Unix socket path')
+        raise ConfigError(f'{env_name} must be an absolute Unix socket path')
     if not raw:
         return None
     if any(ord(ch) < 32 for ch in raw) or not Path(raw).is_absolute():
-        raise ConfigError('HOSTED_AI_AGY_SOCKET must be an absolute Unix socket path')
+        raise ConfigError(f'{env_name} must be an absolute Unix socket path')
     if len(raw.encode('utf-8')) > 107:
-        raise ConfigError('HOSTED_AI_AGY_SOCKET path is too long')
+        raise ConfigError(f'{env_name} path is too long')
     return raw
+
+
+def _check_agy_socket(value):
+    return _check_socket(value, 'HOSTED_AI_AGY_SOCKET')
 
 
 @dataclass(frozen=True)
@@ -194,6 +198,7 @@ class RuntimeConfig:
     paper_max_concurrency: int = 2
     paper_max_analysis: int = 1
     agy_socket: str | None = None
+    cli_socket: str | None = None
     blue_default_model: str | None = None
 
     def __post_init__(self):
@@ -211,6 +216,7 @@ class RuntimeConfig:
             self.paper_tools, self.paper_max_owners, self.paper_max_concurrency,
             self.paper_max_analysis)
         agy_socket = _check_agy_socket(self.agy_socket)
+        cli_socket = _check_socket(self.cli_socket, 'HOSTED_AI_CLI_SOCKET')
         object.__setattr__(self, 'state_dir', state_dir)
         object.__setattr__(self, 'models', models)
         object.__setattr__(self, 'provider', provider_for_model(models[0]))
@@ -226,6 +232,7 @@ class RuntimeConfig:
         object.__setattr__(self, 'paper_max_concurrency', paper_concurrency)
         object.__setattr__(self, 'paper_max_analysis', paper_analysis)
         object.__setattr__(self, 'agy_socket', agy_socket)
+        object.__setattr__(self, 'cli_socket', cli_socket)
 
     @classmethod
     def from_env(cls, env=None):
@@ -260,6 +267,7 @@ class RuntimeConfig:
             paper_max_concurrency=_env_int(values, 'HOSTED_PAPER_MAX_CONCURRENCY', 2, 1, 32),
             paper_max_analysis=_env_int(values, 'HOSTED_PAPER_MAX_ANALYSIS', 1, 1, 32),
             agy_socket=values.get('HOSTED_AI_AGY_SOCKET') or None,
+            cli_socket=values.get('HOSTED_AI_CLI_SOCKET') or None,
             blue_default_model=values.get('HOSTED_AI_BLUE_DEFAULT_MODEL') or None,
         )
 
