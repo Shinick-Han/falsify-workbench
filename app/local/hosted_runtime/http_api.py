@@ -196,7 +196,8 @@ class _Handler(BaseHTTPRequestHandler):
                 payload = _json_body(self._read_body(JSON_LIMIT))
                 self._reply(200, grade_findings(
                     payload.get('answerKey'), payload.get('findings'),
-                    backend_factory=getattr(self.server, 'grade_backend_factory', None)))
+                    backend_factory=getattr(self.server, 'grade_backend_factory', None),
+                    cli_socket=self.server.service.config.cli_socket))
                 return
             match = CANCEL_PATH.fullmatch(path)
             if match:
@@ -303,21 +304,17 @@ def main(argv=None):
     parser.add_argument('--state-dir', default=None, help='state directory override')
     parser.add_argument('--agy-socket', default=None,
                         help='optional local AGY broker Unix socket path (default HOSTED_AI_AGY_SOCKET)')
+    parser.add_argument('--cli-socket', default=None,
+                        help='optional local CLI broker Unix socket path (default HOSTED_AI_CLI_SOCKET)')
     args = parser.parse_args(argv)
     try:
         config = RuntimeConfig.from_env()
     except ValueError as error:
         print('configuration error: %s' % error)
         return 2
-    changes = {}
-    if args.bind is not None:
-        changes['bind_host'] = args.bind
-    if args.port is not None:
-        changes['bind_port'] = args.port
-    if args.state_dir is not None:
-        changes['state_dir'] = args.state_dir
-    if args.agy_socket is not None:
-        changes['agy_socket'] = args.agy_socket
+    overrides = {'bind_host': args.bind, 'bind_port': args.port, 'state_dir': args.state_dir,
+                 'agy_socket': args.agy_socket, 'cli_socket': args.cli_socket}
+    changes = {key: value for key, value in overrides.items() if value is not None}
     if changes:
         config = dataclasses.replace(config, **changes)
     print('hosted runtime listening on %s:%d' % (config.bind_host, config.bind_port))

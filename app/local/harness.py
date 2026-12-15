@@ -193,8 +193,15 @@ def _select_factory(provider, default_factory, claude_factory, hosted_factory, o
         from cli_backend import ClaudeBackend as claude_factory
     return claude_factory
 
+CLI_BROKER_PROVIDERS = {'anthropic-api': 'claude-cli', 'openai-api': 'codex-cli', 'agy-cli': 'agy-cli'}
+
+def _cli_broker_backend(provider, cli_socket, limits, selected):
+    from cli_broker import CliBrokerBackend
+    return CliBrokerBackend(provider=CLI_BROKER_PROVIDERS[provider], socket_path=cli_socket, **limits,
+                            model=selected['model'], effort=selected['effort'])
+
 def backend(data, role, required, default_factory, claude_factory=None, limits=None, hosted_factory=None,
-            openai_factory=None, agy_factory=None):
+            openai_factory=None, agy_factory=None, cli_socket=None):
     value, _ = resolve(data, role)
     if builtin(value):
         selected = selection(value)
@@ -203,6 +210,8 @@ def backend(data, role, required, default_factory, claude_factory=None, limits=N
             return default_factory(**limits)
         if selected['provider'] == 'agy-cli' and (role != 'blue' or selected['effort'] != 'high'):
             raise ValueError('Local Gemini BLUE requires high effort')
+        if cli_socket is not None and value.get('adapter', {}).get('type') == 'hosted':
+            return _cli_broker_backend(selected['provider'], cli_socket, limits, selected)
         factory = _select_factory(
             selected['provider'], default_factory, claude_factory, hosted_factory, openai_factory, agy_factory,
         )
