@@ -532,6 +532,13 @@ test('session generation: same-gen connect keeps caches; disconnect or a new gen
   t.byId('w8-doe-start').click();
   assert.equal(t.view.state().papers, 1, 'start drops the team PDF whose generation changed without an event');
   assert.equal(t.byId('w8-doe-att-list').textContent.includes('공개 정답지'), false);
+
+  const expired = gate();
+  t.team.answerKeyIndex = async () => { await expired.promise; t.team.connected = false; t.team.gen++; throw Object.assign(new Error('expired'), { status: 401 }); };
+  pickLocal(t, [new File([PDF_B], 'b.pdf')]);
+  await until(() => t.byId('w8-doe-local-list').textContent.includes('b.pdf'), 'second local added');
+  expired.open();
+  await until(() => t.byId('w8-doe-local-list').textContent.includes('미채점 (Confluence 미연결)'), 'disconnect mid-lookup clears local gate without sync event');
   t.view.destroy();
 });
 

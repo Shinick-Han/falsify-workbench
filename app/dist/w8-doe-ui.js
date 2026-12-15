@@ -213,7 +213,11 @@
       if (!team.isConnected()) { paper.answerKey = null; return; }
       paintPapers();
       const meta = await lookupAnswerKey(paper.hash);
-      if (team.connectionGeneration() !== gen) { dropStaleTeamPapers(); return; }
+      if (team.connectionGeneration() !== gen) {
+        if (paper.source === 'local' && !team.isConnected()) paper.answerKey = null;
+        dropStaleTeamPapers();
+        return;
+      }
       paper.answerKey = meta;
     }
     async function addTeamPaper(item) {
