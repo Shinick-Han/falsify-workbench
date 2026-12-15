@@ -1,13 +1,13 @@
+// Browser-safe W8 matcher contracts: load order, Safari regex compatibility, numeric
+// boundaries and verdict cases. Ported from the retired tools/booth/test/w8-matcher.test.mjs;
+// the matcher's own exports replace the booth re-export modules.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
-import { matchEditDetailed, scoreSubmission } from '../lib/score.mjs';
-import { numberAppears } from '../lib/text.mjs';
-
-const MATCHER_URL = new URL('../../../app/dist/w8-matcher.js', import.meta.url);
-const BUILD_URL = new URL('../../../scripts/build-workbench-page.mjs', import.meta.url);
+const MATCHER_URL = new URL('../dist/w8-matcher.js', import.meta.url);
+const BUILD_URL = new URL('../../scripts/build-workbench-page.mjs', import.meta.url);
 const MATCHER_SOURCE = fs.readFileSync(MATCHER_URL, 'utf8');
 
 function loadBrowserMatcher() {
@@ -26,12 +26,6 @@ function toBoothEdit(edit) {
   return { pageIndex: edit.pageIndex, before: edit.originalText, after: edit.newText, defectType: '' };
 }
 
-function mapBoothVerdict(verdict) {
-  if (verdict === 'caught') return 'detected';
-  if (verdict === 'partial') return 'partial';
-  return 'missed';
-}
-
 test('w8-matcher.js is browser-safe, Safari regex compatible, and wired before w8-blue/w8-grading', () => {
   assert.doesNotMatch(MATCHER_SOURCE, /\(\?<[=!]/, 'must not use RegExp lookbehind for Safari compatibility');
   assert.doesNotMatch(MATCHER_SOURCE, /\bfrom\s+['"]node:/, 'must not import Node built-ins');
@@ -47,6 +41,7 @@ test('w8-matcher.js is browser-safe, Safari regex compatible, and wired before w
 });
 
 test('numberAppears preserves exact boundary semantics without lookbehind', () => {
+  const { numberAppears } = loadBrowserMatcher().raw;
   assert.equal(numberAppears('0.48', '0.48'), true);
   assert.equal(numberAppears('Ragas\n0.48\n0.78\n0.70', '0.48'), true);
   assert.equal(numberAppears('Table 1 (0.48, 0.78)', '0.48'), true);
@@ -94,13 +89,13 @@ test('RAGAS 0.65 -> 0.48 parity with Node matchEditDetailed and scoreSubmission'
 
   for (const edit of [cellEdit, rowEdit]) {
     const boothEdit = toBoothEdit(edit);
-    const nodeDetailed = matchEditDetailed(boothEdit, findings);
-    const nodeScored = scoreSubmission({ receipt: 'RAGAS', declared: [boothEdit] }, findings);
+    const nodeDetailed = loadBrowserMatcher().raw.matchEditDetailed(boothEdit, findings);
+    const nodeScored = loadBrowserMatcher().raw.scoreSubmission({ receipt: 'RAGAS', declared: [boothEdit] }, findings);
     const browserRes = matcher.match(edit, findings);
 
     assert.equal(nodeDetailed.match.verdict, 'caught');
     assert.equal(nodeDetailed.finding.id, 'F-ragas-1');
-    assert.equal(browserRes.verdict, mapBoothVerdict(nodeDetailed.match.verdict));
+    assert.equal(browserRes.verdict, 'detected');
     assert.deepEqual(browserRes.links, ['F-ragas-1']);
     assert.equal(browserRes.quote, nodeScored.edits[0].evidence.quote);
     assert.match(browserRes.quote, /Ragas 0\.48 0\.78 0\.70/);
@@ -121,7 +116,7 @@ test('RAGAS 0.65 -> 0.48 parity with Node matchEditDetailed and scoreSubmission'
   ];
   for (const edit of [cellEdit, rowEdit]) {
     const boothEdit = toBoothEdit(edit);
-    const nodeDetailed = matchEditDetailed(boothEdit, rationaleOnly);
+    const nodeDetailed = loadBrowserMatcher().raw.matchEditDetailed(boothEdit, rationaleOnly);
     const browserRes = matcher.match(edit, rationaleOnly);
     assert.equal(nodeDetailed.match.verdict, 'partial');
     assert.equal(browserRes.verdict, 'partial');
@@ -166,7 +161,7 @@ test('unrelated findings, off-page findings, and rejected/unresolved findings ne
     { id: 'F-u2', pageIndex: 4, quote: '0.78 0.70', rationale: 'Unchanged numbers only.', evidence: [], status: '' },
     { id: 'F-u3', pageIndex: 1, quote: 'Ragas 0.48 0.78 0.70', rationale: 'Wrong page.', evidence: [], status: '' },
   ];
-  assert.equal(matchEditDetailed(toBoothEdit(edit), unrelated).match.verdict, 'missed');
+  assert.equal(loadBrowserMatcher().raw.matchEditDetailed(toBoothEdit(edit), unrelated).match.verdict, 'missed');
   assert.deepEqual(matcher.match(edit, unrelated), { verdict: 'missed', links: [], quote: '', rationale: '' });
 
   // Rejected and unresolved findings are excluded even when their quote matches verbatim.
@@ -237,8 +232,8 @@ test('links the changed ordering when the finding explains the two models in tha
     rationale: 'The model is more similar to bge-large than to bge-base and therefore linked to the higher dimension.',
   };
   assert.deepEqual(loadBrowserMatcher().match(edit, [finding]).links, ['ordering']);
-  assert.equal(matchEditDetailed(edit, [finding]).match.verdict, 'caught');
-  assert.equal(matchEditDetailed(edit, [{ ...finding, rationale: 'More similar to bge-base than to bge-large.' }]).match.verdict, 'missed');
+  assert.equal(loadBrowserMatcher().raw.matchEditDetailed(edit, [finding]).match.verdict, 'caught');
+  assert.equal(loadBrowserMatcher().raw.matchEditDetailed(edit, [{ ...finding, rationale: 'More similar to bge-base than to bge-large.' }]).match.verdict, 'missed');
 });
 
 test('does not connect a revised value mentioned only in evidence for a different group', () => {
@@ -250,9 +245,9 @@ test('does not connect a revised value mentioned only in evidence for a differen
     rationale: 'The highlighted maximum belongs to a separate cohort.',
     evidence: [{ pageIndex: 4, quote: 'Results matrix 0.18 0.28 0.57' }],
   };
-  assert.equal(matchEditDetailed(edit, [finding]).match.verdict, 'missed');
+  assert.equal(loadBrowserMatcher().raw.matchEditDetailed(edit, [finding]).match.verdict, 'missed');
   assert.deepEqual(loadBrowserMatcher().match(edit, [finding]).links, []);
-  assert.equal(matchEditDetailed({ ...edit, before: '0.18', after: '0.28' }, [{
+  assert.equal(loadBrowserMatcher().raw.matchEditDetailed({ ...edit, before: '0.18', after: '0.28' }, [{
     ...finding, evidence: [], quote: 'The other group measured 0.280.',
   }]).match.verdict, 'missed');
 });
