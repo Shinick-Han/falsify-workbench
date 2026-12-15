@@ -28,7 +28,14 @@ MAX_SCHEMA_BYTES = 16384  # Passed as one argv element; keeps the Windows comman
 # Isolated (broker) mode targets POSIX, where 64 KiB stays well under MAX_ARG_STRLEN (128 KiB).
 ISOLATED_SCHEMA_BYTES = 65536
 ISOLATED_OUTPUT_BYTES = 8 * 1024 * 1024
-ISOLATED_EXTRA_FLAGS = ("--disable-slash-commands", "--no-chrome", "--exclude-dynamic-system-prompt-sections")
+_ISOLATED_SYSTEM_PROMPT = (
+    "Return only valid JSON matching the requested schema. "
+    "Evaluate the provided prompt directly without using external tools."
+)
+ISOLATED_EXTRA_FLAGS = (
+    "--disable-slash-commands", "--no-chrome", "--exclude-dynamic-system-prompt-sections",
+    "--system-prompt", _ISOLATED_SYSTEM_PROMPT,
+)
 _RATE_LIMIT_PHRASES = ("rate limit", "hit your limit", "5-hour", "weekly limit", "429", "overloaded",
                        "too many requests")
 _AUTH_PHRASES = ("not logged in", "please run /login", "invalid api key", "authentication_error",

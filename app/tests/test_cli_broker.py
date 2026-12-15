@@ -415,6 +415,28 @@ class IsolatedBackendTests(unittest.TestCase):
         legacy = CodexBackend(transport=legacy_quota, executable=['codex'], skill_folders=[])
         self.assertEqual(legacy.infer('p', SCHEMA)['error_code'], 'cli_error_item')  # legacy label unchanged
 
+    def test_codex_isolated_uses_strict_wire_schema_and_drops_optional_nulls(self):
+        schema = {'type': 'object', 'additionalProperties': False, 'required': ['status'],
+                  'properties': {'status': {'type': 'string'}, 'findingType': {'type': 'string'}}}
+        sent = {}
+
+        def transport(command, **options):
+            sent['schema'] = json.loads(Path(command[command.index('--output-schema') + 1]).read_text())
+            sent['cwd_files'] = list(Path(options['cwd']).iterdir())
+            events = [{'type': 'item.completed', 'item': {'type': 'agent_message',
+                       'text': json.dumps({'status': 'ok', 'findingType': None})}},
+                      {'type': 'turn.completed', 'usage': {'input_tokens': 2}}]
+            return {'returncode': 0, 'stdout': '\n'.join(json.dumps(e) for e in events)}
+
+        backend = CodexBackend(transport=transport, executable=['codex'], model='gpt-6.2-astra',
+                               effort='xhigh', **self.iso)
+        result = backend.infer('p', schema)
+        self.assertEqual(result['status'], 'ok', result)
+        self.assertEqual(result['response'], {'status': 'ok'})
+        self.assertEqual(set(sent['schema']['required']), {'status', 'findingType'})
+        self.assertEqual(sent['schema']['properties']['findingType']['type'], ['string', 'null'])
+        self.assertEqual(sent['cwd_files'], [])
+
     def test_agy_isolated_home(self):
         seen = {}
         model = 'gemini-4-neon-high'

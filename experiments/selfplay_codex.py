@@ -254,12 +254,22 @@ def validate_png_images(images, max_count):
             raise ValueError("visual_images_invalid")
 
 
-def _cli_hygiene():
+def _local_dir():
     local = str(Path(__file__).resolve().parents[1] / "app" / "local")
     if local not in sys.path:
         sys.path.insert(0, local)
+
+
+def _cli_hygiene():
+    _local_dir()
     import cli_hygiene
     return cli_hygiene
+
+
+def _openai_schema_helpers():
+    _local_dir()
+    from openai_backend import wire_schema, _drop_optional_nulls
+    return wire_schema, _drop_optional_nulls
 
 
 _CODEX_FIXED_ERRORS = frozenset({
@@ -325,13 +335,15 @@ def _fatal_error_code(fatal, isolated):
     return "cli_error_item"
 
 
-def _parse_codex_final(final, schema, result, validator):
+def _parse_codex_final(final, schema, result, validator, isolated=False):
     try:
         response = json.loads(final, object_pairs_hook=strict_json_object,
             parse_constant=lambda value: (_ for _ in ()).throw(ValueError("nonfinite_response")))
     except json.JSONDecodeError:
         result.update(status="error", error_code="non_json_response")
         return
+    if isolated:
+        response = _openai_schema_helpers()[1](response, schema)
     validator(schema).validate(response)
     if type(response) is not dict:
         raise ValueError("response_not_object")
@@ -350,7 +362,7 @@ def _finish_codex_result(state, run, schema, result, validator, isolated):
     elif run["returncode"] or not state["completed"] or state["final"] is None:
         raise ValueError("incomplete_response")
     else:
-        _parse_codex_final(state["final"], schema, result, validator)
+        _parse_codex_final(state["final"], schema, result, validator, isolated)
 
 
 def _write_images(directory, images):
@@ -467,12 +479,15 @@ class CodexBackend:
     def _prepare(self, prompt, schema, result):
         if type(prompt) is not str or not 1 <= len(prompt) <= self.max_prompt_chars:
             raise ValueError("prompt_limit")
-        encoded = json.dumps(schema, allow_nan=False)
-        if type(schema) is not dict or len(encoded.encode()) > self.schema_limit:
+        if type(schema) is not dict:
             raise ValueError("schema_limit")
         # Validate schemas and output locally, not only through the CLI contract.
         from jsonschema import Draft202012Validator
         Draft202012Validator.check_schema(schema)
+        wire = _openai_schema_helpers()[0](schema) if self.isolate_home else schema
+        encoded = json.dumps(wire, allow_nan=False)
+        if len(encoded.encode()) > self.schema_limit:
+            raise ValueError("schema_limit")
         with self._lock:
             if self.calls >= self.max_calls:
                 result.update(status="budget_exhausted", error_code="call_budget")
