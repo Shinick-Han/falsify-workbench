@@ -660,6 +660,15 @@ def _prepare_schema(schema):
     return encoded, Draft202012Validator, None
 
 
+def _schema_arg(encoded_schema, directory):
+    """Inline schema when small; otherwise a private schema.json in ``directory``."""
+    if len(encoded_schema.encode('utf-8')) <= MAX_INLINE_SCHEMA_BYTES:
+        return encoded_schema
+    schema_path = Path(directory) / 'schema.json'
+    schema_path.write_text(encoded_schema, encoding='utf-8')
+    return str(schema_path)
+
+
 def _set_error(result, code):
     fixed = code if code in _FIXED_ERRORS else 'provider_error'
     status = ('timeout' if fixed == 'timeout'
@@ -780,6 +789,10 @@ class AgyBackend:
         executable=None,
         cancelled=None,
         socket_path=None,
+        isolate_home=False,
+        tmp_root=None,
+        source_home=None,
+        allow_extended_effort=False,
     ):
         _validate_bounds(max_calls, timeout_seconds, max_prompt_chars, max_tokens, max_images)
         self.model = DEFAULT_MODEL if model is None else model
@@ -788,7 +801,9 @@ class AgyBackend:
             raise ValueError('config_error')
         if self.effort != DEFAULT_EFFORT:
             raise ValueError('config_error')
-        self.socket_path = _resolve_socket_path(socket_path, transport, executable)
+        # Isolated mode is the broker's own local CLI path: never route to (or recurse into) a socket.
+        self.socket_path = None if isolate_home else _resolve_socket_path(socket_path, transport, executable)
+        self.isolate_home, self.tmp_root, self.source_home = bool(isolate_home), tmp_root, source_home
         self.max_calls = max_calls
         self.timeout_seconds = float(timeout_seconds)
         self.max_prompt_chars = max_prompt_chars
@@ -920,34 +935,47 @@ class AgyBackend:
             return
         result.update(status='ok', response=parsed, error_code=None, retryable=False)
 
+    def _guarded_transport(self, cmd, *, cwd, env, stdin_text, result):
+        """Run the CLI once; on failure record a fixed error code and return None."""
+        try:
+            return self._run_transport(cmd, cwd=cwd, env=env, stdin_text=stdin_text)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            _set_error(result, 'timeout')
+        except FileNotFoundError:
+            _set_error(result, 'config_error')
+        except ValueError as error:
+            code = str(error) if str(error) in ('output_limit', 'cancelled') else 'transport_error'
+            _set_error(result, code)
+        except OSError:
+            _set_error(result, 'transport_error')
+        return None
+
+    def _execute_isolated(self, executable, prompt, encoded_schema, schema, validator_cls, result):
+        from cli_hygiene import AuthRequiredError, isolated_cli_env
+        try:
+            with isolated_cli_env('agy', tmp_root=self.tmp_root, source_home=self.source_home) as ctx:
+                cmd = self.command(executable, _schema_arg(encoded_schema, ctx.tmp_dir)) + [
+                    '--new-project', '--log-file', str(ctx.tmp_dir / 'agy.log')]
+                run = self._guarded_transport(cmd, cwd=str(ctx.cwd), env=ctx.env,
+                                              stdin_text=self._stdin_payload(prompt), result=result)
+        except AuthRequiredError:
+            _set_error(result, 'auth_required')
+            return
+        if run is not None:
+            self._interpret(run, schema, validator_cls, result)
+
     def _execute_cli(self, executable, prompt, encoded_schema, schema, validator_cls, result):
+        if self.isolate_home:
+            self._execute_isolated(executable, prompt, encoded_schema, schema, validator_cls, result)
+            return
         env = clean_environment()
         stdin_text = self._stdin_payload(prompt)
         with tempfile.TemporaryDirectory(prefix='falsify-agy-cwd-') as empty_cwd, \
                 tempfile.TemporaryDirectory(prefix='falsify-agy-schema-') as schema_dir:
-            if len(encoded_schema.encode('utf-8')) <= MAX_INLINE_SCHEMA_BYTES:
-                schema_arg = encoded_schema
-            else:
-                schema_path = Path(schema_dir) / 'schema.json'
-                schema_path.write_text(encoded_schema, encoding='utf-8')
-                schema_arg = str(schema_path)
-            cmd = self.command(executable, schema_arg)
-            try:
-                run = self._run_transport(cmd, cwd=empty_cwd, env=env, stdin_text=stdin_text)
-            except (TimeoutError, subprocess.TimeoutExpired):
-                _set_error(result, 'timeout')
-                return
-            except FileNotFoundError:
-                _set_error(result, 'config_error')
-                return
-            except ValueError as error:
-                code = str(error) if str(error) in ('output_limit', 'cancelled') else 'transport_error'
-                _set_error(result, code)
-                return
-            except OSError:
-                _set_error(result, 'transport_error')
-                return
-        self._interpret(run, schema, validator_cls, result)
+            cmd = self.command(executable, _schema_arg(encoded_schema, schema_dir))
+            run = self._guarded_transport(cmd, cwd=empty_cwd, env=env, stdin_text=stdin_text, result=result)
+        if run is not None:
+            self._interpret(run, schema, validator_cls, result)
 
     def _execute(self, prompt, schema, result):
         if self._cancelled():
