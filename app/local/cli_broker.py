@@ -2,7 +2,7 @@
 
 Pinned contract ``falsify.cli-broker.v1`` consumed by the hosted runtime:
 - one operator-side broker serves ``claude-cli``, ``codex-cli`` and ``agy-cli`` with a single
-  shared worker pool (``1..15``); there are no per-provider concurrency caps
+  shared worker pool (``1..32``, default ``15``); there are no per-provider concurrency caps
 - every call runs the tool-disabled local backend with ``isolate_home=True`` (fresh tmpfs
   HOME holding only the provider's OAuth file; see ``cli_hygiene``)
 - a strict server-side model/effort allowlist; client-supplied executable, argv, cwd, env
@@ -67,7 +67,7 @@ from experiments.selfplay_codex import EXTENDED_EFFORTS, MODEL_PATTERN, PNG_MAGI
 PROTOCOL = 'falsify.cli-broker.v1'
 CLI_SOCKET_ENV = 'HOSTED_AI_CLI_SOCKET'
 SUPPORTED_PROVIDERS = frozenset({'claude-cli', 'codex-cli', 'agy-cli'})
-MAX_CONCURRENCY_CAP = 15
+MAX_CONCURRENCY_CAP = 32
 DEFAULT_MAX_CONCURRENCY = 15
 DEFAULT_MAX_PROMPT_CHARS = 400000
 DEFAULT_MAX_TIMEOUT_SECONDS = 600.0

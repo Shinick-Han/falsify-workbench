@@ -432,11 +432,11 @@ class CodexBackend:
             options["cancelled"] = self.cancelled
         return self.transport(command, **options)
 
-    def _exec(self, executable, directory, env, encoded, stdin_text, images, start):
+    def _exec(self, executable, directory, env, encoded, stdin_text, images, start, cwd=None):
         schema_path = Path(directory) / "schema.json"
         schema_path.write_text(encoded, encoding="utf-8")
         command = self.exec_command(executable, schema_path, _write_images(directory, images))
-        run = self._transport(command, cwd=str(directory), env=env, stdin=stdin_text,
+        run = self._transport(command, cwd=str(cwd if cwd is not None else directory), env=env, stdin=stdin_text,
                               timeout_seconds=max(.001, self.timeout_seconds-(time.monotonic()-start)),
                               max_output_bytes=self.output_limit)
         if len(run.get("stdout", "").encode()) > self.output_limit:
@@ -460,7 +460,7 @@ class CodexBackend:
         try:
             with hygiene.isolated_cli_env("codex", tmp_root=self.tmp_root, source_home=self.source_home) as ctx:
                 # Schema and images live in the private TMPDIR; the cwd stays empty.
-                return self._exec(executable, ctx.tmp_dir, ctx.env, encoded, stdin_text, images, start)
+                return self._exec(executable, ctx.tmp_dir, ctx.env, encoded, stdin_text, images, start, cwd=ctx.cwd)
         except hygiene.AuthRequiredError:
             raise ValueError("chatgpt_login_required") from None
 

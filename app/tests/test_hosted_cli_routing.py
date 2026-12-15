@@ -240,5 +240,34 @@ class PruneTests(TempDirTest):
         self.assertIsNone(service._prune_thread)
 
 
+class RealBrokerSeamTests(TempDirTest):
+    def test_real_cli_broker_backend_matches_harness_and_grade(self):
+        from cli_broker import CliBrokerBackend
+        from hosted_runtime.grade_service import _default_backend
+        cancelled = threading.Event()
+        for model, effort, role, expected in (
+            ('claude-sonnet-5-5', 'xhigh', 'blue', 'claude-cli'),
+            ('gpt-6.3-astra', 'max', 'red', 'codex-cli'),
+            ('gemini-4-neon-high', 'high', 'blue', 'agy-cli'),
+        ):
+            with self.subTest(model=model), patch.dict(os.environ, {'HOSTED_AI_MODELS': model}):
+                data = review_data(role, model, effort=effort) if 'effort' in review_data.__code__.co_varnames else review_data(role, model)
+                data['harness']['adapter']['effort'] = effort
+                inst = harness.backend(
+                    data, role, 4, MagicMock(), cli_socket=self.sock,
+                    limits={'max_prompt_chars': 400000, 'timeout_seconds': 600,
+                            'max_tokens': 32000, 'max_images': 64, 'cancelled': cancelled.is_set})
+                self.assertIsInstance(inst, CliBrokerBackend)
+                self.assertEqual((inst.provider, inst.model, inst.effort, inst.socket_path),
+                                 (expected, model, effort, self.sock))
+                if expected == 'agy-cli':
+                    res = inst.infer_visual('p', {'type': 'object'}, [b'\x89PNG\r\n\x1a\n'])
+                    self.assertEqual(res['error_code'], 'invalid_request')
+        grader = _default_backend(self.sock)
+        self.assertIsInstance(grader, CliBrokerBackend)
+        self.assertEqual((grader.provider, grader.model, grader.effort, grader.socket_path),
+                         ('claude-cli', 'claude-haiku-5-5', 'low', self.sock))
+
+
 if __name__ == '__main__':
     unittest.main()

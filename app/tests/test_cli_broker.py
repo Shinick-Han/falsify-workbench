@@ -191,7 +191,7 @@ class ServerValidationTests(unittest.TestCase):
     def test_config_bounds(self):
         path = str(Path(tempfile.gettempdir()) / 'cli.sock')
         self.assertEqual(CliBrokerConfig(socket_path=path).max_request_bytes, 32 * 1024 * 1024)
-        for bad in ({'max_concurrency': 16}, {'max_concurrency': 0}, {'socket_mode': 0o666},
+        for bad in ({'max_concurrency': 33}, {'max_concurrency': 0}, {'socket_mode': 0o666},
                     {'max_request_bytes': 33 * 1024 * 1024}, {'socket_path': 'rel.sock'}):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
