@@ -64,6 +64,10 @@
     {
       "name": "native-standard-helvetica-coverage.patch",
       "sha256": "a2ad02c2c07e1df4f7401b9e3e73d1a30c3240fb74f8ec1d395f261bc9382382"
+    },
+    {
+      "name": "native-ligature-and-justify.patch",
+      "sha256": "49b088f7f47118f7a9d09cb5118000157b772f6b278ff62b0e3b9d0464b88739"
     }
   ],
   "artifacts": {
@@ -73,7 +77,7 @@
     },
     "wasm": {
       "path": "editcore.wasm",
-      "sha256": "7674fe4cce4a8e15d702b02988610891693ac68f6121b4621e237949736778cb"
+      "sha256": "4345d87aabe33929afd914931fffc12794a42decd1dbdb24eb5de22397dff889"
     }
   },
   "sourceBuildVerified": false,
