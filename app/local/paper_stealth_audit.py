@@ -385,7 +385,7 @@ def _baseline_rows(page):
         else: row['words'].append(w)
     for row in rows:
         size = statistics.median(w[3] - w[1] for w in row['words'])
-        row['words'] = sorted((w for w in row['words'] if w[3] - w[1] >= 0.75 * size), key=lambda w: w[0])
+        row['words'] = sorted((w for w in row['words'] if 0.75 * size <= w[3] - w[1] <= 1.6 * size), key=lambda w: w[0])
     return rows
 
 

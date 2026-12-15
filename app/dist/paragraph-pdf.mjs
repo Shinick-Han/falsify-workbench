@@ -7511,7 +7511,7 @@ var overlay_default = {
   branch: "main",
   repository: "https://github.com/Shinick-Han/falsify-pdf-editor",
   patch: "patches/paragraph-flow-overlay.patch",
-  patchSha256: "8c3df54c242e148788ca7bdea931c931c177f8a34344c5d4c57a04754d2634b9"
+  patchSha256: "51538ff98075854928536815fae206ef075d3cb924c0921e735252acbced3d9b"
 };
 
 // src/paragraph-pdf-runtime.mjs
@@ -9516,6 +9516,7 @@ function commitNumericMarker(engine, para, before, after, scope = null) {
   engine._spliceOk = false;
   return { status: "source_numeric_marker", objects: handles.length };
 }
+var invalidWordHost = (full, old) => full.indexOf(old) !== full.lastIndexOf(old) || /[\r\n]/.test(full) || full.split(/\s+/).filter((t) => t === old).length !== 1;
 function commitSourceWord(engine, para, before, after) {
   let first = 0, last = 0;
   while (first < Math.min(before.length, after.length) && before[first] === after[first]) first++;
@@ -9549,7 +9550,7 @@ function commitSourceWord(engine, para, before, after) {
   }
   if (hits2.length !== 1) return null;
   const { h } = hits2[0], full = chars.filter((c) => c.h === h).map((c) => c.ch).join("");
-  if (full.indexOf(old) !== full.lastIndexOf(old) || /[\r\n]/.test(full)) return null;
+  if (invalidWordHost(full, old)) return null;
   const bounds = engine.objectBounds(h);
   if (!bounds || ![bounds.x, bounds.y, bounds.w, bounds.h].every(Number.isFinite) || bounds.h <= 0) return null;
   const objects = [];
