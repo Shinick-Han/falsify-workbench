@@ -68,11 +68,32 @@
     const total = Math.max(0, Math.round((end - Math.min(...starts)) / 1000));
     return ' · 경과 ' + Math.floor(total / 60) + '분 ' + (total % 60) + '초';
   }
+  function activeCooldown(cool, now) {
+    if (!cool) return null;
+    if (typeof cool.retryAfterSec === 'number') return cool;
+    const entries = Object.values(cool).filter(Boolean);
+    if (!entries.length) return null;
+    if (entries.some(c => c.blocked)) return { blocked: true, retryAfterSec: 0 };
+    const maxUntil = Math.max(...entries.map(c => Number(c.until) || 0));
+    return maxUntil > now ? { blocked: false, retryAfterSec: Math.ceil((maxUntil - now) / 1000) } : null;
+  }
   function queueAlert(state) {
     if (state?.authPaused) return 'Confluence 연결이 끊기거나 계정이 바뀌어 새 실행을 멈췄어요. 다시 연결하면 같은 인증으로 이어서 실행해요.';
-    const cool = state?.cooldown;
+    const cool = activeCooldown(state?.cooldown, Date.now());
     if (!cool) return '';
     return cool.retryAfterSec > 0 ? '서버 요청 한도에 도달했어요. ' + cool.retryAfterSec + '초 뒤 자동으로 이어서 실행해요.' : '서버 요청 한도에 도달했어요. 잠시 뒤 [실패만 재시도]로 다시 보내 주세요.';
+  }
+  async function callAi(team, aiBase, authMode, path, opts = {}) {
+    const isUpload = path === '/v1/ai/uploads';
+    const body = !isUpload && typeof opts.body === 'string' ? JSON.parse(opts.body) : opts.body;
+    const rawName = opts.headers?.['X-Falsify-File-Name'] || opts.headers?.['x-falsify-file-name'] || '';
+    const fileName = opts.fileName || (rawName ? decodeURIComponent(rawName) : 'paper.pdf');
+    try {
+      return await team.aiRequest(aiBase, path, { method: opts.method, body, ...(isUpload ? { fileName } : {}), auth: authMode === 'atl' });
+    } catch (err) {
+      if (err && typeof err === 'object' && err.retryAfter === undefined) err.retryAfter = err.retryAfterSec;
+      throw err;
+    }
   }
   function downloadJson(doc, text, filename) {
     const view = doc.defaultView || root;
@@ -267,9 +288,9 @@
       const caps = st.caps || {};
       return {
         batchId,
-        papers: readyPapers().map(p => ({ paperHash: p.hash, paperLabel: p.label, hasAnswerKey: !!p.answerKey?.available })),
+        papers: readyPapers().map(p => ({ hash: p.hash, label: p.label, hasAnswerKey: !!p.answerKey?.available })),
         models: [...st.models],
-        prompts: st.prompts.filter(p => p.selected && p.text.trim()).map(p => ({ promptId: p.id, promptLabel: p.label, promptText: p.text.trim(), privatePrompt: p.privatePrompt })),
+        prompts: st.prompts.filter(p => p.selected && p.text.trim()).map(p => ({ id: p.id, label: p.label, text: p.text.trim(), privatePrompt: p.privatePrompt })),
         twoPassLevels: LEVELS[st.levels.twoPass],
         useVisualLevels: LEVELS[st.levels.useVisual],
         externalOracleLevels: LEVELS[st.levels.externalOracle],
@@ -280,7 +301,7 @@
     function paintPreview() {
       const spec = buildSpec('preview');
       const plan = core.expandMatrix(spec, st.caps || {});
-      const uploads = new Set(spec.papers.map(p => p.paperHash)).size;
+      const uploads = new Set(spec.papers.map(p => p.hash)).size;
       const limits = st.caps?.limits || {};
       n.preview.textContent = '총 ' + plan.totalCount + '건 (= 논문 ' + plan.paperCount + ' × 조건 ' + plan.cellCount + ' × 반복 ' + spec.repeats + ') · 업로드 ' + uploads + '회(중복 제거)';
       n.notes.replaceChildren(...plan.skippedNotes.map(note => el(doc, 'li', { text: String(note) })));
@@ -292,8 +313,8 @@
     function createRunner(authMode, bytesByHash = new Map()) {
       const runner = core.createBatchRunner({
         // The batch keeps the auth mode it started with: a lost connection pauses it instead of downgrading to public.
-        aiRequest: (base, path, opts = {}) => team.aiRequest(base, path, { ...opts, auth: authMode === 'atl' }),
-        getPdfBytes: run => bytesByHash.get(run.paperHash),
+        aiRequest: (path, opts) => callAi(team, aiBase, authMode, path, opts),
+        getPdfBytes: hash => bytesByHash.get(hash),
         gradeWithPublishedKey: (fileHash, findings) => team.gradeWithPublishedKey(fileHash, findings),
         caps: st.caps, apiBase: aiBase, authMode,
         getConnectionGen: () => team.connectionGeneration(),
@@ -366,7 +387,8 @@
       n.start.disabled = active;
       n.pause.disabled = !active;
       n.pause.textContent = state?.paused ? '재개' : '일시정지';
-      n.retry.disabled = !runs.some(r => r.state === 'failed' || r.state === 'interrupted') && !(state?.cooldown && !(state.cooldown.retryAfterSec > 0));
+      const cool = activeCooldown(state?.cooldown, Date.now());
+      n.retry.disabled = !runs.some(r => r.state === 'failed' || r.state === 'interrupted') && !(cool && !(cool.retryAfterSec > 0));
       n.cancel.disabled = !active;
       n.reconnect.hidden = !(state?.authPaused || (active && st.authMode === 'atl' && !team.isConnected()));
       n.alert.textContent = queueAlert(state);
@@ -454,7 +476,10 @@
     function buildQueue() {
       n.start = button('실험 시작', startBatch, { className: 'booth-btn ink slim', id: 'w8-doe-start' });
       n.pause = button('일시정지', togglePause, { id: 'w8-doe-pause', disabled: true });
-      n.retry = button('실패만 재시도', () => st.runner.retryFailed(), { id: 'w8-doe-retry', disabled: true });
+      n.retry = button('실패만 재시도', () => {
+        if (activeCooldown(st.runner?.getState()?.cooldown, Date.now())?.blocked) st.runner.resume();
+        st.runner.retryFailed();
+      }, { id: 'w8-doe-retry', disabled: true });
       n.cancel = button('전체 취소', () => st.runner.cancelAll(), { id: 'w8-doe-cancel', disabled: true });
       n.reconnect = button('Confluence 다시 연결', () => void reconnectAndResume(), { id: 'w8-doe-reconnect', hidden: true });
       n.queueStatus = el(doc, 'p', { className: 'booth-feedback', role: 'status', id: 'w8-doe-queue-status' });

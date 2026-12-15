@@ -76,7 +76,7 @@
       effort: (spec.effortByModel || {})[cell.model] || '', promptId: cell.prompt.id, promptLabel: cell.prompt.label,
       promptText: cell.prompt.text, privatePrompt: cell.prompt.privatePrompt === true, twoPass: cell.twoPass,
       useVisual: cell.useVisual, externalOracle: cell.externalOracle, repeatIndex, maxCalls: spec.maxCalls || 0,
-      ...runDefaults(),
+      ...(paper.hasAnswerKey !== undefined ? { hasAnswerKey: paper.hasAnswerKey } : {}), ...runDefaults(),
     };
   }
   // spec.papers: [{ hash, label }]; spec.prompts: [{ id, label, text, privatePrompt }].
@@ -348,10 +348,11 @@
   function createBatchRunner(deps) {
     const d = { nowFn: Date.now, setTimeoutFn: (fn, ms) => root.setTimeout(fn, ms), clearTimeoutFn: id => root.clearTimeout(id),
       cryptoApi: root.crypto, ...deps };
-    const slots = Math.max(1, Number(d.caps?.limits?.activeJobsPerOwner) || 1);
-    const st = { runs: [], batchId: '', createdAt: '', startGen: d.getConnectionGen(), paused: false, authPaused: false,
-      cancelled: false, cooldown: { submit: null, upload: null, poll: null }, uploads: new Map(), gradeInputs: new Map(),
-      gradeQueue: [], grading: 0, pollTimers: new Map(), pollAttempts: new Map(), listeners: new Set() };
+    const maxSlots = Math.max(1, Number(d.caps?.limits?.activeJobsPerOwner) || 1);
+    const st = { runs: [], batchId: '', createdAt: '', startGen: d.getConnectionGen(), slots: maxSlots, autoGrade: true,
+      paused: false, authPaused: false, cancelled: false, cooldown: { submit: null, upload: null, poll: null },
+      uploads: new Map(), gradeInputs: new Map(), gradeQueue: [], grading: 0, pollTimers: new Map(),
+      pollAttempts: new Map(), listeners: new Set() };
 
     function changed() {
       persist();
@@ -388,7 +389,7 @@
     function pump() {
       if (genChanged()) st.authPaused = true;
       const free = () => !st.paused && !st.authPaused && !st.cancelled && !cooling('submit');
-      while (free() && st.runs.filter(r => ACTIVE.includes(r.state)).length < slots) {
+      while (free() && st.runs.filter(r => ACTIVE.includes(r.state)).length < st.slots) {
         const run = st.runs.find(r => r.state === 'pending' && (st.uploads.has(uploadKey(r)) || !cooling('upload')));
         if (!run) break;
         run.state = 'submitting';
@@ -512,7 +513,7 @@
     function receiveResult(run, result) {
       const findings = Array.isArray(result?.findings) ? result.findings.map((f, i) => d.normalizeFinding(f, i)) : null;
       run.observed = observe(result, findings);
-      if (d.authMode === 'public' || !d.gradeWithPublishedKey) return;
+      if (d.authMode === 'public' || !d.gradeWithPublishedKey || !st.autoGrade || run.hasAnswerKey === false) return;
       const view = { findings, partial: run.observed.partial, status: result?.status || 'ok', coverage: result?.coverage || null };
       if (!findings || !d.canScore(view)) { run.gradeState = 'skipped'; return; }
       st.gradeInputs.set(run.runKey, d.projectGradeFindings(findings));
@@ -534,8 +535,8 @@
         run.gradeResult = { model: data.grading?.model || '' };
         run.gradeState = 'graded';
       } catch (error) {
-        run.gradeState = 'error';
-        run.gradeError = error?.code || 'grade_failed';
+        if (error?.status === 404 || error?.code === 'not_found') { run.gradeState = 'skipped'; }
+        else { run.gradeState = 'error'; run.gradeError = error?.code || 'grade_failed'; }
       }
       st.grading--;
       if (st.gradeQueue.length) void grade(st.gradeQueue.shift());
@@ -554,7 +555,10 @@
     }
 
     const api = {
-      start(runs) {
+      start(runs, opts = {}) {
+        const req = Number(opts.concurrency);
+        st.slots = Number.isInteger(req) && req >= 1 ? Math.min(req, maxSlots) : maxSlots;
+        st.autoGrade = opts.autoGrade !== false;
         st.runs = runs;
         st.batchId = runs[0]?.batchId || '';
         st.createdAt = new Date(d.nowFn()).toISOString();
@@ -611,10 +615,16 @@
         return st.runs;
       },
       getRuns: () => st.runs,
-      getState: () => ({ paused: st.paused, authPaused: st.authPaused, cancelled: st.cancelled,
+      getState: () => ({ runs: st.runs, paused: st.paused, authPaused: st.authPaused, cancelled: st.cancelled,
         cooldown: Object.fromEntries(Object.entries(st.cooldown).map(([k, c]) => [k, c && { blocked: c.blocked, until: c.until }])) }),
       summary: () => summarizeBatch(st.runs),
       subscribe(fn) { st.listeners.add(fn); return () => st.listeners.delete(fn); },
+      destroy() {
+        for (const timer of st.pollTimers.values()) d.clearTimeoutFn(timer);
+        st.pollTimers.clear();
+        for (const kind of Object.keys(st.cooldown)) clearCooldown(kind);
+        st.listeners.clear();
+      },
     };
     return api;
   }

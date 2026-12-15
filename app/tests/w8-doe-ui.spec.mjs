@@ -218,12 +218,13 @@ test('local PDFs run publicly with server limits, BLUE presets only and no RED t
   assert.deepEqual(runner.calls[0], ['start', { concurrency: 3, autoGrade: true }]);
   assert.deepEqual(spec.models, ['claude-sonnet-5-5', 'gemini-4-neon-high']);
   assert.deepEqual(spec.effortByModel, { 'claude-sonnet-5-5': 'medium', 'gemini-4-neon-high': 'high' });
-  assert.deepEqual(spec.prompts, [{ promptId: 'p0', promptLabel: '기본 BLUE (P0 v8.1)', promptText: 'BLUE P0 BODY', privatePrompt: false }]);
+  assert.deepEqual(spec.prompts, [{ id: 'p0', label: '기본 BLUE (P0 v8.1)', text: 'BLUE P0 BODY', privatePrompt: false }]);
   assert.deepEqual([spec.twoPassLevels, spec.useVisualLevels, spec.externalOracleLevels, spec.repeats], [[false], [false], [false], 2]);
   assert.doesNotMatch(JSON.stringify(t.rec.specs), /RED_SECRET_PROMPT/);
-  await runner.deps.aiRequest(AI, '/v1/ai/jobs', { method: 'POST', body: {} });
+  await runner.deps.aiRequest('/v1/ai/jobs', { method: 'POST', body: JSON.stringify({ role: 'blue' }) });
   assert.equal(t.calls.aiRequest.at(-1).opts.auth, false, 'a public batch never sends the Confluence bearer');
-  assert.deepEqual(runner.deps.getPdfBytes({ paperHash: sha(PDF_B) }), PDF_B);
+  assert.deepEqual(t.calls.aiRequest.at(-1).opts.body, { role: 'blue' }, 'JSON body is not double-stringified');
+  assert.deepEqual(runner.deps.getPdfBytes(sha(PDF_B)), PDF_B);
   assert.match(t.byId('w8-doe-progress-text').textContent, /실행 중 12 · 대기 0/, 'duplicate PDFs are left to expandMatrix to collapse');
   assert.equal(t.byId('w8-doe-start').disabled, true);
   assert.deepEqual(t.doc.dispatched, [], 'the view emits no document events');
@@ -239,7 +240,7 @@ test('custom prompts have no count cap and show the server prompt limit', async 
   areas[2].value = '  MY PROMPT  ';
   areas[2].dispatchEvent(new Event('input'));
   await addLocal(t, [new File([PDF_A], 'a.pdf')]);
-  assert.deepEqual(t.rec.specs.at(-1).prompts.map(p => [p.promptId, p.promptText, p.privatePrompt]), [['p0', 'BLUE P0 BODY', false], ['user:3', 'MY PROMPT', true]]);
+  assert.deepEqual(t.rec.specs.at(-1).prompts.map(p => [p.id, p.text, p.privatePrompt]), [['p0', 'BLUE P0 BODY', false], ['user:3', 'MY PROMPT', true]]);
   assert.match(t.host.textContent, /서버 한도 32,000자/);
   t.view.destroy();
 });
@@ -282,7 +283,7 @@ test('a lost Confluence connection pauses the batch and reconnecting resumes it 
   assert.equal(runner.deps.authMode, 'atl');
   t.team.connected = false;
   t.team.gen++;
-  await runner.deps.aiRequest(AI, '/v1/ai/jobs/x', {});
+  await runner.deps.aiRequest('/v1/ai/jobs/x', {});
   assert.equal(t.calls.aiRequest.at(-1).opts.auth, true, 'never downgraded to a public request');
   assert.equal(runner.deps.getConnectionGen(), 4);
   runner.emit({ authPaused: true });
@@ -335,4 +336,95 @@ test('queue shows cooldowns and regrade, dashboard renders effects, and CSV/JSON
   assert.deepEqual(JSON.parse(await t.doc.blobs[0].text()), { runs: 1, authMode: 'public' });
   assert.equal(t.doc.created.filter(node => node.tagName === 'A').at(-1).download, 'falsify-doe-batch.json');
   t.view.destroy();
+});
+
+test('real core + ui integration: single dedup upload, unstringified job body, auto-grade, paired delta, clean cooldown', async () => {
+  const vm = require('node:vm');
+  const nodeFs = require('node:fs');
+  const realCore = require('../dist/w8-doe-core.js');
+  const realCsv = require('../dist/w8-csv.js');
+  const realBlue = require('../dist/w8-blue.js');
+  const gCtx = { window: {}, localStorage: makeStorage(), document: { dispatchEvent() {}, createElement() {} }, CustomEvent: class {} };
+  gCtx.globalThis = gCtx;
+  vm.runInNewContext(nodeFs.readFileSync(require.resolve('../dist/w8-grading.js'), 'utf8'), gCtx);
+  const realGrading = gCtx.window.FalsifyW8Grading;
+  const hash = sha(PDF_A);
+  let uploads = 0;
+  let jobSeq = 0;
+  const submitted = [];
+  const doc = makeDoc();
+  const host = doc.createElement('section');
+  const storage = makeStorage();
+  const downloads = [];
+  const realUi = require('../dist/w8-doe-ui.js');
+  const view = realUi.mount(host, {
+    doc, storage, crypto: crypto.webcrypto,
+    core: realCore, csv: { ...realCsv, triggerDownload: (d, text, name) => downloads.push({ text, name }) },
+    grading: realGrading, blue: realBlue,
+    prompts: { PRESETS: { blue: [{ tier: 'P0', prompt: 'REAL P0 BODY' }] } },
+    config: { hostedAi: { apiBase: AI } },
+    team: {
+      isConnected: () => true,
+      connectionGeneration: () => 1,
+      listPaperAttachments: async () => ({ items: [] }),
+      listBluePrompts: async () => ({ items: [] }),
+      getAnswerKeyMeta: async () => ({ available: true, week: 'W9', defectCount: 2 }),
+      aiRequest: async (base, path, opts) => {
+        if (path === '/v1/ai/capabilities') {
+          return { enabled: true, models: ['claude-sonnet-5-5'], efforts: ['high'], modelProviders: { 'claude-sonnet-5-5': 'anthropic' }, limits: { maxUploadBytes: 33554432, maxPromptChars: 32000, maxCallsPerJob: 24, activeJobsPerOwner: 15, jobsPerOwnerHour: 120 } };
+        }
+        if (path === '/v1/ai/uploads') {
+          uploads++;
+          return { upload: { id: 'up-real-1', sha256: hash, name: opts.fileName } };
+        }
+        if (path === '/v1/ai/jobs' && opts.method === 'POST') {
+          assert.equal(typeof opts.body, 'object');
+          submitted.push(opts.body);
+          const id = '00000000-0000-4000-8000-00000000000' + (++jobSeq);
+          const findings = opts.body.twoPass
+            ? [{ id: 'F1', segmentId: 'p1-b1', verdictLabel: '아님', findingType: 'D1', quote: 'q1', rationale: 'r1' }]
+            : [{ id: 'F1', segmentId: 'p1-b1', verdictLabel: '아님', findingType: 'D1', quote: 'q1', rationale: 'r1' }, { id: 'F2', segmentId: 'p1-b2', verdictLabel: '아님', findingType: 'D2', quote: 'q2', rationale: 'r2' }];
+          return { job: { id, state: 'completed', createdAt: '2026-12-15T00:00:00Z', completedAt: '2026-12-15T00:00:10Z', result: { status: 'ok', findings, coverage: { complete: true } } } };
+        }
+        throw new Error('unexpected path ' + path);
+      },
+      gradeWithPublishedKey: async (fh, findings) => ({
+        answerKey: { week: 'W9', defects: [{ defectId: 'D-1', findingType: 'D1' }, { defectId: 'D-2', findingType: 'D2' }] },
+        grading: {
+          model: 'claude-haiku-5-5',
+          items: [
+            { defectId: 'D-1', verdict: 'detected', matchedFindingIds: ['F1'], reason: 'ok' },
+            { defectId: 'D-2', verdict: findings.some(f => f.id === 'F2') ? 'detected' : 'missed', matchedFindingIds: findings.some(f => f.id === 'F2') ? ['F2'] : [], reason: 'ok' },
+          ],
+          excludedMatches: [],
+        },
+      }),
+    },
+  });
+  mounted.push(view);
+  await view.ready;
+  const byId = id => host.all().find(node => node.id === id);
+  assert.equal(byId('w8-doe-alert').textContent, '', 'idle cooldown object must not show 429 banner');
+  const picker = byId('w8-doe-files');
+  picker.files = [new File([PDF_A], 'SECRET_LOCAL_NAME.pdf')];
+  picker.dispatchEvent(new Event('change'));
+  await until(() => byId('w8-doe-local-list').textContent.includes('공개 정답지 ✓'), 'local pdf hashed and keyed');
+  byId('w8-doe-repeats').value = '1';
+  byId('w8-doe-repeats').dispatchEvent(new Event('input'));
+  const tpSel = host.all().find(node => node.getAttribute('aria-label') === '2단계 자체 검증');
+  tpSel.value = 'both';
+  tpSel.dispatchEvent(new Event('change'));
+  byId('w8-doe-start').click();
+  await until(() => byId('w8-doe-rows').textContent.split('완료 · 채점됨').length - 1 === 2, 'both runs completed and graded');
+  assert.equal(uploads, 1, 'single deduplicated upload across both cells');
+  assert.equal(submitted.length, 2);
+  assert.deepEqual(submitted.map(b => b.twoPass).sort(), [false, true]);
+  assert.match(byId('w8-doe-effects').textContent, /-50\.0%p/, 'paired twoPass delta rendered');
+  byId('w8-doe-export-runs').click();
+  byId('w8-doe-export-json').click();
+  assert.doesNotMatch(downloads[0].text, /up-real-1|00000000-0000-4000|SECRET_LOCAL_NAME|REAL P0 BODY|q1|r1/);
+  const jsonText = await doc.blobs[0].text();
+  assert.doesNotMatch(jsonText, /up-real-1|00000000-0000-4000|SECRET_LOCAL_NAME|REAL P0 BODY|q1|r1/);
+  assert.equal(byId('w8-doe-alert').textContent, '');
+  view.destroy();
 });
