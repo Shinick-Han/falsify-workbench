@@ -467,6 +467,7 @@
     let cachedArtifact = null;
     let inFlight = null;
     let cleanCache = null;
+    let inlineCache = null;
     let cachedPreview = null;
     let inFlightPreview = null;
     let activeResume = null;
@@ -1079,6 +1080,7 @@
       cachedArtifact = null;
       inFlight = null;
       cleanCache = null;
+      inlineCache = null;
       clearPreviewCache();
       paragraphPdfApi()?.dispose?.();
       if (!options.preserveEdits) { clearBoothStore(); revision = 0; }
@@ -1215,14 +1217,24 @@
     }
 
     /* Inline edits go through rewrite(strictFit); the ones that overflow their line join the paragraph
-       edits, which FalsifyParagraphPdf reflows on top of the inline result. */
-    async function rewriteInlineEdits(pdfApi, bytes, inline, paragraphs, startEpoch, signal) {
+       edits, which FalsifyParagraphPdf reflows on top of the inline result. Reusing identical (clean,
+       inline) bytes avoids MuPDF per-save /ID changes that would bust paragraph-pdf's LRU caches. */
+    function cachedInlineBytes(startEpoch, key) {
+      return inlineCache && inlineCache.epoch === startEpoch && inlineCache.key === key ? inlineCache.bytes : null;
+    }
+
+    async function rewriteInlineEdits(pdfApi, clean, inline, paragraphs, startEpoch, signal) {
       let pending = inline;
       while (pending.length) {
+        const key = clean.sha256 + ':' + JSON.stringify(pending.map(normBoothEdit));
+        const hit = cachedInlineBytes(startEpoch, key);
+        if (hit) return {bytes: hit, applied: pending};
         try {
-          const out = await pdfApi.rewrite(bytes, cloneSafe(pending) || [], {strictFit: true});
+          const out = await pdfApi.rewrite(clean.bytes, cloneSafe(pending) || [], {strictFit: true});
           ensureBuildLive(startEpoch, signal);
-          return {bytes: out instanceof Uint8Array ? out : new Uint8Array(out || 0), applied: pending};
+          const rewritten = out instanceof Uint8Array ? out : new Uint8Array(out || 0);
+          inlineCache = {epoch: startEpoch, key, bytes: rewritten};
+          return {bytes: rewritten, applied: pending};
         } catch (err) {
           const overflows = err && err.code === 'edit_overflow' && err.details && err.details.overflows;
           if (!Array.isArray(overflows)) throw err;
@@ -1233,7 +1245,7 @@
           pending = pending.filter(e => !moved.includes(e));
         }
       }
-      return {bytes, applied: []};
+      return {bytes: clean.bytes, applied: []};
     }
 
     async function reflowParagraphs(paraApi, bytes, name, edits, signal, preview) {
@@ -1253,7 +1265,7 @@
     async function rewriteMixedEdits(pdfApi, paraApi, clean, boothEdits, startEpoch, signal, preview) {
       const paragraphs = boothEdits.filter(e => e.source === 'paragraph').map(paragraphFromBooth);
       const inline = boothEdits.filter(e => e.source !== 'paragraph');
-      const done = await rewriteInlineEdits(pdfApi, clean.bytes, inline, paragraphs, startEpoch, signal);
+      const done = await rewriteInlineEdits(pdfApi, clean, inline, paragraphs, startEpoch, signal);
       if (!paragraphs.length) return {bytes: done.bytes, usedPara: false};
       const edits = paragraphs.map(p => toParaEdit(followInlineEdits(p, done.applied)));
       const out = await reflowParagraphs(paraApi, done.bytes, clean.file.name || 'document.pdf', edits, signal, preview);
@@ -1674,6 +1686,7 @@
       cachedArtifact = null;
       inFlight = null;
       cleanCache = null;
+      inlineCache = null;
       clearPreviewCache();
       activeHash = nextHash;
       activeName = sanitizeName(name);
@@ -1737,6 +1750,7 @@
       cachedArtifact = null;
       inFlight = null;
       cleanCache = null;
+      inlineCache = null;
       clearPreviewCache();
       clearBoothStore();
       emitChange('clear');
@@ -1787,6 +1801,7 @@
       if (blobStore) blobStore.dispose();
       paragraphPdfApi()?.dispose?.();
       cleanCache = null;
+      inlineCache = null;
       clearPreviewCache();
     }
 

@@ -939,8 +939,11 @@ test('a clean inline-only preview is promoted by artifact() without another rewr
   env.boothEdits.add({pageIndex: 0, ...paraEdit});
   await env.adapter.previewArtifact();
   await env.adapter.artifact();
-  assert.equal(engines.rewrites.length, 4, 'a preview that used paragraph reflow is rebuilt');
-  assert.equal(engines.prepares.at(-1).preview, undefined);
+  assert.equal(engines.rewrites.length, 2, 'unchanged inline prefix reuses cached rewrite bytes');
+  assert.equal(engines.prepares.length, 2, 'a preview that used paragraph reflow is rebuilt by artifact()');
+  assert.equal(engines.prepares[0].fileHash, engines.prepares[1].fileHash, 'cached inline bytes keep a stable fileHash for paragraph-pdf caches');
+  assert.equal(engines.prepares[0].preview, true);
+  assert.equal(engines.prepares[1].preview, undefined);
   env.adapter.dispose();
 });
 
