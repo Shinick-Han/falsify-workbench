@@ -6,11 +6,10 @@ import threading
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
 import server
 import layout_agent_service as service
 from layout_agent_jobs import LayoutStepLedger
-from test_layout_agent_jobs import LedgerTests  # included in normal discovery
 
 def request():
     return {'schema': service.REQUEST_SCHEMA, 'consent': True, 'projectId': 'a'*64, 'step': 0,

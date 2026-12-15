@@ -4,7 +4,7 @@ import sys
 import threading
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
 import layout_agent_service as service
 import layout_agent_jobs as jobs
 
