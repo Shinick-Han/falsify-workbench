@@ -26,7 +26,7 @@
     // Hosted execution uses the operator runtime and password sessions; Confluence archives remain
     // separate. HOSTED_AI_SERVICE_TOKEN is a Wrangler secret, never a checked-in var.
     "AI_HOSTING_ENABLED": "true",
-    "AI_RUNTIME_URL": "https://falsify-runtime.shinick.dev/production",
+    "AI_RUNTIME_URL": "https://falsify-oci.bitefoundry.dev",
     "AI_MAX_UPLOAD_BYTES": "33554432",
     "AI_MAX_PROMPT_CHARS": "32000",
     "AI_MAX_CALLS_PER_JOB": "24",
