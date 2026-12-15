@@ -1,4 +1,4 @@
-"""Hosted CLI-broker routing: config, provider-key bypass, backend mapping, grading and prune."""
+"""Hosted CLI-broker routing: config, required socket, backend mapping, grading and prune."""
 
 import os
 import sys
@@ -18,12 +18,12 @@ if str(LOCAL) not in sys.path:
 import blue_service
 import harness
 import red_service
+from hosted_runtime import http_api
 from hosted_runtime import ConfigError, RuntimeConfig, RuntimeService, ServiceError
 from hosted_runtime.grade_service import grade_findings
-from hosted_runtime.service import _PROVIDER_KEY_ENV
 
 TOKEN = 'test-service-token-0123456789'
-MODELS = ('claude-sonnet-5-5', 'gpt-6.3-astra', 'gemini-4-neon-high', 'claude-haiku-5-5')
+MODELS = ('claude-sonnet-5-5', 'gpt-6.3-astra', 'gemini-4-neon', 'claude-haiku-5-5')
 HOSTED_ENV = {'HOSTED_AI_MODELS': ','.join(MODELS)}
 SEGMENTS = [{'id': 's0', 'label': 'page 1', 'text': 'The trial reported 12 events.'}]
 
@@ -96,33 +96,35 @@ class ConfigTests(TempDirTest):
                     self.config(cli_socket=bad)
 
 
-class MissingKeyTests(TempDirTest):
-    def check(self, cli_socket):
-        service = RuntimeService(self.config(cli_socket=cli_socket))
-        self.addCleanup(service.close)
-        with patch.dict(os.environ):
-            for name in _PROVIDER_KEY_ENV.values():
-                os.environ.pop(name, None)
-            return {m: service._missing_provider_key(SimpleNamespace(model=m)) for m in MODELS[:3]}
-
-    def test_cli_socket_needs_no_api_keys(self):
-        self.assertEqual(self.check(self.sock), dict.fromkeys(MODELS[:3], False))
-
-    def test_without_socket_api_models_still_need_keys(self):
-        missing = self.check(None)
-        self.assertTrue(missing['claude-sonnet-5-5'])
-        self.assertTrue(missing['gpt-6.3-astra'])
-        self.assertFalse(missing['gemini-4-neon-high'])
-
-    def test_engine_kwargs_prefer_cli_socket(self):
-        service = RuntimeService(self.config(cli_socket=self.sock, agy_socket=str(self.dir / 'agy.sock')))
+class SocketRequiredTests(TempDirTest):
+    def test_engine_kwargs_use_cli_socket(self):
+        service = RuntimeService(self.config(cli_socket=self.sock))
         self.addCleanup(service.close)
         for role in ('blue', 'red'):
-            request = SimpleNamespace(role=role, model='gemini-4-neon-high')
+            request = SimpleNamespace(role=role, model='gemini-4-neon')
             self.assertEqual(service._socket_kwargs(request), {'cli_socket': self.sock})
         service.backend_factory = object()
-        self.assertEqual(service._socket_kwargs(SimpleNamespace(role='blue', model='gemini-4-neon-high')),
-                         {'agy_socket': str(self.dir / 'agy.sock')})
+        self.assertEqual(service._socket_kwargs(SimpleNamespace(role='blue', model='gemini-4-neon')), {})
+
+    @patch.dict(os.environ, HOSTED_ENV)
+    def test_hosted_backend_without_socket_or_factory_is_refused(self):
+        for model in MODELS[:3]:
+            with self.subTest(model=model):
+                with self.assertRaisesRegex(ValueError, '^HOSTED_AI_CLI_SOCKET is required$'):
+                    harness.backend({'harness': hosted_harness('blue', model)}, 'blue', 3, MagicMock())
+        claude = MagicMock(return_value='claude-backend')
+        local = dict(hosted_harness('blue', 'claude-opus-5-5'), adapter={'type': 'claude', 'model': 'claude-opus-5-5'})
+        self.assertEqual(harness.backend({'harness': local}, 'blue', 3, MagicMock(), claude), 'claude-backend')
+
+    def test_http_main_requires_cli_socket(self):
+        env = {'HOSTED_AI_STATE_DIR': str(self.dir / 'state'), 'HOSTED_AI_SERVICE_TOKEN': TOKEN}
+        with patch.dict(os.environ, env), patch.object(http_api, 'serve') as serve, \
+                patch('builtins.print') as printed:
+            self.assertEqual(http_api.main([]), 2)
+            serve.assert_not_called()
+            printed.assert_called_once_with('configuration error: HOSTED_AI_CLI_SOCKET is required')
+            self.assertEqual(http_api.main(['--cli-socket', self.sock]), 0)
+        self.assertEqual(serve.call_args.args[0].cli_socket, self.sock)
 
 
 @patch.dict(os.environ, HOSTED_ENV)
@@ -144,7 +146,7 @@ class HarnessRoutingTests(TempDirTest):
 
     def test_maps_hosted_providers_to_cli(self):
         for model, provider in (('claude-sonnet-5-5', 'claude-cli'), ('gpt-6.3-astra', 'codex-cli'),
-                                ('gemini-4-neon-high', 'agy-cli')):
+                                ('gemini-4-neon', 'agy-cli')):
             with self.subTest(model=model):
                 kwargs = self.route(model)
                 self.assertEqual(kwargs['provider'], provider)
@@ -155,10 +157,10 @@ class HarnessRoutingTests(TempDirTest):
                 self.assertEqual(kwargs['max_calls'], 3)
 
     def test_agy_guard_still_applies(self):
-        for role, effort in (('red', 'high'), ('blue', 'medium')):
+        for role, effort in (('red', 'high'), ('blue', 'max')):
             with self.subTest(role=role, effort=effort):
-                with self.assertRaisesRegex(ValueError, 'high effort'):
-                    harness.backend({'harness': hosted_harness(role, 'gemini-4-neon-high', effort)}, role, 3,
+                with self.assertRaisesRegex(ValueError, 'low..xhigh effort'):
+                    harness.backend({'harness': hosted_harness(role, 'gemini-4-neon', effort)}, role, 3,
                                     MagicMock(), cli_socket=self.sock)
 
 
@@ -175,7 +177,7 @@ class ServiceForwardingTests(TempDirTest):
         return created[0]
 
     def test_blue_forwards_socket_and_cancel(self):
-        kwargs = self.run_hosted(blue_service, 'blue', 'gemini-4-neon-high')
+        kwargs = self.run_hosted(blue_service, 'blue', 'gemini-4-neon')
         self.assertEqual(kwargs['provider'], 'agy-cli')
 
     def test_red_forwards_socket_and_cancel(self):
@@ -202,13 +204,10 @@ class GradeRoutingTests(TempDirTest):
 
     def grade(self, cli_socket=None, env=None):
         module, created = broker_module({'status': 'error', 'error_code': 'provider_error'})
-        anthropic = MagicMock()
-        with patch.dict(sys.modules, {'cli_broker': module}), patch('anthropic_backend.AnthropicBackend', anthropic), \
-                patch.dict(os.environ, env or {}):
+        with patch.dict(sys.modules, {'cli_broker': module}), patch.dict(os.environ, env or {}):
             with self.assertRaises(ServiceError) as caught:
                 grade_findings(self.KEY, self.FINDINGS, cli_socket=cli_socket)
         self.assertEqual(caught.exception.code, 'ai_unavailable')
-        anthropic.assert_not_called()
         self.assertEqual(len(created), 1)
         kwargs = created[0]
         self.assertEqual((kwargs['provider'], kwargs['model'], kwargs['effort']),
@@ -221,6 +220,17 @@ class GradeRoutingTests(TempDirTest):
     def test_env_socket_without_api_fallback(self):
         kwargs = self.grade(env={'HOSTED_AI_CLI_SOCKET': self.sock})
         self.assertEqual(kwargs['socket_path'], self.sock)
+
+    def test_without_socket_is_unavailable_and_empty_findings_still_short_circuit(self):
+        module, created = broker_module({'status': 'ok'})
+        with patch.dict(sys.modules, {'cli_broker': module}), patch.dict(os.environ):
+            os.environ.pop('HOSTED_AI_CLI_SOCKET', None)
+            with self.assertRaises(ServiceError) as caught:
+                grade_findings(self.KEY, self.FINDINGS)
+            empty = grade_findings(self.KEY, [])
+        self.assertEqual((caught.exception.code, caught.exception.status), ('ai_unavailable', 503))
+        self.assertEqual(created, [])
+        self.assertEqual(empty['items'][0]['verdict'], 'missed')
 
 
 class PruneTests(TempDirTest):
@@ -248,7 +258,7 @@ class RealBrokerSeamTests(TempDirTest):
         for model, effort, role, expected in (
             ('claude-sonnet-5-5', 'xhigh', 'blue', 'claude-cli'),
             ('gpt-6.3-astra', 'max', 'red', 'codex-cli'),
-            ('gemini-4-neon-high', 'high', 'blue', 'agy-cli'),
+            ('gemini-4-neon', 'xhigh', 'blue', 'agy-cli'),
         ):
             with self.subTest(model=model), patch.dict(os.environ, {'HOSTED_AI_MODELS': model}):
                 data = review_data(role, model, effort=effort) if 'effort' in review_data.__code__.co_varnames else review_data(role, model)

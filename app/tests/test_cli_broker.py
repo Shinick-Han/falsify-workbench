@@ -54,18 +54,19 @@ class CliBrokerBackendTests(unittest.TestCase):
                        {'max_prompt_chars': 0}, {'max_prompt_chars': 2000001}, {'max_tokens': 128001},
                        {'max_images': 101}, {'model': 'gpt-6.1-sol'}, {'model': '-x'}, {'effort': 'ultra'},
                        {'provider': 'codex-cli', 'model': 'claude-opus-5-5'},
-                       {'provider': 'agy-cli', 'model': 'gemini-4-neon-high', 'effort': 'low'},
+                       {'provider': 'agy-cli', 'model': 'gemini-4-neon', 'effort': 'max'},
+                       {'provider': 'agy-cli', 'model': 'gemini-4-neon-high', 'effort': 'high'},
                        {'provider': 'agy-cli', 'model': 'claude-opus-5-5'}):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(ValueError):
                     broker_backend(**kwargs)
         for provider, model, effort in (('codex-cli', 'gpt-6.1-sol', 'xhigh'), ('codex-cli', 'o4-mini', 'max'),
-                                        ('agy-cli', 'gemini-4-neon-high', 'high'), ('claude-cli', 'claude-x', 'low')):
+                                        ('agy-cli', 'gemini-4-neon', 'high'), ('claude-cli', 'claude-x', 'low')):
             broker_backend(provider=provider, model=model, effort=effort)
         self.assertEqual(SUPPORTED_PROVIDERS, frozenset({'claude-cli', 'codex-cli', 'agy-cli'}))
 
     def test_agy_infer_visual_fails_closed_without_socket(self):
-        backend = broker_backend(provider='agy-cli', model='gemini-4-neon-high')
+        backend = broker_backend(provider='agy-cli', model='gemini-4-neon')
         with patch.object(cli_broker, 'infer_over_cli_socket') as sender:
             result = backend.infer_visual('p', SCHEMA, [PNG])
         sender.assert_not_called()
@@ -157,7 +158,7 @@ class ServerValidationTests(unittest.TestCase):
         parsed = self.validate()
         self.assertEqual((parsed['timeout_seconds'], parsed['max_tokens'], parsed['images']), (300.0, 32000, None))
         self.assertEqual(self.validate(provider='codex-cli', model='gpt-6.1-sol', effort='xhigh')['provider'], 'codex-cli')
-        self.assertEqual(self.validate(provider='agy-cli', model='gemini-4-neon-high')['provider'], 'agy-cli')
+        self.assertEqual(self.validate(provider='agy-cli', model='gemini-4-neon')['provider'], 'agy-cli')
         image = base64.b64encode(PNG).decode('ascii')
         self.assertEqual(self.validate(images=[image] * 8)['images'], [PNG] * 8)
         self.assertEqual(CliBrokerServer._validate_request(self.server, {'protocol': PROTOCOL, 'op': 'ping'}), {'op': 'ping'})
@@ -165,8 +166,9 @@ class ServerValidationTests(unittest.TestCase):
     def test_rejects_disallowed_requests(self):
         image = base64.b64encode(PNG).decode('ascii')
         bad = [{'provider': 'openai'}, {'provider': 'codex-cli'}, {'model': 'gpt-6.1-sol'},
-               {'provider': 'agy-cli', 'model': 'gemini-4-neon-high', 'images': [image]},
-               {'provider': 'agy-cli', 'model': 'gemini-4-neon-high', 'effort': 'max'},
+               {'provider': 'agy-cli', 'model': 'gemini-4-neon', 'images': [image]},
+               {'provider': 'agy-cli', 'model': 'gemini-4-neon', 'effort': 'max'},
+               {'provider': 'agy-cli', 'model': 'gemini-4-neon-high'},
                {'effort': 'ultra'}, {'executable': '/bin/sh'}, {'env': {'HOME': '/'}}, {'cwd': '/'},
                {'argv': ['--tools', 'Bash']}, {'settings': {}}, {'images': []}, {'images': [image] * 9},
                {'images': ['@@@']}, {'images': [base64.b64encode(b'GIF89a').decode()]},
@@ -242,7 +244,7 @@ class LiveSocketTests(unittest.TestCase):
     def test_round_trip_all_providers(self):
         cases = [('claude-cli', 'claude-opus-5-5', 'max', None), ('claude-cli', 'claude-opus-5-5', 'high', [PNG] * 8),
                  ('codex-cli', 'gpt-6.1-sol', 'xhigh', None), ('codex-cli', 'gpt-6.1-sol', 'high', [PNG]),
-                 ('agy-cli', 'gemini-4-neon-high', 'high', None)]
+                 ('agy-cli', 'gemini-4-neon', 'high', None)]
         for provider, model, effort, images in cases:
             with self.subTest(provider=provider, images=bool(images)):
                 backend = CliBrokerBackend(provider=provider, socket_path=self.sock_path, model=model, effort=effort)
@@ -450,7 +452,6 @@ class IsolatedBackendTests(unittest.TestCase):
             return {'returncode': 0, 'stdout': '\n'.join(json.dumps(e) for e in events), 'stderr': ''}
 
         backend = AgyBackend(transport=transport, executable=['agy'], allow_extended_effort=True, **self.iso)
-        self.assertIsNone(backend.socket_path)
         result = backend.infer('p', {**SCHEMA, 'description': 'x' * 40000})
         self.assertEqual(result['status'], 'ok', result)
         command = seen['command']
@@ -487,6 +488,14 @@ class IsolatedBackendTests(unittest.TestCase):
             AgyBackend(model='gemini-4-neon', effort='max', transport=transport, executable=['agy'], **self.iso)
         self.assertTrue(cli_broker.allowed_model_effort('agy-cli', 'gemini-4-neon', 'low'))
         self.assertFalse(cli_broker.allowed_model_effort('agy-cli', 'gemini-4-neon', 'max'))
+
+    def test_default_factory_builds_isolated_agy_backend(self):
+        backend = cli_broker.default_backend_factory(
+            provider='agy-cli', model='gemini-4-neon', effort='xhigh', timeout_seconds=30, max_prompt_chars=1000,
+            max_tokens=2048, cancelled=None, tmp_root=self.tmp_root, source_home=self.home)
+        self.assertIsInstance(backend, AgyBackend)
+        self.assertEqual((backend.model, backend.effort, backend.isolate_home, backend.max_calls),
+                         ('gemini-4-neon', 'xhigh', True, 1))
 
 
 if __name__ == '__main__':

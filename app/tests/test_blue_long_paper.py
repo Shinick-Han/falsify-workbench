@@ -1,7 +1,6 @@
 """Offline regression tests for long hosted BLUE papers with structured evidence (e.g. math/0106063)."""
 import hashlib
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -15,7 +14,6 @@ import pymupdf
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'app' / 'local'))
 
-import anthropic_backend
 import blue_service as blue
 import review_limits
 from hosted_runtime.config import RuntimeConfig
@@ -325,9 +323,7 @@ class LongPaperHostedBlueTests(unittest.TestCase):
 
         prompts = []
 
-        def fake_transport(request, timeout):
-            body = request['body']
-            prompt = body['messages'][0]['content'][-1]['text']
+        def fake_broker(socket_path, *, provider, model, effort, prompt, schema, **_):
             prompts.append(prompt)
             findings = []
             if 'LAST_PAGE_CLAIM Alpha equals 99 here.' in prompt:
@@ -345,16 +341,9 @@ class LongPaperHostedBlueTests(unittest.TestCase):
                                   'quote': 'LAST_PAGE_CLAIM Alpha equals 99 here.',
                                   'relation': 'contradicts Table 1'}],
                 })
-            return {
-                'status': 200,
-                'headers': {'request-id': f'req-e2e-{len(prompts)}'},
-                'body': json.dumps({
-                    'model': body['model'],
-                    'stop_reason': 'end_turn',
-                    'content': [{'type': 'text', 'text': json.dumps({'status': 'ok', 'findings': findings})}],
-                    'usage': {'input_tokens': 50, 'output_tokens': 15},
-                }).encode('utf-8'),
-            }
+            return {'status': 'ok', 'provider': provider, 'model': model, 'effort': effort,
+                    'response': {'status': 'ok', 'findings': findings}, 'observed_models': [model],
+                    'usage': {'input_tokens': 50, 'output_tokens': 15}}
 
         with tempfile.TemporaryDirectory(prefix='falsify-long-paper-') as tmp:
             config = RuntimeConfig(
@@ -365,10 +354,9 @@ class LongPaperHostedBlueTests(unittest.TestCase):
                 max_calls=8,
                 max_concurrency=1,
                 bind_port=0,
+                cli_socket=str(Path(tmp) / 'cli.sock'),
             )
-            with patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'test-key', 'ANTHROPIC_WORKSPACE_ID': 'ws-long'}), \
-                    patch.object(anthropic_backend, '_http_transport', fake_transport), \
-                    RuntimeService(config) as service:
+            with patch('cli_broker.infer_over_cli_socket', fake_broker), RuntimeService(config) as service:
                 upload, _ = service.create_upload('opr:booth', 'long.pdf', 'application/pdf', raw_pdf)
                 job, _ = service.submit_job({
                     'jobId': 'job-long-blue-1',

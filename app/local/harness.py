@@ -177,18 +177,11 @@ def record(value):
 def _select_factory(provider, default_factory, claude_factory, hosted_factory, openai_factory, agy_factory):
     if provider == 'codex':
         return default_factory
-    if provider == 'agy-cli':
-        if agy_factory is None:
-            from agy_backend import AgyBackend as agy_factory
-        return agy_factory
-    if provider == 'anthropic-api':
-        if hosted_factory is None:
-            from anthropic_backend import AnthropicBackend as hosted_factory
-        return hosted_factory
-    if provider == 'openai-api':
-        if openai_factory is None:
-            from openai_backend import OpenAIBackend as openai_factory
-        return openai_factory
+    if provider in CLI_BROKER_PROVIDERS:
+        factory = {'agy-cli': agy_factory, 'anthropic-api': hosted_factory, 'openai-api': openai_factory}[provider]
+        if factory is None:
+            raise ValueError('HOSTED_AI_CLI_SOCKET is required')
+        return factory
     if claude_factory is None:
         from cli_backend import ClaudeBackend as claude_factory
     return claude_factory
@@ -211,9 +204,7 @@ def backend(data, role, required, default_factory, claude_factory=None, limits=N
         if selected['provider'] == 'agy-cli':
             from hosted_runtime.config import valid_agy_effort
             if role != 'blue' or not valid_agy_effort(selected['model'], selected['effort']):
-                msg = ('Local Gemini BLUE requires low..xhigh effort'
-                       if selected['model'] == 'gemini-4-neon' else 'Local Gemini BLUE requires high effort')
-                raise ValueError(msg)
+                raise ValueError('Local Gemini BLUE requires low..xhigh effort')
         if cli_socket is not None and value.get('adapter', {}).get('type') == 'hosted':
             return _cli_broker_backend(selected['provider'], cli_socket, limits, selected)
         factory = _select_factory(

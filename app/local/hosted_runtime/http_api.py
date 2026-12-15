@@ -302,10 +302,8 @@ def main(argv=None):
     parser.add_argument('--bind', default=None, help='bind host (default HOSTED_AI_BIND)')
     parser.add_argument('--port', type=int, default=None, help='bind port (default HOSTED_AI_PORT)')
     parser.add_argument('--state-dir', default=None, help='state directory override')
-    parser.add_argument('--agy-socket', default=None,
-                        help='optional local AGY broker Unix socket path (default HOSTED_AI_AGY_SOCKET)')
     parser.add_argument('--cli-socket', default=None,
-                        help='optional local CLI broker Unix socket path (default HOSTED_AI_CLI_SOCKET)')
+                        help='local CLI broker Unix socket path (default HOSTED_AI_CLI_SOCKET)')
     args = parser.parse_args(argv)
     try:
         config = RuntimeConfig.from_env()
@@ -313,10 +311,13 @@ def main(argv=None):
         print('configuration error: %s' % error)
         return 2
     overrides = {'bind_host': args.bind, 'bind_port': args.port, 'state_dir': args.state_dir,
-                 'agy_socket': args.agy_socket, 'cli_socket': args.cli_socket}
+                 'cli_socket': args.cli_socket}
     changes = {key: value for key, value in overrides.items() if value is not None}
     if changes:
         config = dataclasses.replace(config, **changes)
+    if config.cli_socket is None:
+        print('configuration error: HOSTED_AI_CLI_SOCKET is required')
+        return 2
     print('hosted runtime listening on %s:%d' % (config.bind_host, config.bind_port))
     serve(config)
     return 0

@@ -35,14 +35,12 @@ RULES = """당신은 논문 결함 찾기 과제의 채점자입니다. 공식 �
 
 def _default_backend(cli_socket=None):
     sock = cli_socket or os.environ.get('HOSTED_AI_CLI_SOCKET') or None
-    if sock:
-        from cli_broker import CliBrokerBackend
-        return CliBrokerBackend(provider='claude-cli', model=GRADE_MODEL,
-                                effort=GRADE_EFFORT, timeout_seconds=GRADE_TIMEOUT_SECONDS,
-                                max_prompt_chars=400000, socket_path=sock)
-    from anthropic_backend import AnthropicBackend
-    return AnthropicBackend(model=GRADE_MODEL, effort=GRADE_EFFORT,
-                            timeout_seconds=GRADE_TIMEOUT_SECONDS)
+    if not sock:
+        raise ServiceError('ai_unavailable', 503)
+    from cli_broker import CliBrokerBackend
+    return CliBrokerBackend(provider='claude-cli', model=GRADE_MODEL,
+                            effort=GRADE_EFFORT, timeout_seconds=GRADE_TIMEOUT_SECONDS,
+                            max_prompt_chars=400000, socket_path=sock)
 
 
 def _pick(item, fields):

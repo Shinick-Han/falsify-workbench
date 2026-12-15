@@ -268,7 +268,7 @@ def _cli_hygiene():
 
 def _openai_schema_helpers():
     _local_dir()
-    from openai_backend import wire_schema, _drop_optional_nulls
+    from schema_wire import wire_schema, _drop_optional_nulls
     return wire_schema, _drop_optional_nulls
 
 

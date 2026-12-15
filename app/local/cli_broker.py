@@ -7,7 +7,7 @@ Pinned contract ``falsify.cli-broker.v1`` consumed by the hosted runtime:
   HOME holding only the provider's OAuth file; see ``cli_hygiene``)
 - a strict server-side model/effort allowlist; client-supplied executable, argv, cwd, env
   or settings are rejected
-- bounded length-prefixed JSON framing and socket permissions reused from ``agy_broker``
+- bounded length-prefixed JSON framing and socket permissions from ``broker_io``
 - cancellation on client disconnect and periodic sweeping of orphaned call directories
 
 Launch from ``app/local`` (or with ``PYTHONPATH=app/local``)::
@@ -39,9 +39,8 @@ from agy_backend import (
     _prepare_schema,
     _validate_json_object,
     resolve_cli_model,
-    validate_socket_path,
 )
-from agy_broker import (
+from broker_io import (
     BrokerConfigError,
     CONNECT_TIMEOUT_SECONDS,
     IO_TIMEOUT_SECONDS,
@@ -59,6 +58,7 @@ from agy_broker import (
     _read_frame,
     _resolve_group_gid,
     _send_all,
+    validate_socket_path,
 )
 import cli_hygiene
 from experiments.selfplay_codex import EXTENDED_EFFORTS, MODEL_PATTERN, PNG_MAGIC
@@ -248,7 +248,7 @@ def default_backend_factory(*, provider, model, effort, timeout_seconds, max_pro
     if provider == 'codex-cli':
         from experiments.selfplay_codex import CodexBackend
         return CodexBackend(**common)
-    return AgyBackend(socket_path=None, **common)
+    return AgyBackend(**common)
 
 
 def _check_number(value, low, high):

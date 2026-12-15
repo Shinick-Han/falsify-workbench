@@ -101,7 +101,6 @@ FAILURE_MESSAGES = {
 }
 RETRYABLE_FAILURES = frozenset({'rate_limited', 'timeout', 'provider_error', 'overloaded', 'provider_unavailable'})
 RETRYABLE_ERRORS = frozenset({'ai_unavailable', 'runtime_busy'})
-_PROVIDER_KEY_ENV = {'anthropic': 'ANTHROPIC_API_KEY', 'openai': 'OPENAI_API_KEY'}
 
 
 class ServiceError(Exception):
@@ -225,14 +224,6 @@ def _harness_identity(model):
     if provider == 'openai':
         return 'hosted-openai', 'Hosted OpenAI'
     return 'hosted-anthropic', 'Hosted Anthropic'
-
-
-def _provider_key_configured(provider):
-    name = _PROVIDER_KEY_ENV.get(provider)
-    if name is None:
-        return False
-    value = os.environ.get(name, '')
-    return isinstance(value, str) and bool(value.strip())
 
 
 def _job_provider(model):
@@ -816,9 +807,6 @@ class RuntimeService:
         return upload, raw
 
     def _execute_review(self, request, upload, raw):
-        if self._missing_provider_key(request):
-            self._fail(request, 'provider_not_configured')
-            return
         extraction = extract_pdf(raw)
         self.store.add_artifact(request.owner_id, request.job_id, 'extracted.json',
                                 'application/json',
@@ -986,13 +974,6 @@ class RuntimeService:
         if not ok:
             self._finish_cancelled(request)
 
-    def _missing_provider_key(self, request):
-        """Real engines only. Injected runners stay offline and do not read provider keys."""
-        if self.review_runner is not None or self.config.cli_socket is not None:
-            return False
-        provider = provider_for_model(request.model)
-        return provider != 'agy-cli' and not _provider_key_configured(provider)
-
     def _run_engine(self, data, request, *, sensor_advisory=None, visual_images=None, visual_labels=()):
         progress = self._progress_callback(request)
         if self.review_runner is not None:
@@ -1015,9 +996,6 @@ class RuntimeService:
     def _socket_kwargs(self, request):
         if self.config.cli_socket is not None and self.backend_factory is None:
             return {'cli_socket': self.config.cli_socket}
-        if (request.role == 'blue' and self.config.agy_socket is not None
-                and provider_for_model(request.model) == 'agy-cli'):
-            return {'agy_socket': self.config.agy_socket}
         return {}
 
     def _progress_callback(self, request):
