@@ -529,10 +529,10 @@
         // Closed deployments keep the auth mode they started with; open-access AI runs unsigned.
         aiRequest: (path, opts) => callAi(team, aiBase, aiAuth, path, opts),
         getPdfBytes: hash => bytesByHash.get(hash),
-        gradeWithPublishedKey: (fileHash, findings) => {
+        gradeWithPublishedKey: (fileHash, findings, opts) => {
           if (st.destroyed || st.runner !== runner || !teamDetailAllowed())
             return Promise.reject(Object.assign(new Error('auth'), { status: 401, code: 'auth_required' }));
-          return team.gradeWithPublishedKey(fileHash, findings);
+          return team.gradeWithPublishedKey(fileHash, findings, opts);
         },
         caps: st.caps, apiBase: aiBase, authMode, aiAuth,
         getConnectionGen: () => team.connectionGeneration(),
@@ -598,7 +598,7 @@
       const label = RUN_STATES[run.state] || run.state;
       if (run.state === 'failed' && run.error === 'upload_expired') return label + ' · PDF 재선택 필요';
       if (run.state === 'failed' && run.error === 'poll_failed') return label + ' · 상태 조회 재시도';
-      if (run.state === 'completed' && run.gradeState === 'none' && run.gradeError === 'result_expired') return label + ' · 보관 만료';
+      if (run.state === 'completed' && run.gradeError === 'result_expired') return label + ' · 보관 만료';
       if (run.gradeState === 'error') return label + ' · 채점 실패';
       return run.gradeState === 'graded' ? label + ' · 채점됨' : label;
     }
@@ -636,7 +636,8 @@
     function runRows(run) {
       const m = run.metrics;
       const allowed = teamDetailAllowed();
-      const regrade = allowed && run.gradeState === 'error' && button('재채점', () => { if (teamDetailAllowed()) st.runner?.retryGrade(run.runKey); });
+      const regrade = allowed && run.gradeState === 'error' && run.gradeError !== 'result_expired'
+        && button('재채점', () => { if (teamDetailAllowed()) st.runner?.retryGrade(run.runKey); });
       const modelLabel = run.effort ? run.model + ' (' + run.effort + ')' : run.model;
       const values = [run.seq, run.paperLabel, modelLabel, run.promptLabel, optionFlags(run), run.repeatIndex, stateLabel(run), pct(m?.weightedRecall), pct(m?.effectivePrecision), num(m?.U_count), secs(run.durationSec)];
       const detail = allowed && st.runner?.getRunFindings(run.runKey);

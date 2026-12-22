@@ -936,6 +936,18 @@ test('restored count and unknown count both load on demand, expand, then toggle 
   assert.equal(t.grades.length, 0);
 });
 
+test('restored regrade passes the hosted job ID and reports expired grading results', async () => {
+  const t = await restoredView(() => detailJob());
+  t.team.gradeWithPublishedKey = async (...args) => {
+    t.grades.push(args);
+    throw { status: 404, code: 'job_not_found' };
+  };
+  t.button('재채점').click();
+  await until(() => t.rows.textContent.includes('완료 · 보관 만료'), 'expired grade');
+  assert.deepEqual(t.grades[0][2], { jobId: 'job0' });
+  assert.equal(t.button('재채점'), undefined);
+});
+
 test('expired detail and all-expired CSV immediately remove retry and show the expiry label', async () => {
   for (const label of ['결과 (1)', '지적 CSV (15열)']) {
     const t = await restoredView(() => expiredJob);
