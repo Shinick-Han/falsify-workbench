@@ -1349,8 +1349,8 @@ def _review_coverage(result, requested, verify_pass, visual_images, visual_label
     if visual_images:
         coverage['visual'] = {'attached': len(sent), 'pages': sorted({visual_labels[i]['page'] for i in sent}),
                               'kinds': sorted({visual_labels[i]['kind'] for i in sent})}
-        high_dpi = sum(1 for item in visual_labels if item.get('highDpi'))
-        panel_crops = sum(1 for item in visual_labels if item.get('kind') == 'figure_panel')
+        high_dpi = sum(1 for i in sent if visual_labels[i].get('highDpi'))
+        panel_crops = sum(1 for i in sent if visual_labels[i].get('kind') == 'figure_panel')
         if high_dpi:
             coverage['visual']['highDpi'] = high_dpi
         if panel_crops:
