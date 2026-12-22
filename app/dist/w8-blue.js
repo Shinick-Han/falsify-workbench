@@ -546,7 +546,7 @@
     if(!isObj(value)) return {};
     const fields = {};
     for(const key of ['status', 'computed', 'reported', 'note', 'reason']){
-      if(Number.isFinite(value[key])) fields[key] = value[key];
+      if(Number.isFinite(value[key]) || typeof value[key] === 'boolean') fields[key] = value[key];
       else if(typeof value[key] === 'string') fields[key] = cleanStr(value[key]);
     }
     return { codeVerification: fields };

@@ -1323,6 +1323,8 @@ test('hosted code verification retains scalar results and error reasons only', (
   const normalize = codeVerification => W8Blue.normalizeHostedFinding({ codeVerification }, 0, []).codeVerification;
   assert.deepEqual(normalize({ status: 'confirmed', computed: 0, reported: ' 5% ', note: 'ok', private: 'x' }),
     { status: 'confirmed', computed: 0, reported: '5%', note: 'ok' });
+  assert.deepEqual(normalize({ status: 'confirmed', computed: false, reported: true, note: 'Matrix chain valid: False' }),
+    { status: 'confirmed', computed: false, reported: true, note: 'Matrix chain valid: False' });
   assert.deepEqual(normalize({ status: 'error', reason: 'timeout', computed: {} }), { status: 'error', reason: 'timeout' });
   assert.equal(normalize(null), undefined);
 });
