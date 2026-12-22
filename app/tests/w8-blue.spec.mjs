@@ -1100,7 +1100,7 @@ test('re-importing the same external response adds a new run at once, and a long
   h1.host.querySelector('#w8-blue-external-model').dispatchEvent(new Event('input'));
   h1.host.querySelector('#w8-blue-external-answer').value = payload;
   h1.host.querySelector('#w8-blue-external-import').click();
-  await new Promise(r => setTimeout(r, 30));
+  await waitFor(() => h1.handle.runs().length === 1, 'first external import saved');
   assert.equal(h1.handle.runs().length, 1);
   h1.handle.destroy();
 
@@ -1112,7 +1112,7 @@ test('re-importing the same external response adds a new run at once, and a long
   h2.host.querySelector('#w8-blue-external-model').dispatchEvent(new Event('input'));
   h2.host.querySelector('#w8-blue-external-answer').value = payload;
   h2.host.querySelector('#w8-blue-external-import').click();
-  await new Promise(r => setTimeout(r, 30));
+  await waitFor(() => h2.handle.runs().length === 2, 'second external import saved');
 
   assert.equal(h2.host.querySelector('#w8-blue-external-force-new'), null);
   assert.equal(h2.host.querySelector('#w8-blue-external-error').hidden, true);
@@ -1141,7 +1141,7 @@ test('re-importing the same external response adds a new run at once, and a long
   h3.host.querySelector('#w8-blue-tab-external').click();
   h3.host.querySelector('#w8-blue-external-answer').value = payload;
   h3.host.querySelector('#w8-blue-external-import').click();
-  await new Promise(r => setTimeout(r, 60));
+  await waitFor(() => JSON.parse(fullLs.getItem(W8Blue.RUNS_STORE_KEY)).runs.length === 201, '201st external import saved');
 
   const storedAfter = JSON.parse(fullLs.getItem(W8Blue.RUNS_STORE_KEY)).runs;
   assert.equal(storedAfter.length, 201);

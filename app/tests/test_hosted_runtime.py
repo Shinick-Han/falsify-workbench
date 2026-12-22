@@ -1039,8 +1039,10 @@ class HttpTests(BaseRuntimeTest):
         service.submit_job(self.body(upload, owner=owner, job_id=job, role='blue', useEvidence=False))
         self.assertEqual(wait_state(service, owner, job)['state'], 'completed')
         _, port = self._serve(service)
-        payload = dict(jobId=job, fileHash=upload['sha256'], callerOwnerId=owner, answerKey={'defects': []})
-        with patch('hosted_runtime.grade_service.grade_findings', return_value={'items': []}):
+        payload = dict(jobId=job, fileHash=upload['sha256'], callerOwnerId=owner,
+                       answerKey={'cleanControl': True, 'defects': []})
+        with patch('hosted_runtime.grade_service.grade_findings',
+                   return_value={'model': 'test-judge', 'items': [], 'excludedMatches': [], 'cleanControl': True}):
             status, _, data = self._request(port, 'POST', '/internal/v1/grade', body=json.dumps(payload),
                                             content_type='application/json')
         self.assertEqual(status, 200, data)
