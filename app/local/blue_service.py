@@ -1346,6 +1346,7 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
                                      schema, verify_call, max_prompt - (label_chars if single else 0), verify_pass,
                                      refuted_out=refuted, policy=policy, final=final,
                                      cross_family=bool(verifier_selection),
+                                     verified_citations=provider_state['verified_citations'],
                                      requested=(verifier_selection or selection(harness))['model'])
         required = calls
         progress({'completedCalls': calls, 'requiredCalls': required, 'phase': 'finalizing'})

@@ -1,10 +1,11 @@
 """Second grounded BLUE call, limited to the first call's accepted candidates."""
 import copy
+from functools import partial
 import json
-import re
 
 from harness_adapter import AdapterFailure
-from red_service import MIN_NORMALIZED, STRING, _fold_quote, strict_object
+from red_service import STRING, strict_object
+from .refutation_gates import AUTO, REFUTE_KINDS, evaluate_refutation
 
 
 VERIFY = (
@@ -23,8 +24,17 @@ VERIFY = (
     'recompute arithmetic, formula substitutions, inequalities, matrix dimensions and index bounds. '
     'Correct verdictLabel (아님 or 확인필요) and severity (결론이 바뀌는 불일치 or 불일치). '
     "Return every candidate in findings (keep, correct or demote to verdictLabel='확인필요') or "
-    'refutations (only with a concrete reason and a verbatim refuteQuote of at least 24 characters that occurs '
-    "once in the delivered paper text and is not the candidate's own quote or evidence). "
+    'refutations (only with a concrete reason and a verbatim refuteQuote of at least 24 characters, or a numeric table '
+    "cell of at least 8, that occurs once in the delivered paper text and is not the candidate's own quote or evidence). "
+    'Give each refutation a refuteKind, and bindsJson: a JSON object as text, or null. Copy every number in it as a '
+    'string exactly as printed. "reported" is the disputed number in the candidate quote; the other numbers are printed '
+    'in refuteQuote. VALUE_SUPPORT {"op":"sum|difference|ratio|mean","operands":["12","30"],"reported":"42"}. '
+    'DENOMINATOR {"analyzedN":"112","numerator":"12","reported":"10.7%"}. METHOD_ADJUSTMENT {"method":"bonferroni" or '
+    '"sidak","m":"6","rawP":"0.004","reported":"0.024"}, {"method":"holm" or "bh","m":"3","rawPList":[all raw p-values, '
+    'ascending],"targetIndex":0-based position of this comparison}, {"method":"one_sided","statKind":"t|z|r",'
+    '"statValue":"2.10","df1":"28","tail":"right|left"} or {"method":"one_sided","rawP":"0.08","direction":"matching"} '
+    'for a stated two-tailed p in the tested direction; raw p-values, statistics and the numerator may also come from '
+    'the candidate quote. CITATION_RESOLVES, DEFINITION and SCOPE_CONDITION take null. '
 )
 BLIND = ('id', 'segmentId', 'occurrence', 'quote', 'locationLabel', 'findingType', 'evidence', 'rationale')
 
@@ -36,7 +46,8 @@ def _verify_schema(base_schema, min_cap):
     if 'maxItems' in props['findings']:
         props['findings']['maxItems'] = cap
     props['refutations'] = dict(type='array', maxItems=cap, items=strict_object(
-        dict(id=STRING, refuteQuote=STRING, reason=STRING)))
+        dict(id=STRING, refuteKind=dict(type='string', enum=list(REFUTE_KINDS)), refuteQuote=STRING,
+             bindsJson=dict(type=['string', 'null']), reason=STRING)))
     schema['required'].append('refutations')
     schema['additionalProperties'] = False
     return schema
@@ -69,50 +80,6 @@ def _same_anchor(orig, cand):
     return orig['quote'] == cand['quote'] and orig.get('occurrence', 0) == cand.get('occurrence', 0)
 
 
-def _quote_spans(quote, text):
-    """Every distinct source span of quote, exact or differing only by formatting, overlaps included."""
-    spans = {(m.start(), m.start() + len(quote)) for m in re.finditer(f'(?={re.escape(quote)})', text)}
-    needle, _ = _fold_quote(quote)
-    if len(needle) >= MIN_NORMALIZED:
-        folded, offsets = _fold_quote(text)
-        spans |= {(offsets[m.start()], offsets[m.start() + len(needle) - 1] + 1)
-                  for m in re.finditer(f'(?={re.escape(needle)})', folded)}
-    return spans
-
-
-def _find_unique_delivered_anchor(quote, delivered):
-    found = {(sid, *span) for sid, texts in delivered.items() for text in texts for span in _quote_spans(quote, text)}
-    return found.pop() if len(found) == 1 else None
-
-
-def _own_spans(orig, sid, texts):
-    """Spans in this segment that the candidate itself already quotes."""
-    own = [orig['span']] if sid == orig['segmentId'] and orig.get('span') else []
-    quotes = [e['quote'] for e in orig.get('evidence', []) if e['segmentId'] == sid]
-    if sid == orig['segmentId'] and not own:
-        quotes.append(orig['quote'])
-    return own + [span for quote in quotes for text in texts for span in _quote_spans(quote, text)]
-
-
-def _word_tokens(text):
-    return {t for t in re.findall(r'\w+', text.lower()) if len(t) >= 2 or t.isdigit()}
-
-
-def _locate_refute_anchor(ref, orig, delivered):
-    """(segmentId, [start, end]) of a refutation quoted once from delivered text the candidate does not quote itself."""
-    quote = ref['refuteQuote'].strip()
-    if not ref['reason'].strip() or len(_fold_quote(quote)[0]) < MIN_NORMALIZED:
-        return None
-    anchor = _find_unique_delivered_anchor(quote, delivered)
-    if anchor is None:
-        return None
-    sid, start, end = anchor
-    if any(start < b and a < end for a, b in _own_spans(orig, sid, delivered[sid])):
-        return None
-    left, right = _word_tokens(quote), _word_tokens(orig['quote'])
-    return None if len(left & right) >= 0.6 * len(left | right) else (sid, [start, end])
-
-
 def _separate_unknown(reply, allowed, rejected, unresolved):
     """Report items for ids outside the first pass once, as unknown candidates."""
     unknown = {i for i, f in enumerate(reply['findings']) if f['id'] not in allowed}
@@ -124,13 +91,7 @@ def _separate_unknown(reply, allowed, rejected, unresolved):
     return sorted(rejected, key=lambda r: r['index']), [r for r in unresolved if r['index'] not in unknown]
 
 
-def _refutation(ref, orig, delivered):
-    anchor = _locate_refute_anchor(ref, orig, delivered) if ref else None
-    return anchor and dict(status='auto_refuted_candidate', refuteQuote=ref['refuteQuote'].strip(),
-                           refuteSegmentId=anchor[0], refuteSpan=anchor[1], reason=ref['reason'].strip())
-
-
-def _reconcile_verified(accepted, reply, verified, delivered, coverage, refuted_out=None):
+def _reconcile_verified(accepted, reply, verified, evaluate, coverage, refuted_out=None):
     """Keep every first-pass candidate; a grounded refutation is attached as a proposal, never applied."""
     valid, rejected, unresolved = verified
     candidates = {f['id']: f for f in reversed(valid)}
@@ -141,11 +102,12 @@ def _reconcile_verified(accepted, reply, verified, delivered, coverage, refuted_
         cid = orig['id']
         if cid in candidates and _same_anchor(orig, candidates[cid]):
             kept.append(candidates[cid])
-        elif refutation := _refutation(refs.get(cid), orig, delivered):
+        elif refutation := cid in refs and evaluate(refs[cid], orig):
             kept.append(dict(orig, verdictLabel='확인필요', refutation=refutation))
-            if refuted_out is not None:
-                refuted_out.append(dict(orig, refutation=refutation))
-            coverage['refutedCount'] += 1
+            if refutation['status'] == AUTO:
+                coverage['refutedCount'] += 1
+                if refuted_out is not None:
+                    refuted_out.append(dict(orig, refutation=refutation))
         else:
             kept.append(dict(orig, verdictLabel='확인필요'))
             coverage['zeroDropRestored'] += 1
@@ -162,7 +124,8 @@ def _verification_suffix(schema, accepted):
 
 
 def verify_findings(parts, partition, prompt, schema, invoke, room, coverage, *,
-                    segments, policy, final, requested, cross_family, refuted_out=None):
+                    segments, policy, final, requested, cross_family, refuted_out=None, verified_citations=None,
+                    rebuttal_fn=None):
     accepted = parts[0]
     suffix = _verification_suffix(schema, accepted)
     single = prompt is not None
@@ -182,4 +145,8 @@ def verify_findings(parts, partition, prompt, schema, invoke, room, coverage, *,
     if reply['status'] != 'ok':
         return parts
     verified = partition(reply, None if single else delivered)
-    return _reconcile_verified(accepted, reply, verified, delivered, coverage, refuted_out)
+    # Only what this call delivered counts; the first pass may have read more.
+    whole = all(delivered.get(s['id']) == [s['text']] for s in segments)
+    evaluate = partial(evaluate_refutation, delivered=delivered, full_document_delivered=whole,
+                       verified_citations=verified_citations, rebuttal_fn=rebuttal_fn)
+    return _reconcile_verified(accepted, reply, verified, evaluate, coverage, refuted_out)

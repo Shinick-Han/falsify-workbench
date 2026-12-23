@@ -1127,7 +1127,8 @@ class RuntimeService:
                 from .blue_team import run_team_review
                 return run_team_review(data, progress, request.cancelled, available_models=self.config.models,
                                        efforts=self.config.efforts, two_pass=request.two_pass,
-                                       specialist_advisory=specialist_advisory, **kwargs)
+                                       specialist_advisory=specialist_advisory,
+                                       verified_citations=verified_citations, **kwargs)
             if verified_citations and _accepts_verified_citations(module.run_review):
                 kwargs['verified_citations'] = verified_citations
             if request.two_pass:

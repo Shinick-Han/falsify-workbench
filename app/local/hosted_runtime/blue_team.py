@@ -3,12 +3,14 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from functools import partial
+import json
 from threading import Lock
 
 import blue_service as blue
 import harness
 from harness_adapter import AdapterFailure
 from . import grade_service
+from .blue_verifier import _verification_suffix
 from .config import provider_for_model
 from .service import _agy_verifier, _usage
 
@@ -172,7 +174,7 @@ def _parallel(roles, acc, options):
 
 
 def _tail(data, parts, picks, selection, acc, budget, factories, visual, coverage, code_verify, code_verifier,
-          refuted_out=None):
+          refuted_out=None, verified_citations=None):
     limits = blue.review_limits.for_data(data)
     segments, room = data['segments'], limits['blue_max_prompt']
     verify = coverage['verifyPass'] = dict(attempted=False, applied=False, pass1Count=len(parts[0]), pass2Count=0)
@@ -215,10 +217,14 @@ def _tail(data, parts, picks, selection, acc, budget, factories, visual, coverag
     model, effort, cross = select_team_verifier(**selection, majority_family=majority)
     occ = data.get('allowOccurrenceTargeting') is True
     policy, _ = blue._blue_policy(data['harness'], blue.paper_context(data))
-    return blue._adjudicate(parts, segments, occ, limits, None, blue.result_schema(limits, occ),
-                            partial(invoke, model, effort), room, verify, policy=policy,
-                            final=blue._blue_final_instruction(limits), requested=model, cross_family=cross,
-                            refuted_out=refuted_out)
+    schema, final = blue.result_schema(limits, occ), blue._blue_final_instruction(limits)
+    # The whole paper when it fits; otherwise None lets the verifier pick the candidates' neighbourhood.
+    prompt = policy + final + json.dumps({'segments': segments}, ensure_ascii=False)
+    if len(prompt) + len(_verification_suffix(schema, parts[0])) > room:
+        prompt = None
+    return blue._adjudicate(parts, segments, occ, limits, prompt, schema, partial(invoke, model, effort), room, verify,
+                            policy=policy, final=final, requested=model, cross_family=cross, refuted_out=refuted_out,
+                            verified_citations=verified_citations)
 
 
 def _combine(data, results, picks, acc, tail):
@@ -257,7 +263,7 @@ def _combine(data, results, picks, acc, tail):
 
 def run_team_review(data, progress, cancelled, *, available_models, efforts, cli_socket=None, backend_factory=None,
                     sensor_advisory=None, specialist_advisory=None, visual_images=None, visual_labels=(),
-                    two_pass=False, code_verify=False, code_verifier=None):
+                    two_pass=False, code_verify=False, code_verifier=None, verified_citations=None):
     base = harness.selection(data['harness'])
     budget = min(data['maxCalls'], data['harness']['maxCalls'])
     selection = dict(available_models=available_models, efforts=efforts, has_cli_socket=cli_socket is not None,
@@ -272,6 +278,7 @@ def run_team_review(data, progress, cancelled, *, available_models, efforts, cli
         strip = visual_images and provider_for_model(base['model']) not in VISUAL
         result = blue.run_review(data, progress, cancelled, **factories, sensor_advisory=sensor_advisory,
                                  code_verify=code_verify, code_verifier=code_verifier, two_pass=two_pass,
+                                 verified_citations=verified_citations,
                                  **(dict(visual_images=None, visual_labels=()) if strip else visual))
         if strip:
             result['coverage']['visual'] = dict(requested=True, attached=0, skippedReason='provider_text_only')
@@ -284,5 +291,6 @@ def run_team_review(data, progress, cancelled, *, available_models, efforts, cli
     acc = _TeamAccumulator(progress, min(total, budget), cancelled)
     results = _parallel(roles, acc, options)
     tail = partial(_tail, data, picks=picks, selection=selection, acc=acc, budget=budget, factories=factories,
-                   visual=visual, code_verify=code_verify, code_verifier=code_verifier)
+                   visual=visual, code_verify=code_verify, code_verifier=code_verifier,
+                   verified_citations=verified_citations)
     return _combine(data, results, picks, acc, tail)

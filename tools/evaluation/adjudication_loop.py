@@ -1,8 +1,9 @@
 """Weekly stratified adjudication of BLUE findings, kept in a paper-level ledger.
 
 cluster -> sample-weekly -> (a person judges the packet) -> estimate-precision
-and apply-verdicts -> export-key / match-known-traps. combine-precision pools
-several weeks of estimates.
+or estimate-dr, and apply-verdicts -> export-key / match-known-traps.
+combine-precision pools several weeks of estimates. fit-anchors turns earlier
+weeks into the pattern anchors that estimate-dr and the purposive queue use.
 
 Only a person's verdict enters the ledger. Model agreement decides which
 clusters get looked at, never what they are. The packet is blind; strata,
@@ -34,11 +35,17 @@ META_SCHEMA = 'falsify.adjudication-sampling-meta.v1'
 LEDGER_SCHEMA = 'falsify.adjudication-ledger.v1'
 ESTIMATE_SCHEMA = 'falsify.adjudication-precision.v1'
 COMBINED_SCHEMA = 'falsify.adjudication-precision-combined.v1'
+ANCHORS_SCHEMA = 'falsify.adjudication-pattern-anchors.v1'
 KEY_SCHEMA = 'falsify.natural-partial-key.v1'
 STRATA = ('high_consensus', 'contested', 'rank_decider')
+AUTO_STRATUM = 'auto_refuted'  # sampled on its own only once its audit is certified
+ALL_STRATA = (*STRATA, AUTO_STRATUM)
 REAL, SPIN, GOLD, FALSE_POSITIVE = swap.CATEGORY_IDS
 _NOT_DECIDED = frozenset({None, '', swap.ABSTAIN, swap.UNRESOLVED})
 AUTO_REFUTED = 'auto_refuted_candidate'
+_MACHINE_VERDICTS = frozenset({AUTO_REFUTED, 'auto_proven_candidate'})
+ANCHOR_KAPPA = 8.0
+_MIN_PATTERN = 5
 JEFFREYS_DRAWS = 4000
 _Z95 = 1.959964
 
@@ -123,6 +130,8 @@ def _member(run: dict, run_id: str, finding: dict) -> dict:
     claim, defect_type = swap._annotation(finding)
     provenance = finding.get('provenance') or run.get('provenance')
     refutation = finding.get('refutation')
+    refutation = refutation if isinstance(refutation, dict) else None
+    auto_refuted = refutation is not None and refutation.get('status') == AUTO_REFUTED
     return {
         'runId': run_id,
         'originalFindingId': swap._blue_finding_id(finding),
@@ -132,7 +141,9 @@ def _member(run: dict, run_id: str, finding: dict) -> dict:
         'quoteStatus': finding.get('quoteStatus'),
         'isChampion': bool(finding.get('isChampion', run.get('isChampion'))),
         'isChallenger': bool(finding.get('isChallenger', run.get('isChallenger'))),
-        'autoRefuted': isinstance(refutation, dict) and refutation.get('status') == AUTO_REFUTED,
+        'refutation': refutation,
+        'autoRefuted': auto_refuted,
+        'refuteKind': refutation.get('refuteKind') if auto_refuted else None,
         'locationLabel': blue_ensemble._text_field(finding, 'locationLabel'),
         'defectType': defect_type,
         'claim': claim,
@@ -160,7 +171,8 @@ def _refuted_only(run: dict) -> list[dict]:
             continue
         if finding_id:
             seen.add(finding_id)
-        rows.append({**row, 'findingId': finding_id, 'refutation': {'status': AUTO_REFUTED}})
+        rows.append({**row, 'findingId': finding_id,
+                     'refutation': {**(row.get('refutation') or {}), 'status': AUTO_REFUTED}})
     return rows
 
 
@@ -267,6 +279,10 @@ def _cluster_observations(observations: list[dict]) -> list[list[dict]]:
     return groups
 
 
+def _refute_kind(members: list[dict]) -> str | None:
+    return next((member['refuteKind'] for member in members if member['refuteKind']), None)
+
+
 def _build_cluster(paper_hash: str, ranked: list[dict], run_count: int, family_total: int) -> dict:
     members = [item['meta'] for item in ranked]
     lead = ranked[0]
@@ -294,6 +310,7 @@ def _build_cluster(paper_hash: str, ranked: list[dict], run_count: int, family_t
         'provenance': sorted({member['provenance'] for member in members}),
         'codeVerifyConflict': any(_contradicted_by_code(member) for member in members),
         'autoRefuted': any(member['autoRefuted'] for member in members),
+        'refuteKind': _refute_kind(members),
         'members': members,
     }
     if lead['supplement']:
@@ -403,8 +420,8 @@ def _sentinel(row: dict) -> dict:
     return {**row, 'clusterId': _base_id(row)}
 
 
-def _pick_sentinels(sentinels, count: int, seed: str, used_ids, prior_meta) -> tuple[list[dict], bool]:
-    """(sentinels, recycled). A sentinel shown before returns only when the unused ones run out."""
+def _pick_sentinels(sentinels, count: int, seed: str, used_ids, prior_meta) -> tuple[list[dict], set[str]]:
+    """(sentinels, ids of the recycled ones). A sentinel shown before returns only when the unused ones run out."""
     metas = [prior_meta] if isinstance(prior_meta, dict) else prior_meta or []
     used = set(used_ids or ())
     used.update(_base_id(row) for meta in metas for row in meta['items'].values() if row['isSentinel'])
@@ -412,19 +429,44 @@ def _pick_sentinels(sentinels, count: int, seed: str, used_ids, prior_meta) -> t
     spent = [row for row in sentinels if row['clusterId'] in used]
     picked = _pick(fresh, count, seed, 'sentinel')
     recycled = _pick(spent, count - len(picked), seed, 'sentinel')
-    return picked + recycled, bool(recycled)
+    return picked + recycled, {row['clusterId'] for row in recycled}
 
 
-def _meta_row(row: dict, stratum: str, size, drawn) -> dict:
-    is_sentinel = stratum == 'sentinel'
+def _checks(cluster: dict) -> list[dict]:
+    return [member['codeVerification'] for member in cluster.get('members') or []
+            if isinstance(member.get('codeVerification'), dict)]
+
+
+def _pattern_key(cluster: dict) -> str:
+    """Which families alleged it, what the numeric check said, and whether BLUE refuted it."""
+    statuses = {str(check.get('status')) for check in _checks(cluster)}
+    return json.dumps([sorted(cluster.get('families') or []), '+'.join(sorted(statuses)) or 'none',
+                       bool(cluster.get('autoRefuted'))], ensure_ascii=False)
+
+
+def _question_seed(cluster: dict) -> dict:
+    """What the B-layer question is built from."""
+    check = next(iter(_checks(cluster)), None)
+    refutation = next((member['refutation'] for member in cluster.get('members') or [] if member.get('refutation')), None)
+    return {'codeVerification': check, 'refutation': refutation, 'excuseHint': (check or {}).get('excuseHint')}
+
+
+def _meta_row(row: dict, stratum: str, size=None, drawn=None, *, queue='probability', recycled=False) -> dict:
+    is_sentinel = queue == 'sentinel'
     return {
         'paperHash': row['paperHash'],
         'clusterId': row['clusterId'],
         'stratum': stratum,
         'N_h': size,
         'n_h': drawn,
-        'pi': None if is_sentinel else drawn / size,
+        'pi': drawn / size if queue == 'probability' else None,
+        'queue': queue,
+        'patternKey': None if is_sentinel else _pattern_key(row),
+        'autoRefuted': bool(row.get('autoRefuted')),
+        'refuteKind': row.get('refuteKind'),
+        'questionSeed': _question_seed(row),
         'isSentinel': is_sentinel,
+        'recycled': recycled,
         'sentinelExpected': row['sentinelExpected'] if is_sentinel else None,
         **_described(row),
     }
@@ -461,48 +503,197 @@ def _split_prior(clusters, ledger) -> tuple[list[dict], list[tuple[str, str]]]:
     return [row for index, row in enumerate(rest) if index not in matches], sorted(prior + list(matches.values()))
 
 
+def _pools(pending: list[dict], certified: bool) -> dict[str, list[dict]]:
+    """Clusters by stratum. Uncertified auto-refuted clusters stay in 'contested', with its inclusion probability."""
+    pools = {name: [] for name in STRATA}
+    for cluster in pending:
+        own = certified and cluster.get('autoRefuted')
+        pools.setdefault(AUTO_STRATUM if own else _stratum_of(cluster), []).append(cluster)
+    return pools
+
+
+def _floors(pools: dict, budget: int) -> dict[str, int]:
+    """Two units per stratum, the fewest that give a variance."""
+    return {name: min(2, len(rows), budget) for name, rows in pools.items()}
+
+
+def _merge_smallest(pools: dict, budget: int) -> dict[str, str]:
+    """Join the two smallest strata until each can give two units. Uses sizes only, before any draw."""
+    merged = {}
+    while budget and sum(_floors(pools, budget).values()) > budget:
+        small, into = sorted((name for name in pools if pools[name]), key=lambda name: (len(pools[name]), name))[:2]
+        pools[into] = pools[into] + pools[small]
+        pools[small] = []
+        merged = {**{name: into if target == small else target for name, target in merged.items()}, small: into}
+    return merged
+
+
+def _seats(budget: int, sizes: dict, floors: dict, weights: dict) -> dict[str, int]:
+    """The floors, then one seat at a time to the open stratum with the most weight per seat."""
+    seats = dict(floors)
+    for _ in range(budget - sum(seats.values())):
+        unfilled = [name for name in seats if seats[name] < sizes[name] and weights[name] > 0]
+        if not unfilled:
+            break
+        seats[max(unfilled, key=lambda name: weights[name] / (seats[name] + 1))] += 1
+    return seats
+
+
+def _floored_draws(pools: dict, budget: int, quotas, auto_share) -> dict[str, int]:
+    """Draws per stratum; quotas None means in proportion to size. The other strata keep their floors first."""
+    sizes, draws = {name: len(rows) for name, rows in pools.items()}, _floors(pools, budget)
+    weights = sizes if quotas is None else dict(zip(STRATA, quotas))
+    auto = draws.pop(AUTO_STRATUM, 0)
+    if auto:
+        share = sizes[AUTO_STRATUM] / sum(sizes.values()) if auto_share is None else auto_share
+        auto = min(sizes[AUTO_STRATUM], budget - sum(draws.values()), max(auto, round(budget * share)))
+    draws = _seats(budget - auto, sizes, draws, weights)
+    return {name: draws.get(name, auto) for name in pools}
+
+
+def _plan_draws(pools: dict, budget: int, purposive: int, allocation: str, quotas, auto_share) -> tuple[dict, int, dict]:
+    """(draws per stratum, purposive budget, merged strata). A purposive budget shrinks before any floor does."""
+    if allocation not in ('fixed', 'proportional'):
+        raise swap.AdjudicationError('allocation_invalid', 2)
+    if allocation == 'fixed' and AUTO_STRATUM not in pools:
+        purposive = min(purposive, budget)
+        seats = _allocate(budget - purposive, quotas)
+        return {name: min(quota, len(pools[name])) for name, quota in zip(STRATA, seats)}, purposive, {}
+    needed = sum(min(2, len(rows)) for rows in pools.values())
+    purposive = max(0, min(purposive, budget - needed))
+    merged = _merge_smallest(pools, budget - purposive)
+    fixed = quotas if allocation == 'fixed' else None
+    return _floored_draws(pools, budget - purposive, fixed, auto_share), purposive, merged
+
+
+def _pick_purposive(rows: list[dict], count: int, seed: str, pattern_anchors) -> list[dict]:
+    """The least certain patterns, and clusters that decide a ranking or contradict the numeric check."""
+    def score(row):
+        rate = _anchor(pattern_anchors, _pattern_key(row))
+        return rate * (1 - rate) + (_stratum_of(row) == 'rank_decider') + bool(row['codeVerifyConflict'])
+    return sorted(_pick(rows, len(rows), seed, 'purposive'), key=score, reverse=True)[:count]
+
+
+def _unit_ids_hash(pairs) -> str:
+    return hashlib.sha256(json.dumps(sorted(map(list, pairs))).encode('utf-8')).hexdigest()
+
+
 def sample_weekly_batch(clusters, *, ledger=None, budget=20, quotas=(5, 10, 5), seed='',
-                        sentinels=None, sentinel_ratio=0.15, context=None,
-                        used_sentinel_ids=None, prior_meta=None) -> dict:
+                        sentinels=None, sentinel_ratio=0.15, context=None, source_context=None,
+                        used_sentinel_ids=None, prior_meta=None, allocation='fixed', purposive_budget=0,
+                        pattern_anchors=None, refuted_audit_certified=False, auto_refuted_share=None) -> dict:
     """{'packet': blind A/B packet, 'samplingMeta': operator-only sidecar}.
 
     quotas follow STRATA order: high_consensus, contested, rank_decider. The seed
     must change every week; a repeated one repeats the draw. prior_meta takes the
     samplingMeta of earlier weeks, whose sentinels are then used last.
+
+    The probability queue is drawn first, from every cluster without a ledger
+    verdict. purposive_budget seats of the budget then go to the most uncertain
+    clusters left over; their verdicts reach the ledger but no estimate.
+    refuted_audit_certified gives auto-refuted clusters a stratum of their own,
+    auto_refuted_share of the probability queue (by size when None).
+    source_context is keyed by (paperHash, clusterId), 'paperHash:clusterId' or itemId.
     """
     if not isinstance(seed, str) or not seed.strip():
         raise swap.AdjudicationError('seed_required', 2)
     pending, prior_pairs = _split_prior(clusters, ledger)
-    strata: dict[str, list[dict]] = {name: [] for name in STRATA}
-    for cluster in pending:
-        strata[_stratum_of(cluster)].append(cluster)
+    pools = _pools(pending, refuted_audit_certified)
 
     known = list({row['clusterId']: row for row in map(_sentinel, sentinels or [])}.values())
     sentinel_count = min(len(known), budget, round(budget * sentinel_ratio))
     chosen, recycled = _pick_sentinels(known, sentinel_count, seed, used_sentinel_ids, prior_meta)
-    rows = [_meta_row(row, 'sentinel', None, None) for row in chosen]
-    totals = {}
-    for name, quota in zip(STRATA, _allocate(budget - sentinel_count, quotas)):
-        size, drawn = len(strata[name]), min(quota, len(strata[name]))
+    rows = [_meta_row(row, 'sentinel', queue='sentinel', recycled=row['clusterId'] in recycled) for row in chosen]
+    draws, purposive, merged = _plan_draws(pools, budget - sentinel_count, purposive_budget, allocation, quotas,
+                                           auto_refuted_share)
+    totals, left = {}, []
+    for name, drawn in draws.items():
+        size, ranked = len(pools[name]), _pick(pools[name], len(pools[name]), seed, name)
         totals[name] = {'N': size, 'n': drawn}
-        rows.extend(_meta_row(row, name, size, drawn) for row in _pick(strata[name], drawn, seed, name))
+        rows.extend(_meta_row(row, name, size, drawn) for row in ranked[:drawn])
+        left += ranked[drawn:]
+    rows += [_meta_row(row, _stratum_of(row), queue='purposive')
+             for row in _pick_purposive(left, purposive, seed, pattern_anchors)]
 
     # Pass A shows items in the given order, so a grouped order would reveal the strata.
     rows = _pick(rows, len(rows), seed, 'packet-order')
+    items = {_item_id(seed, row): row for row in rows}
+    sources = swap.context_by_item(source_context, {key: (row['paperHash'], row['clusterId']) for key, row in items.items()})
     return {
-        'packet': swap.prepare_packet([_packet_finding(seed, row) for row in rows], context=context, seed=seed),
+        'packet': swap.prepare_packet([_packet_finding(seed, row) for row in rows], context=context,
+                                      source_context=sources, seed=seed),
         'samplingMeta': {
             'schema': META_SCHEMA,
             'seed': seed,
-            'items': {_item_id(seed, row): row for row in rows},
+            'items': items,
             'stratumTotals': totals,
+            'mergedStrata': merged,
+            'purposiveBudget': purposive,
+            'patternTotals': dict(sorted(Counter(map(_pattern_key, pending)).items())),
+            'unitIdsHash': _unit_ids_hash(prior_pairs + [(row['paperHash'], row['clusterId']) for row in pending]),
             'nPopulation': len(prior_pairs) + len(pending),
             'priorExcludedCount': len(prior_pairs),
             'priorExcludedPairs': [list(pair) for pair in prior_pairs],
             'priorExcludedClusterIds': sorted(cluster_id for _paper, cluster_id in prior_pairs),
-            'sentinelPoolRecycled': recycled,
+            'sentinelPoolRecycled': bool(recycled),
         },
     }
+
+
+# --- pattern anchors -------------------------------------------------------
+
+def pattern_rows(verdicts, sampling_meta) -> list[dict]:
+    """The judged regular items of one week, in the form fit_pattern_anchors reads."""
+    decided = _human_verdicts(verdicts)
+    return [{'patternKey': item['patternKey'], 'queue': item['queue'], 'verdict': decided[item_id]['verdict']}
+            for item_id, item in sampling_meta['items'].items() if item_id in decided and item.get('patternKey')]
+
+
+def _level(pattern_key: str) -> str:
+    """How many families alleged it."""
+    return str(len(json.loads(pattern_key)[0]))
+
+
+def _anchor(anchors, pattern_key) -> float:
+    """Expected real share of a pattern: its own, else that of its family count, else the overall one."""
+    if anchors is None:
+        return 0.5
+    if pattern_key in anchors['patterns']:
+        return anchors['patterns'][pattern_key]
+    level = None if pattern_key is None else _level(pattern_key)
+    return anchors['levels'].get(level, anchors['overall'])
+
+
+def _calibration(pairs: list[tuple[float, float]]) -> dict:
+    """Brier score and ten-bin expected calibration error of (predicted share, 0/1 outcome) pairs."""
+    if not pairs:
+        return {'n': 0, 'brier': None, 'ece': None}
+    bins: dict[int, list] = {}
+    for rate, outcome in pairs:
+        bins.setdefault(min(9, int(rate * 10)), []).append(rate - outcome)
+    return {'n': len(pairs), 'brier': sum((rate - outcome) ** 2 for rate, outcome in pairs) / len(pairs),
+            'ece': sum(abs(sum(gaps)) for gaps in bins.values()) / len(pairs)}
+
+
+def fit_pattern_anchors(prior_prob_rows, *, kappa: float = ANCHOR_KAPPA) -> dict:
+    """Real share by pattern from earlier weeks' probability queue, shrunk towards that of its family count.
+
+    m(g) = (s_g + kappa * p_v) / (n_g + kappa); a pattern with fewer than five
+    labels takes p_v. calibration is measured on the rows the anchors were fitted to.
+    """
+    rows = [(row['patternKey'], float(row['verdict'] == REAL)) for row in prior_prob_rows
+            if row.get('queue') == 'probability' and row.get('verdict') in swap.CATEGORY_IDS
+            and row.get('authorType', 'human') == 'human']
+    by_pattern, by_level = {}, {}
+    for key, outcome in rows:
+        by_pattern.setdefault(key, []).append(outcome)
+        by_level.setdefault(_level(key), []).append(outcome)
+    levels = {level: sum(found) / len(found) for level, found in by_level.items()}
+    patterns = {key: (sum(found) + kappa * levels[_level(key)]) / (len(found) + kappa)
+                for key, found in by_pattern.items() if len(found) >= _MIN_PATTERN}
+    anchors = {'schema': ANCHORS_SCHEMA, 'kappa': kappa, 'n': len(rows), 'patterns': patterns, 'levels': levels,
+               'overall': sum(outcome for _key, outcome in rows) / len(rows) if rows else 0.5}
+    return {**anchors, 'calibration': _calibration([(_anchor(anchors, key), outcome) for key, outcome in rows])}
 
 
 # --- verdicts --------------------------------------------------------------
@@ -510,7 +701,7 @@ def sample_weekly_batch(clusters, *, ledger=None, budget=20, quotas=(5, 10, 5), 
 def _human_verdicts(payload) -> dict[str, dict]:
     """Decided rows by itemId, from 'verdict' or a filled-in reconcile 'finalCategory'.
 
-    A model's 'category' or 'preliminary' is never read.
+    A model's 'category' or 'preliminary' is never read, and a row a machine signed is refused.
     """
     if isinstance(payload, dict):
         payload = payload.get('verdicts', payload.get('items'))
@@ -519,6 +710,8 @@ def _human_verdicts(payload) -> dict[str, dict]:
     decided = {}
     for row in payload:
         verdict = row.get('verdict', row.get('finalCategory'))
+        if row.get('authorType', 'human') != 'human' or verdict in _MACHINE_VERDICTS:
+            raise swap.AdjudicationError('non_human_verdict_rejected', 2)
         if verdict in _NOT_DECIDED:
             continue
         if verdict not in swap.CATEGORY_IDS:
@@ -656,63 +849,123 @@ def _nonresponse_bounds(by_stratum: dict, prior: Counter, population: int) -> di
     return bounds
 
 
-def _tally(items: dict, decided: dict) -> tuple[dict[str, Counter], list[bool]]:
-    """(verdict counts by stratum, whether each judged sentinel was answered as expected)."""
-    counts = {name: Counter() for name in STRATA}
-    sentinel_hits = []
-    for item_id in items.keys() & decided.keys():
+def _queue(item: dict) -> str:
+    """Batches from before the purposive queue hold probability draws and sentinels only."""
+    return 'sentinel' if item['isSentinel'] else item.get('queue', 'probability')
+
+
+def _tally(items: dict, decided: dict) -> tuple[dict[str, Counter], list[tuple[dict, str]], list[bool]]:
+    """(probability-queue verdict counts by stratum, its judged rows, whether each sentinel was answered as expected)."""
+    counts, judged, sentinel_hits = {name: Counter() for name in ALL_STRATA}, [], []
+    for item_id in sorted(items.keys() & decided.keys()):
         item, verdict = items[item_id], decided[item_id]['verdict']
         if item['isSentinel']:
             sentinel_hits.append(verdict == item['sentinelExpected'])
-        else:
+        elif _queue(item) == 'probability':
             counts[item['stratum']][verdict] += 1
-    return counts, sentinel_hits
+            judged.append((item, verdict))
+    return counts, judged, sentinel_hits
 
 
-def _unjudged(items: dict, decided: dict, sentinel: bool) -> list[str]:
-    return sorted(item_id for item_id, item in items.items()
-                  if item['isSentinel'] == sentinel and item_id not in decided)
+def _unjudged(items: dict, decided: dict, queue: str) -> list[str]:
+    return sorted(item_id for item_id, item in items.items() if _queue(item) == queue and item_id not in decided)
+
+
+def _response(verdicts, sampling_meta, prior_ledger) -> tuple[dict, Counter, list[tuple[dict, str]]]:
+    """(fields both estimators report, prior verdict counts, judged probability rows)."""
+    decided = _human_verdicts(verdicts)
+    items = sampling_meta['items']
+    counts, judged, sentinel_hits = _tally(items, decided)
+    prior = _prior_counts(prior_ledger, sampling_meta)
+    totals = sampling_meta['stratumTotals']
+    by_stratum = {name: _stratum_estimate(totals.get(name, {'N': 0, 'n': 0}), counts[name]) for name in ALL_STRATA}
+    excluded = sampling_meta.get('priorExcludedCount', 0)
+    population = sampling_meta.get('nPopulation', excluded + sum(row['N'] for row in by_stratum.values()))
+    missing_prior = max(0, excluded - sum(prior.values()))
+    unrepresented = [name for name, row in by_stratum.items() if row['N'] and not row['judged']]
+    unjudged = _unjudged(items, decided, 'probability')
+    purposive = [item_id for item_id, item in items.items() if _queue(item) == 'purposive']
+    # A stratum nobody drew from has no judged row either, so it is among the unrepresented.
+    complete = population > 0 and not (unrepresented or unjudged or missing_prior)
+    return {
+        'schema': ESTIMATE_SCHEMA,
+        'complete': complete,
+        'unbiased': complete,
+        'nTotal': population,
+        'unitIdsHash': sampling_meta.get('unitIdsHash'),
+        'nPrior': sum(prior.values()),
+        'priorExcludedCount': excluded,
+        'missingPriorCount': missing_prior,
+        'nonresponseBounds': _nonresponse_bounds(by_stratum, prior, population),
+        'byStratum': by_stratum,
+        'unrepresentedStrata': unrepresented,
+        'unjudgedItemIds': unjudged,
+        'purposiveJudgedCount': sum(item_id in decided for item_id in purposive),
+        'unjudgedPurposiveItemIds': _unjudged(items, decided, 'purposive'),
+        'unjudgedSentinelItemIds': _unjudged(items, decided, 'sentinel'),
+        'sentinelAccuracy': _ratio(sum(sentinel_hits), len(sentinel_hits)),
+        'sentinelCount': len(sentinel_hits),
+    }, prior, judged
 
 
 def estimate_ht_precision(verdicts, sampling_meta, *, prior_ledger=None) -> dict:
     """Category shares over the population frozen at sampling time, and the ratio real / (real + pure_fp).
 
     The shares are Horvitz-Thompson totals over nPopulation, given only once every
-    drawn item and every excluded ledger entry has a verdict; until then
-    nonresponseBounds is the answer. variance and se belong to the real share
-    (precisionLowerBound). hardPrecision divides two estimated totals, so it is a
-    ratio estimator.
+    item of the probability queue and every excluded ledger entry has a verdict;
+    until then nonresponseBounds is the answer. variance and se belong to the real
+    share (precisionLowerBound). hardPrecision divides two estimated totals, so it
+    is a ratio estimator.
     """
-    decided = _human_verdicts(verdicts)
-    items = sampling_meta['items']
-    counts, sentinel_hits = _tally(items, decided)
-    prior = _prior_counts(prior_ledger, sampling_meta)
-    by_stratum = {name: _stratum_estimate(sampling_meta['stratumTotals'][name], counts[name]) for name in STRATA}
-    excluded = sampling_meta.get('priorExcludedCount', 0)
-    population = sampling_meta.get('nPopulation', excluded + sum(row['N'] for row in by_stratum.values()))
-    missing_prior = max(0, excluded - sum(prior.values()))
-    unrepresented = [name for name, row in by_stratum.items() if row['N'] and not row['judged']]
-    unjudged = _unjudged(items, decided, sentinel=False)
-    # A stratum nobody drew from has no judged row either, so it is among the unrepresented.
-    complete = population > 0 and not (unrepresented or unjudged or missing_prior)
+    report, prior, _judged = _response(verdicts, sampling_meta, prior_ledger)
+    complete, seed = report['complete'], sampling_meta.get('seed', '')
     return {
-        'schema': ESTIMATE_SCHEMA,
+        **report,
         'estimatorKind': 'ht_fixed_denominator' if complete else 'ht_incomplete',
-        'complete': complete,
-        'nTotal': population,
-        'nPrior': sum(prior.values()),
-        'priorExcludedCount': excluded,
-        'missingPriorCount': missing_prior,
         'hardPrecisionKind': 'ht_ratio',
-        **(_full_estimate(by_stratum, prior, population, sampling_meta.get('seed', '')) if complete else _NO_ESTIMATE),
-        'nonresponseBounds': _nonresponse_bounds(by_stratum, prior, population),
-        'byStratum': by_stratum,
-        'unrepresentedStrata': unrepresented,
-        'unjudgedItemIds': unjudged,
-        'unjudgedSentinelItemIds': _unjudged(items, decided, sentinel=True),
-        'sentinelAccuracy': _ratio(sum(sentinel_hits), len(sentinel_hits)),
-        'sentinelCount': len(sentinel_hits),
+        **(_full_estimate(report['byStratum'], prior, report['nTotal'], seed) if complete else _NO_ESTIMATE),
     }
+
+
+def _residual_variance(by_stratum: dict, residuals: dict, population: int) -> float | None:
+    """Stratified without-replacement variance of the mean residual; None when one draw stands for many."""
+    total = 0.0
+    for name, row in by_stratum.items():
+        size, errors = row['N'], residuals[name]
+        if len(errors) == size:
+            continue
+        if len(errors) == 1:
+            return None
+        mean = sum(errors) / len(errors)
+        spread = sum((error - mean) ** 2 for error in errors) / (len(errors) - 1)
+        total += (size / population) ** 2 * (1 - len(errors) / size) * spread / len(errors)
+    return total
+
+
+def estimate_dr_precision(verdicts, sampling_meta, *, prior_ledger=None, pattern_anchors=None) -> dict:
+    """Real share as the anchors' prediction for every unit, corrected by the probability queue's residuals.
+
+    theta = (known real + sum_g N_g m(g) + sum_i (y_i - m(g_i)) / pi_i) / N.
+    pattern_anchors must come from earlier weeks: the design is then unbiased
+    whatever the anchors say, and good anchors lower the variance.
+    """
+    report, prior, judged = _response(verdicts, sampling_meta, prior_ledger)
+    by_stratum, population = report['byStratum'], report['nTotal']
+    predicted = [(_anchor(pattern_anchors, item.get('patternKey')), float(verdict == REAL)) for item, verdict in judged]
+    result = {**report, 'estimatorKind': 'dr_pattern_anchor' if report['complete'] else 'dr_incomplete',
+              'precisionLowerBound': None, 'variance': None, 'se': None, 'anchorCalibration': _calibration(predicted)}
+    if not report['complete']:
+        return result
+    residuals = {name: [] for name in by_stratum}
+    for (item, _verdict), (rate, outcome) in zip(judged, predicted):
+        residuals[item['stratum']].append(outcome - rate)
+    # Metadata from before patterns were recorded is one pattern of unknown kind.
+    patterns = sampling_meta.get('patternTotals') or {None: sum(row['N'] for row in by_stratum.values())}
+    total = prior[REAL] + sum(count * _anchor(pattern_anchors, key) for key, count in patterns.items())
+    total += sum(by_stratum[name]['weight'] * sum(errors) for name, errors in residuals.items() if errors)
+    variance = _residual_variance(by_stratum, residuals, population)
+    return {**result, 'precisionLowerBound': total / population, 'variance': variance,
+            'se': None if variance is None else math.sqrt(variance)}
 
 
 # --- combine-precision -----------------------------------------------------
@@ -735,6 +988,12 @@ def _combined_spread(estimate: float, weights: list[float], variances: list) -> 
             'ci95': [max(0.0, estimate - _Z95 * se), min(1.0, estimate + _Z95 * se)]}
 
 
+def _same_population(weeks: list[dict]) -> bool:
+    """The same units every week; estimates from before unitIdsHash can only compare sizes."""
+    hashes = {week.get('unitIdsHash') for week in weeks} - {None}
+    return len({week.get('nTotal') for week in weeks}) == 1 and len(hashes) <= 1
+
+
 def combine_weekly_estimates(weekly_estimates, *, weights=None, fixed_population=False) -> dict:
     """Fixed-weight mean of the weekly real shares (precisionLowerBound).
 
@@ -743,11 +1002,10 @@ def combine_weekly_estimates(weekly_estimates, *, weights=None, fixed_population
     variances add. Weights taken from the realised sample sizes would break that.
     """
     weeks = list(weekly_estimates)
-    same_size = len({week.get('nTotal') for week in weeks}) == 1
     result = {
         'schema': COMBINED_SCHEMA,
         'weeks': len(weeks),
-        'estimand': 'population_rate' if fixed_population is True and same_size else 'weighted_mean_of_weekly_rates',
+        'estimand': 'population_rate' if fixed_population is True and _same_population(weeks) else 'weighted_mean_of_weekly_rates',
     }
     if not weeks or any(week.get('complete') is not True for week in weeks):
         return {**result, 'complete': False, 'unbiased': False, 'weights': None,
@@ -854,8 +1112,11 @@ def _cmd_sample(args) -> dict:
         [row for path in args.clusters for row in _load_as(path, CLUSTERS_SCHEMA)['clusters']],
         ledger=_load_as(args.ledger, LEDGER_SCHEMA), budget=args.budget, quotas=args.quotas, seed=args.seed,
         sentinels=swap._optional_json(args.sentinels), sentinel_ratio=args.sentinel_ratio,
-        context=swap._optional_json(args.context),
+        context=swap._optional_json(args.context), source_context=swap._optional_json(args.source_context),
         prior_meta=[_load_as(path, META_SCHEMA) for path in args.prior_meta],
+        allocation=args.allocation, purposive_budget=args.purposive_budget,
+        pattern_anchors=_load_as(args.pattern_anchors, ANCHORS_SCHEMA),
+        refuted_audit_certified=args.refuted_audit_certified, auto_refuted_share=args.auto_refuted_share,
     )
     meta = batch['samplingMeta']
     swap._write_json(args.out, batch['packet'])
@@ -877,6 +1138,22 @@ def _cmd_apply(args) -> dict:
 def _cmd_estimate(args) -> dict:
     return estimate_ht_precision(swap._load_json(args.verdicts), _load_as(args.meta, META_SCHEMA),
                                  prior_ledger=_load_as(args.prior_ledger, LEDGER_SCHEMA))
+
+
+def _cmd_fit_anchors(args) -> dict:
+    if len(args.verdicts) != len(args.meta):
+        raise swap.AdjudicationError('verdicts_and_meta_must_pair', 2)
+    rows = [row for verdicts, meta in zip(args.verdicts, args.meta)
+            for row in pattern_rows(swap._load_json(verdicts), _load_as(meta, META_SCHEMA))]
+    anchors = fit_pattern_anchors(rows)
+    swap._write_json(args.out, anchors)
+    return {'n': anchors['n'], 'patterns': len(anchors['patterns']), 'calibration': anchors['calibration']}
+
+
+def _cmd_estimate_dr(args) -> dict:
+    return estimate_dr_precision(swap._load_json(args.verdicts), _load_as(args.meta, META_SCHEMA),
+                                 prior_ledger=_load_as(args.prior_ledger, LEDGER_SCHEMA),
+                                 pattern_anchors=_load_as(args.pattern_anchors, ANCHORS_SCHEMA))
 
 
 def _cmd_combine(args) -> dict:
@@ -918,7 +1195,7 @@ def _build_parser() -> argparse.ArgumentParser:
         cluster.add_argument(flag, type=Path, action='append', default=[])
     cluster.add_argument('--include-refuted', action='store_true',
                          help='also cluster refutedCandidates that are not among the live findings')
-    sample = command('sample-weekly', _cmd_sample, ['--out', '--meta-out'], ['--ledger', '--sentinels', '--context'])
+    sample = command('sample-weekly', _cmd_sample, ['--out', '--meta-out'], ['--ledger', '--sentinels', '--context', '--source-context', '--pattern-anchors'])
     sample.add_argument('--clusters', type=Path, action='append', required=True)
     sample.add_argument('--budget', type=int, default=20)
     sample.add_argument('--quotas', type=int, nargs=3, default=(5, 10, 5), metavar=('HIGH', 'CONTESTED', 'RANK'))
@@ -927,8 +1204,18 @@ def _build_parser() -> argparse.ArgumentParser:
     sample.add_argument('--prior-meta', type=Path, action='append', default=[],
                         help='samplingMeta of an earlier week, repeatable; its sentinels are used last')
     sample.add_argument('--sentinel-ratio', type=float, default=0.15)
+    sample.add_argument('--allocation', choices=('fixed', 'proportional'), default='fixed')
+    sample.add_argument('--purposive-budget', type=int, default=0,
+                        help='seats of the budget for the most uncertain clusters; they enter no estimate')
+    sample.add_argument('--refuted-audit-certified', action='store_true',
+                        help='sample auto-refuted clusters as a stratum of their own')
+    sample.add_argument('--auto-refuted-share', type=float)
     command('apply-verdicts', _cmd_apply, ['--ledger', '--verdicts', '--meta'])
     command('estimate-precision', _cmd_estimate, ['--verdicts', '--meta'], ['--prior-ledger'])
+    command('estimate-dr', _cmd_estimate_dr, ['--verdicts', '--meta'], ['--prior-ledger', '--pattern-anchors'])
+    anchors = command('fit-anchors', _cmd_fit_anchors, ['--out'])
+    for flag in ('--verdicts', '--meta'):
+        anchors.add_argument(flag, type=Path, action='append', required=True, help='of one earlier week, repeatable')
     combine = command('combine-precision', _cmd_combine)
     combine.add_argument('--estimate', type=Path, action='append', required=True,
                          help='estimate-precision output of one week, repeatable')

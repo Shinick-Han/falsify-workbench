@@ -12,11 +12,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_hosted_single_call_blue import DISCUSSION, STRUCTURED, TABLE, paper, request
 from test_paper_blue_sensor import _line_pdf, sha
+import agy_backend
 import blue_service as blue
 import paper_blue_sensor as sensor
 import paper_external_grounding as grounding
+import schema_wire
 from paper_evidence import EvidenceStore
 from hosted_runtime import blue_sensor_bridge as bridge
+from hosted_runtime.blue_verifier import _verify_schema
 
 
 def finding(quote=TABLE, **extra):
@@ -29,7 +32,8 @@ def reply(*items, status='ok'):
                 usage=dict(tokens=3, estimated=True, other=0.5), request_id='req1', provider_model='m1')
 
 
-METHODS = 'All p-values were Bonferroni-adjusted across six comparisons.'
+METHODS = 'Of the full set, 102 samples out of 120 were classified correctly.'
+BINDS = '{"analyzedN": "120", "numerator": "102", "reported": "0.85"}'
 
 
 def with_methods(segments, sentence=METHODS, index=2):
@@ -37,9 +41,13 @@ def with_methods(segments, sentence=METHODS, index=2):
     return [dict(s, text=s['text'] + ' ' + sentence) if i == index else s for i, s in enumerate(segments)]
 
 
-def refuting(quote=METHODS, reason='The adjustment is stated.', *, fid='f1'):
+def refutation(quote=METHODS, reason='The count is stated.', *, fid='f1', kind='DENOMINATOR', binds=BINDS):
+    return dict(id=fid, refuteKind=kind, refuteQuote=quote, bindsJson=binds, reason=reason)
+
+
+def refuting(*args, **kwargs):
     second = reply()
-    second['response']['refutations'] = [dict(id=fid, refuteQuote=quote, reason=reason)]
+    second['response']['refutations'] = [refutation(*args, **kwargs)]
     return second
 
 
@@ -171,24 +179,53 @@ class VerificationTests(unittest.TestCase):
             self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(restored=1))
 
     def test_grounded_refutation_is_a_proposal_and_never_deletes(self):
+        self.data = request(with_methods(self.data['segments']))
+        for quote in (METHODS, METHODS.replace(' ', '\n')):
+            with self.subTest(quote=quote):
+                result = self.review(reply(finding(verdictLabel='아님')), refuting(f' {quote} ', ' stated '))
+                start = self.data['segments'][2]['text'].index(METHODS)
+                active, = result['findings']
+                self.assertEqual((active['id'], active['verdictLabel']), ('f1', '확인필요'))
+                self.assertEqual(active['refutation'], dict(
+                    status='auto_refuted_candidate', refuteKind='DENOMINATOR', refuteQuote=quote, refuteSegmentId='p3-b1',
+                    refuteSpan=[start, start + len(METHODS)], bindsJson=BINDS, reason='stated', rebuttalStatus='not_run'))
+                self.assertEqual(result['refutedCandidates'], [dict(active, verdictLabel='아님')])
+                self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(refuted=1))
+                self.assertEqual(result['coverage']['resultCoverage']['accepted'], 1)
+
+    def test_a_statement_the_host_cannot_confirm_goes_to_a_person(self):
+        binds = '{"method": "bonferroni", "m": "6", "rawP": "0.004"}'
         for sentence in ('Bonferroni correction was applied to all outcomes except mortality.',
                          'All p-values for blood pressure were Bonferroni-adjusted.',
-                         'Bonferroni correction was not applied to outcomes.',
-                         'All of the p-values were Bonferroni-adjusted across six comparisons.'):
-            for quote in (sentence, sentence.replace(' ', '\n')):
-                with self.subTest(quote=quote):
-                    self.data = request(with_methods(paper(chars=21000), sentence))
-                    result = self.review(reply(finding(verdictLabel='아님')), refuting(f' {quote} ', ' stated '))
-                    text = self.data['segments'][2]['text']
-                    start = text.index(sentence)
-                    refutation = dict(status='auto_refuted_candidate', refuteQuote=quote, refuteSegmentId='p3-b1',
-                                      refuteSpan=[start, start + len(sentence)], reason='stated')
-                    active, = result['findings']
-                    self.assertEqual((active['id'], active['verdictLabel'], active['refutation']),
-                                     ('f1', '확인필요', refutation))
-                    self.assertEqual(result['refutedCandidates'], [dict(active, verdictLabel='아님')])
-                    self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(refuted=1))
-                    self.assertEqual(result['coverage']['resultCoverage']['accepted'], 1)
+                         'Bonferroni correction was not applied to outcomes.', 'Bonferroni correction was not applied'):
+            with self.subTest(sentence=sentence):
+                self.data = request(with_methods(paper(chars=21000), sentence))
+                result = self.review(reply(finding(verdictLabel='아님')),
+                                     refuting(sentence, kind='METHOD_ADJUSTMENT', binds=binds))
+                active, = result['findings']
+                self.assertEqual((active['verdictLabel'], active['refutation']['status']),
+                                 ('확인필요', 'contested_human_packet'))
+                self.assertNotIn('refutedCandidates', result)
+                self.assertEqual(result['coverage']['verifyPass'], self.expected_pass())
+
+    def test_verified_citations_reach_the_verifier(self):
+        entry = 'Smith J. Effects of aspirin on cardiovascular mortality. 2021.'
+        self.data = request(with_methods(with_methods(self.data['segments'], entry, 1)))
+        cited = finding(entry)
+        cited.update(segmentId='p2-b1', evidence=[dict(segmentId='p2-b1', quote=entry, relation='source')])
+        record = dict(title='Effects of aspirin on cardiovascular mortality', authors='Smith J', year=2021)
+        for citations, refuted in ((None, 0), ([record], 1)):
+            result = self.review(reply(cited), refuting(kind='CITATION_RESOLVES', binds=None), verified_citations=citations)
+            self.assertEqual(result['coverage']['verifyPass']['refutedCount'], refuted)
+
+    def test_typed_schema_fits_the_wire_for_text_and_visual_calls(self):
+        limits = blue.review_limits.HOSTED
+        schema = _verify_schema(blue.result_schema(limits), 41)
+        visual = blue.strict_object({**blue.visual_result_schema(limits, False)['properties'], **schema['properties']})
+        for each in (schema, visual):
+            encoded, _, error = agy_backend._prepare_schema(schema_wire.wire_schema(each))
+            self.assertIsNone(error)
+            self.assertLess(len(encoded.encode('utf-8')), 65536)
 
     def test_prompt_requires_stated_adjustment(self):
         self.review(reply(finding()), reply())
@@ -213,7 +250,7 @@ class VerificationTests(unittest.TestCase):
         items = [dict(finding(), id=str(i), verdictLabel='아님', severity='불일치', findingType='D1',
                       uncertainty='private', confidence=1) for i in range(41)]
         second = reply(dict(finding(), id='2'))
-        second['response']['refutations'] = [dict(id=i, refuteQuote=METHODS, reason='source') for i in ('1', '2')]
+        second['response']['refutations'] = [refutation(fid=i) for i in ('1', '2')]
         self.data = request(with_methods(self.data['segments']))
         result = self.review(reply(*items), second)
         self.assertEqual([f['id'] for f in result['findings']], [str(i) for i in range(41)])
@@ -228,7 +265,8 @@ class VerificationTests(unittest.TestCase):
                          {'id', 'segmentId', 'quote', 'findingType', 'evidence', 'rationale'})
         self.assertEqual(schema['properties']['findings']['maxItems'], 41)
         self.assertEqual(schema['properties']['refutations']['maxItems'], 41)
-        self.assertEqual(schema['properties']['refutations']['items']['required'], ['id', 'refuteQuote', 'reason'])
+        self.assertEqual(schema['properties']['refutations']['items']['required'],
+                         ['id', 'refuteKind', 'refuteQuote', 'bindsJson', 'reason'])
         self.assertNotIn('refutations', self.engine.infer.call_args_list[0].args[1]['properties'])
         self.engine.infer_visual.return_value = reply()
         self.engine.infer_visual.side_effect = None
@@ -325,7 +363,7 @@ class VerificationTests(unittest.TestCase):
         self.data = request(paper(filler='"quoted" claim. ', chars=360000))
         unseen = dict(segmentId='p2-b1', quote='Page 2.', relation='source')
         second = reply(dict(finding(), evidence=[unseen]))
-        second['response']['refutations'] = [dict(id='f1', refuteQuote='Page 2.', reason='neighbor')]
+        second['response']['refutations'] = [refutation('Page 2.', 'neighbor')]
         result = self.review(reply(finding()), reply(), reply(), reply(), second)
         self.assertNotIn('Page 2.', self.engine.infer.call_args.args[0])
         self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(restored=1))

@@ -160,7 +160,7 @@ class TeamRun(unittest.TestCase):
                 self.assertNotIn('codeVerification', prompt)
                 self.assertNotIn('HINT-', prompt)
                 self.assertIn('Adversarial verification', prompt)
-                self.assertEqual(images, [b'fig'])
+                self.assertEqual(images, VISUAL['visual_images'])
                 result = reply(dict(ITEM, id='t1'))
             return dict(result, request_id=role, usage={'inputTokens' if images else 'input_tokens': 2})
         self.engine.infer.side_effect = self.engine.infer_visual.side_effect = respond
@@ -187,8 +187,8 @@ class TeamRun(unittest.TestCase):
         self.assertEqual((completed[-1], cov['calls'], cov['requiredCalls']), (5, 5, 5))
 
     def test_refutation_is_a_preserved_proposal_only_when_applied(self):
-        # The team verifier receives only the finding's neighbourhood: p2 is delivered, p3 is not.
-        for index, second, applied, grounded in [(1, refuting(fid='t1'), True, True), (2, refuting(fid='t1'), True, False),
+        # The team verifier receives the whole paper when it fits.
+        for index, second, applied, grounded in [(1, refuting(fid='t1'), True, True), (2, refuting(fid='t1'), True, True),
                                                  (1, refuting('1', fid='t1'), True, False),
                                                  (1, reply(status='refusal'), False, False)]:
             self.data = request(with_methods(paper(chars=1500), index=index), max_calls=5)
@@ -202,7 +202,32 @@ class TeamRun(unittest.TestCase):
             self.assertEqual('refutedCandidates' in result, grounded)
             if grounded:
                 self.assertEqual(result['refutedCandidates'], [dict(active, verdictLabel='아님')])
-                self.assertEqual((active['verdictLabel'], active['refutation']['refuteSegmentId']), ('확인필요', 'p2-b1'))
+                self.assertEqual((active['verdictLabel'], active['refutation']['refuteSegmentId']), ('확인필요', f'p{index + 1}-b1'))
+
+    @patch.dict(os.environ, {'HOSTED_AI_PROMPT_CHARS': '145000'})
+    def test_a_partly_delivered_paper_never_auto_refutes(self):
+        self.data = request(with_methods(paper(filler='"quoted" claim. ', chars=360000), index=0), max_calls=14)
+        self.engine.infer.side_effect = lambda prompt, schema: (
+            refuting(fid='t1') if role_of(prompt) == 'tail' else
+            reply(copy.deepcopy(ITEM)) if TABLE in prompt else reply())
+        result = self.review(backend_factory=self.factory)
+        active, = result['findings']
+        self.assertEqual((active['verdictLabel'], active['refutation']['status']), ('확인필요', 'not_evaluable'))
+        self.assertNotIn('refutedCandidates', result)
+        self.assertEqual(result['coverage']['verifyPass']['refutedCount'], 0)
+
+    def test_verified_citations_reach_the_tail_and_the_single_review(self):
+        entry = 'Smith J. Effects of aspirin on cardiovascular mortality. 2021.'
+        record = dict(title='Effects of aspirin on cardiovascular mortality', authors='Smith J', year=2021)
+        cited = dict(ITEM, segmentId='p2-b1', quote=entry, evidence=[dict(segmentId='p2-b1', quote=entry, relation='source')])
+        for budget, team_up, fid in ((5, True, 't1'), (2, False, 'f1')):
+            self.data = request(with_methods(with_methods(paper(chars=1500), entry, 1)), max_calls=budget)
+            self.engine.infer.side_effect = lambda prompt, schema: (
+                refuting(fid=fid, kind='CITATION_RESOLVES', binds=None) if 'Adversarial verification' in prompt
+                else reply(copy.deepcopy(cited)))
+            for citations, refuted in ((None, 0), ([record], 1)):
+                coverage = self.review(backend_factory=self.factory, two_pass=True, verified_citations=citations)['coverage']
+                self.assertEqual((coverage['teamUp']['applied'], coverage['verifyPass']['refutedCount']), (team_up, refuted))
 
     def test_fallback_before_inference_and_strip_visual(self):
         self.data['harness']['adapter']['model'] = AGY
@@ -290,6 +315,12 @@ class TeamRun(unittest.TestCase):
 
 
 class TeamService(BaseRuntimeTest):
+    def test_the_service_passes_verified_citations_to_the_team(self):
+        asked = Mock(role='blue', team_up=True, code_verify=False, two_pass=False)
+        with patch('hosted_runtime.blue_team.run_team_review') as run:
+            self.service(None)._run_engine({}, asked, verified_citations=['record'])
+        self.assertEqual(run.call_args.kwargs['verified_citations'], ['record'])
+
     def test_total_failure_billing_is_persisted(self):
         service = self.service(None)
         service.backend_factory = Mock()

@@ -27,6 +27,8 @@ import sys
 PACKET_SCHEMA = 'falsify.adjudication-swap-packet.v1'
 RESPONSE_SCHEMA = 'falsify.adjudication-swap-response.v1'
 RESULT_SCHEMA = 'falsify.adjudication-swap.v1'
+B_PACKET_SCHEMA = 'falsify.b-layer-packet.v1'
+B_ITEM_SCHEMA = 'falsify.b-layer-item.v1'
 
 CATEGORIES = (
     ('real_source_defect', '실제 원문 결함'),
@@ -814,6 +816,119 @@ def prepare_packet(findings, *, context=None, source_context=None, blue_reports=
     _optional_mapping(source_context, 'source_context_invalid')
     indexed = _blue_rows(blue_reports)
     return _assemble_packet(_build_catalog(findings, context, source_context, indexed), seed)
+
+
+def context_by_item(source_context, units: dict) -> dict | None:
+    """{itemId: text} for units {itemId: (paperHash, clusterId)}.
+
+    A clusterId alone is no key: two papers may share one.
+    """
+    if source_context is None:
+        return None
+    found = {}
+    for item_id, (paper, cluster) in units.items():
+        keys = [key for key in (item_id, (paper, cluster), f'{paper}:{cluster}') if key in source_context]
+        if keys:
+            found[item_id] = source_context[keys[0]]
+    return found
+
+
+# --- B layer: one closed question per item, for a person --------------------
+
+def _yes_no(yes: str, no: str) -> dict:
+    return {'yes': yes, 'no': no, 'cannot_tell': UNRESOLVED}
+
+
+_DEFECT_IF_YES = _yes_no('real_source_defect', 'pure_fp')
+_EXCUSED_IF_YES = _yes_no('pure_fp', 'real_source_defect')
+_CATEGORY = {**{cid: cid for cid in CATEGORY_IDS}, 'cannot_tell': UNRESOLVED}
+# questionKind -> (question, answer -> verdict)
+B_LAYER_QUESTIONS = {
+    'VALUE_PAIR': ('Do the passages give two different values, beyond rounding, for the same quantity: {target}?',
+                   _DEFECT_IF_YES),
+    'SUBTOTAL_STRUCTURE': ('Are the listed parts the complete and non-overlapping parts of the printed total, so that '
+                           'they should add up to it: {target}?', _DEFECT_IF_YES),
+    'METHOD_STATED': ('Do the passages explicitly state {focus}, and does that statement apply to {target}, with no '
+                      'exception that excludes it?', _EXCUSED_IF_YES),
+    'DENOMINATOR_STATED': ('Do the passages explicitly state the number analysed, and does that number apply to '
+                           '{target}, with no exception that excludes it?', _EXCUSED_IF_YES),
+    'CITATION_EXISTS': ('Do the passages explicitly show that the cited work exists as cited, and is it the work cited '
+                        'for {target}, with no exception that excludes it?', _EXCUSED_IF_YES),
+    'CLAIM_VS_EVIDENCE': ('Which category fits what the passages claim, given the evidence they report, for {target}?',
+                          _CATEGORY),
+    'TERM_POLARITY': ('Which category fits how the passages use the term or its direction for {target}?', _CATEGORY),
+}
+_COMPUTATION_FIELDS = ('templateId', 'operands', 'computed', 'reported')
+SLOW_SECONDS = 180
+MAX_CANNOT_TELL = 0.25
+
+
+def _b_layer_spans(item: dict, seed: str) -> list[dict]:
+    """The passages whole, in an order that does not say which side quoted them."""
+    spans = [{key: span[key] for key in ('segmentId', 'pageIndex', 'text') if key in span} for span in item['spans']]
+    order = _ranked([str(index) for index in range(len(spans))], _material(seed, [item['itemId']]), 'b-spans')
+    return [spans[int(index)] for index in order]
+
+
+def _b_layer_item(item: dict, seed: str, source_context) -> dict:
+    kind = item.get('questionKind')
+    if kind not in B_LAYER_QUESTIONS:
+        raise AdjudicationError('question_kind_invalid', 2)
+    question, answers = B_LAYER_QUESTIONS[kind]
+    row = {
+        'schema': B_ITEM_SCHEMA,
+        'itemId': item['itemId'],
+        'questionKind': kind,
+        'question': question.format(target=item.get('target') or 'the comparison or outcome in the passages',
+                                    focus=item.get('focus') or 'the adjustment or test method'),
+        'options': list(answers),
+        'expertOnly': answers is _CATEGORY,
+        'decisiveOnNo': item.get('decisiveOnNo') is True,
+        'spans': _b_layer_spans(item, seed),
+    }
+    computation = {key: value for key, value in (item.get('codeVerification') or {}).items() if key in _COMPUTATION_FIELDS}
+    if computation:
+        row['computation'] = computation
+    if item['itemId'] in source_context:
+        row['sourceContext'] = source_context[item['itemId']]
+    return row
+
+
+def prepare_b_layer_packet(items, *, seed: str, source_context=None) -> dict:
+    """Closed questions over neutral passages; only the fields named here reach the rater.
+
+    An item has itemId, questionKind and spans [{text, segmentId?, pageIndex?}], and may have target (the comparison
+    or outcome asked about), focus (the method METHOD_STATED asks for), codeVerification, paperHash, clusterId, and
+    decisiveOnNo: True only when a missing statement alone proves the defect.
+    """
+    _optional_mapping(source_context, 'source_context_invalid')
+    units = {item['itemId']: (item.get('paperHash'), item.get('clusterId')) for item in items}
+    sources = context_by_item(source_context, units) or {}
+    return {'schema': B_PACKET_SCHEMA, 'seed': seed, 'items': [_b_layer_item(item, seed, sources) for item in items]}
+
+
+def resolve_b_layer_answer(item: dict, answer: dict) -> dict:
+    """A verdict row for apply_verdicts from {'answer', 'seconds'?, 'authorType'?}."""
+    verdicts, choice = B_LAYER_QUESTIONS[item['questionKind']][1], answer.get('answer')
+    if choice not in verdicts:
+        raise AdjudicationError('b_layer_answer_invalid', 2)
+    verdict = verdicts[choice]
+    if verdicts is _EXCUSED_IF_YES and choice == 'no' and item.get('decisiveOnNo') is not True:
+        verdict = UNRESOLVED  # another excuse may still hold
+    row = {'itemId': item['itemId'], 'answer': choice, 'verdict': verdict,
+           'flags': ['slow_answer'] if (answer.get('seconds') or 0) > SLOW_SECONDS else []}
+    return {**row, 'authorType': answer['authorType']} if 'authorType' in answer else row
+
+
+def resolve_b_layer_packet(packet: dict, answers: list[dict]) -> dict:
+    """One rater's answers as verdict rows, with the share they could not tell. Flags never drop an answer."""
+    items = {item['itemId']: item for item in packet['items']}
+    if any(answer.get('itemId') not in items for answer in answers):
+        raise AdjudicationError('unknown_item', 2)
+    rows = [resolve_b_layer_answer(items[answer['itemId']], answer) for answer in answers]
+    rate = sum(row['answer'] == 'cannot_tell' for row in rows) / len(rows) if rows else None
+    return {'verdicts': rows, 'cannotTellRate': rate,
+            'flags': ['cannot_tell_rate_high'] if rate is not None and rate > MAX_CANNOT_TELL else []}
 
 
 def _known_item_ids(packet: dict) -> list[str]:

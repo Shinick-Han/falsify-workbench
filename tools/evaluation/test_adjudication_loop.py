@@ -489,7 +489,215 @@ class CombineTests(unittest.TestCase):
                              (False, False, None, None))
 
 
+FAMILIES = (['claude'], ['claude', 'gpt'], ['claude', 'gemini', 'gpt'])
+
+
+def _unit(index, families=('claude',), **extra):
+    return {**_pool_cluster(index, ratio=0.5), 'families': list(families), **extra}
+
+
+def _sized(*sizes, refuted=0):
+    """A pool with these numbers of high_consensus, contested and rank_decider clusters, plus auto-refuted ones."""
+    return _pool(*sizes) + [_unit(900 + i, autoRefuted=True, refuteKind='DENOMINATOR') for i in range(refuted)]
+
+
+def _draws(meta):
+    return {name: row['n'] for name, row in meta['stratumTotals'].items() if row['N']}
+
+
+class DualQueueTests(unittest.TestCase):
+    def sample(self, pool, budget, **options):
+        return mod.sample_weekly_batch(pool, budget=budget, seed='w1', **options)['samplingMeta']
+
+    def test_proportional_floors_then_purposive_shrinks_then_strata_merge(self):
+        pool = _sized(2, 2, 2, refuted=100)
+        options = dict(allocation='proportional', refuted_audit_certified=True)
+        two_each = dict.fromkeys(mod.ALL_STRATA, 2)
+        self.assertEqual(_draws(self.sample(pool, 8, **options)), two_each)
+        shrunk = self.sample(pool, 9, purposive_budget=2, **options)
+        self.assertEqual((_draws(shrunk), shrunk['purposiveBudget']), (two_each, 1))
+        merged = self.sample(pool, 7, **options)
+        self.assertEqual((len(merged['mergedStrata']), sum(_draws(merged).values())), (1, 7))
+        self.assertGreaterEqual(min(_draws(merged).values()), 2)
+        result = mod.estimate_dr_precision(_verdicts(merged, lambda row: REAL), merged)
+        self.assertEqual((result['complete'], result['precisionLowerBound'], result['variance']), (True, 1.0, 0.0))
+        self.assertEqual(_draws(self.sample(_sized(10, 20, 70), 20, allocation='proportional')),
+                         {'high_consensus': 2, 'contested': 4, 'rank_decider': 14})
+        empty = self.sample(pool, 0, **options)
+        for estimate in (mod.estimate_dr_precision, mod.estimate_ht_precision):
+            result = estimate([], empty)
+            self.assertEqual((result['complete'], result['unbiased']), (False, False))
+        with self.assertRaisesRegex(swap.AdjudicationError, 'allocation_invalid'):
+            self.sample(pool, 8, allocation='other')
+
+    def test_auto_refuted_stratum_only_when_certified_and_after_the_other_floors(self):
+        pool = _sized(10, 10, 10, refuted=50)
+        certified = self.sample(pool, 10, refuted_audit_certified=True, auto_refuted_share=0.5)
+        self.assertEqual(certified['stratumTotals'][mod.AUTO_STRATUM], {'N': 50, 'n': 4})
+        self.assertGreaterEqual(min(_draws(certified).values()), 1)
+        self.assertEqual(sum(_draws(certified).values()), 10)
+        pooled = self.sample(pool, 20)
+        self.assertNotIn(mod.AUTO_STRATUM, pooled['stratumTotals'])
+        contested = [row for row in pooled['items'].values() if row['stratum'] == 'contested']
+        self.assertEqual({row['pi'] for row in contested}, {10 / 60})
+        self.assertEqual({(row['autoRefuted'], row['refuteKind']) for row in contested},
+                         {(True, 'DENOMINATOR'), (False, None)})
+
+    def test_probability_queue_comes_first_and_estimates_ignore_the_purposive_queue(self):
+        pool = _pool()
+        meta = self.sample(pool, 20, purposive_budget=5)
+        by_queue = {name: [row for row in meta['items'].values() if row['queue'] == name] for name in ('probability', 'purposive')}
+        self.assertEqual([len(rows) for rows in by_queue.values()], [15, 5])
+        self.assertEqual({row['pi'] for row in by_queue['purposive']}, {None})
+        self.assertEqual({row['stratum'] for row in by_queue['purposive']}, {'rank_decider'})
+        # The same seed draws the same probability queue when there is no purposive one.
+        alone = self.sample(pool, 15)
+        self.assertEqual({row['clusterId'] for row in by_queue['probability']}, {row['clusterId'] for row in alone['items'].values()})
+        verdicts = [{'itemId': key, 'verdict': REAL if row['queue'] == 'purposive' else FP} for key, row in meta['items'].items()]
+        for estimate in (mod.estimate_dr_precision, mod.estimate_ht_precision):
+            result = estimate(verdicts, meta)
+            self.assertEqual((result['precisionLowerBound'], result['purposiveJudgedCount']), (0.0, 5))
+        skipped = [row for row in verdicts if meta['items'][row['itemId']]['queue'] == 'probability']
+        result = mod.estimate_dr_precision(skipped, meta)
+        self.assertEqual((result['complete'], len(result['unjudgedPurposiveItemIds'])), (True, 5))
+        self.assertEqual(mod.apply_verdicts(None, verdicts, meta)['applied'], 20)
+
+    def test_two_units_have_no_bias(self):
+        pool = [_unit(0, ['claude']), _unit(1, ['claude', 'gpt'])]
+        anchors = {'patterns': {mod._pattern_key(pool[0]): 0.9, mod._pattern_key(pool[1]): 0.2}, 'levels': {}, 'overall': 0.5}
+        found = {}
+        for seed in range(40):
+            meta = mod.sample_weekly_batch(pool, budget=2, quotas=(0, 1, 0), purposive_budget=1, seed=str(seed),
+                                           pattern_anchors=anchors)['samplingMeta']
+            (drawn,) = [row['clusterId'] for row in meta['items'].values() if row['queue'] == 'probability']
+            verdicts = _verdicts(meta, lambda row: REAL if row['clusterId'] == pool[0]['clusterId'] else FP)
+            found[drawn] = mod.estimate_dr_precision(verdicts, meta, pattern_anchors=anchors)['precisionLowerBound']
+        self.assertEqual(len(found), 2)
+        self.assertAlmostEqual(sum(found.values()) / 2, 0.5, places=12)
+
+    def test_adaptive_weeks_stay_unbiased(self):
+        pool = [_unit(i, FAMILIES[i % 3]) for i in range(24)]
+        truth = {row['clusterId']: REAL if (i * 7) % 10 < 3 * (i % 3) + 1 else FP for i, row in enumerate(pool)}
+        share = sum(verdict == REAL for verdict in truth.values()) / len(pool)
+        options = dict(quotas=(0, 1, 0), purposive_budget=3)
+        errors, variances = [], []
+        for trial in range(2000):
+            first = mod.sample_weekly_batch(pool, budget=11, seed=f'{trial}-1', **options)['samplingMeta']
+            verdicts = _verdicts(first, lambda row: truth[row['clusterId']])
+            anchors = mod.fit_pattern_anchors(mod.pattern_rows(verdicts, first))
+            ledger = mod.apply_verdicts(None, verdicts, first)['ledger']
+            second = mod.sample_weekly_batch(pool, ledger=ledger, budget=8, seed=f'{trial}-2', pattern_anchors=anchors,
+                                             **options)['samplingMeta']
+            judged = _verdicts(second, lambda row: truth[row['clusterId']])
+            result = mod.estimate_dr_precision(judged, second, prior_ledger=ledger, pattern_anchors=anchors)
+            weeks = [mod.estimate_dr_precision(verdicts, first), result]
+            combined = mod.combine_weekly_estimates(weeks, fixed_population=True)
+            errors.append(combined['estimate'] - share)
+            variances.append(result['variance'])
+        self.assertEqual(combined['estimand'], 'population_rate')
+        mean = sum(errors) / len(errors)
+        variance = sum((error - mean) ** 2 for error in errors) / (len(errors) - 1)
+        self.assertLessEqual(abs(mean), 2 * (variance / len(errors)) ** 0.5)
+        self.assertTrue(all(value is not None for value in variances))
+
+    def test_hand_computed_dr_estimate_and_variance(self):
+        verdicts, meta = _judged_week(10, 4, 2)
+        for i, row in enumerate(meta['items'].values()):
+            row['patternKey'] = 'ab'[i % 2]
+        meta['patternTotals'] = {'a': 6, 'b': 4}
+        anchors = {'patterns': {'a': 0.5, 'b': 0.25}, 'levels': {}, 'overall': 0.0}
+        result = mod.estimate_dr_precision(verdicts, meta, pattern_anchors=anchors)
+        # Residuals 0.5, 0.75, -0.5, -0.25: prediction 4, correction 2.5 * 0.5, s^2 = (1.0625 - 4 * 0.125^2) / 3.
+        self.assertAlmostEqual(result['precisionLowerBound'], 0.525)
+        self.assertAlmostEqual(result['variance'], 0.6 * (1.0625 / 3) / 4)
+        self.assertAlmostEqual(result['anchorCalibration']['brier'], 1.125 / 4)
+        single = mod.estimate_dr_precision(*_judged_week(10, 1, 1))
+        self.assertEqual((single['complete'], single['variance'], single['se']), (True, None, None))
+        partial = mod.estimate_dr_precision(*_judged_week(10, 1, 1, drawn=2))
+        self.assertEqual((partial['complete'], partial['precisionLowerBound'], partial['nonresponseBounds']['real']),
+                         (False, None, [0.1, 1.0]))
+
+    def test_legacy_metadata_without_queues_or_the_fourth_stratum(self):
+        verdicts, meta = _judged_week(10, 4, 2)
+        self.assertNotIn(mod.AUTO_STRATUM, meta['stratumTotals'])
+        ht, dr = mod.estimate_ht_precision(verdicts, meta), mod.estimate_dr_precision(verdicts, meta)
+        self.assertAlmostEqual(ht['precisionLowerBound'], dr['precisionLowerBound'])
+        self.assertAlmostEqual(ht['variance'], dr['variance'])
+        self.assertEqual(ht['byStratum'][mod.AUTO_STRATUM]['N'], 0)
+
+    def test_a_missing_ledger_leaves_the_estimate_incomplete(self):
+        pool = _pool()
+        prior = _ledger(*[(row['clusterId'], REAL, 'q') for row in pool[:10]])
+        meta = mod.sample_weekly_batch(pool, ledger=prior, seed='w1')['samplingMeta']
+        rows = _verdicts(meta, lambda row: FP)
+        self.assertFalse(mod.estimate_dr_precision(rows, meta)['complete'])
+        self.assertAlmostEqual(mod.estimate_dr_precision(rows, meta, prior_ledger=prior)['precisionLowerBound'], 0.125)
+        # The ledger moves units into the certainty stratum; the population stays the same.
+        self.assertEqual(meta['unitIdsHash'], mod.sample_weekly_batch(pool, seed='w2')['samplingMeta']['unitIdsHash'])
+
+    def test_fixed_population_needs_the_same_units(self):
+        pool = _pool()
+        weeks = []
+        for clusters in (pool, pool, [*pool[1:], _pool_cluster(999)]):
+            meta = mod.sample_weekly_batch(clusters, seed='w1')['samplingMeta']
+            weeks.append(mod.estimate_dr_precision(_verdicts(meta, lambda row: FP), meta))
+        same = mod.combine_weekly_estimates(weeks[:2], fixed_population=True)
+        other = mod.combine_weekly_estimates(weeks[1:], fixed_population=True)
+        self.assertEqual((same['estimand'], other['estimand']), ('population_rate', 'weighted_mean_of_weekly_rates'))
+
+    def test_anchors_shrink_pool_and_ignore_the_purposive_queue(self):
+        key, rare, unseen = (json.dumps([families, 'none', False]) for families in (['a'], ['b'], ['a', 'b']))
+        rows = [{'patternKey': key, 'queue': 'probability', 'verdict': REAL if i < 4 else FP} for i in range(8)]
+        rows += [{'patternKey': rare, 'queue': 'probability', 'verdict': REAL}] * 2
+        rows += [{'patternKey': key, 'queue': 'purposive', 'verdict': REAL}] * 50
+        anchors = mod.fit_pattern_anchors(rows)
+        self.assertEqual((anchors['n'], anchors['levels']), (10, {'1': 0.6}))
+        self.assertAlmostEqual(mod._anchor(anchors, key), (4 + 8 * 0.6) / 16)
+        self.assertEqual((mod._anchor(anchors, rare), mod._anchor(anchors, unseen)), (0.6, 0.6))
+        self.assertEqual(anchors['calibration']['n'], 10)
+        self.assertTrue(0 < anchors['calibration']['brier'] < 1 and 0 <= anchors['calibration']['ece'] < 1)
+
+    def test_operator_metadata_stays_out_of_the_packet(self):
+        check = {'status': 'conditional', 'excuseHint': {'kind': 'bonferroni'}}
+        refutation = {'status': 'auto_refuted_candidate', 'refuteKind': 'DENOMINATOR'}
+        finding = _finding('F-1', 'the mean age was 41.2 years', codeVerification=check, refutation=refutation)
+        clusters = mod.cluster_paper_findings(PAPER, [_run('r1', finding, modelFamily='gpt')])
+        batch = mod.sample_weekly_batch(clusters, seed='w1')
+        (row,) = batch['samplingMeta']['items'].values()
+        self.assertEqual(row['questionSeed'],
+                         {'codeVerification': check, 'refutation': refutation, 'excuseHint': {'kind': 'bonferroni'}})
+        self.assertEqual((row['patternKey'], row['autoRefuted'], row['refuteKind']),
+                         ('[["gpt"], "conditional", true]', True, 'DENOMINATOR'))
+        hidden = {'queue', 'patternKey', 'autoRefuted', 'refuteKind', 'questionSeed', 'recycled'}
+        self.assertFalse(hidden & _all_keys(batch['packet']))
+
+    def test_recycled_is_recorded_per_sentinel(self):
+        first = mod.sample_weekly_batch(_pool(), sentinels=SENTINELS[:4], seed='w1')['samplingMeta']
+        second = mod.sample_weekly_batch(_pool(), sentinels=SENTINELS[:4], seed='w2', prior_meta=[first])['samplingMeta']
+        flags = [row['recycled'] for row in second['items'].values() if row['isSentinel']]
+        self.assertEqual((sorted(flags), second['sentinelPoolRecycled']), ([False, True, True], True))
+
+    def test_source_context_is_keyed_by_paper_and_cluster(self):
+        pool = [_pool_cluster(1), _pool_cluster(1, paper=OTHER), _pool_cluster(2)]
+        shared = pool[0]['clusterId']
+        sources = {(PAPER, shared): 'first', f'{OTHER}:{shared}': 'second', pool[2]['clusterId']: 'no paper named'}
+        batch = mod.sample_weekly_batch(pool, seed='w1', source_context=sources)
+        shown = {(batch['samplingMeta']['items'][item['itemId']]['paperHash'], item['findingId']): item.get('sourceContext')
+                 for item in batch['packet']['items']}
+        self.assertEqual(shown, {(PAPER, shared): 'first', (OTHER, shared): 'second', (PAPER, pool[2]['clusterId']): None})
+
+
 class LedgerTests(unittest.TestCase):
+    def test_only_a_person_can_write_to_the_ledger(self):
+        meta = mod.sample_weekly_batch(_pool(), seed='w1')['samplingMeta']
+        rows = _verdicts(meta, lambda row: FP)
+        for bad in ({'authorType': 'model'}, {'authorType': None}, {'verdict': 'auto_refuted_candidate'},
+                    {'verdict': 'auto_proven_candidate'}, {'authorType': 'model', 'verdict': None}):
+            with self.assertRaises(swap.AdjudicationError) as caught:
+                mod.apply_verdicts(None, [{**rows[0], **bad}, *rows[1:]], meta)
+            self.assertEqual((caught.exception.code, caught.exception.exit_code), ('non_human_verdict_rejected', 2))
+        self.assertEqual(mod.apply_verdicts(None, [{**row, 'authorType': 'human'} for row in rows], meta)['applied'], 20)
+
     def test_apply_skips_sentinels_and_model_labels_and_is_rerunnable(self):
         sentinel = {'paperHash': PAPER, 'pageIndex': 1, 'canonicalQuote': 'known', 'claim': 'c', 'defectType': 'D1',
                     'sentinelExpected': 'pure_fp'}
@@ -616,6 +824,19 @@ class CliTests(unittest.TestCase):
         combined = self._cli('combine-precision', '--estimate', weeks[0], '--estimate', weeks[1],
                              '--weights', '0.5', '0.5', '--fixed-population')
         self.assertEqual((combined['estimate'], combined['estimand']), (0.5, 'population_rate'))
+
+    def test_anchors_and_dr_estimate(self):
+        clusters = self._path('clusters.json', {'schema': mod.CLUSTERS_SCHEMA, 'clusters': _pool()})
+        packet, meta, anchors = map(self._path, ('packet.json', 'meta.json', 'anchors.json'))
+        self._cli('sample-weekly', '--clusters', clusters, '--seed', 'w1', '--purposive-budget', '4',
+                  '--allocation', 'proportional', '--out', packet, '--meta-out', meta)
+        items = json.loads(Path(meta).read_text(encoding='utf-8'))['items']
+        verdicts = self._path('verdicts.json', [{'itemId': key, 'verdict': REAL} for key in items])
+        self.assertEqual(self._cli('fit-anchors', '--verdicts', verdicts, '--meta', meta, '--out', anchors)['n'], 16)
+        result = self._cli('estimate-dr', '--verdicts', verdicts, '--meta', meta, '--pattern-anchors', anchors)
+        self.assertEqual((result['precisionLowerBound'], result['purposiveJudgedCount']), (1.0, 4))
+        estimate = self._path('estimate.json', result)
+        self.assertEqual(self._cli('combine-precision', '--estimate', estimate)['estimate'], 1.0)
 
     def test_wrong_files_fail_and_leave_the_file_alone(self):
         notes = self._path('notes.json', {'schema': 'something-else'})

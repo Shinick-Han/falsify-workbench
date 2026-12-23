@@ -1307,6 +1307,76 @@ def _source_with_change(root: Path, changed: str) -> Path:
     return path
 
 
+class BLayerTests(unittest.TestCase):
+    ITEM = {
+        'itemId': 'i1', 'questionKind': 'METHOD_STATED', 'target': 'mortality at day 30', 'focus': 'a Bonferroni correction',
+        'spans': [{'segmentId': f'p{i}', 'text': f'{i} ' + 'long passage ' * 60, 'role': 'prosecutor'} for i in range(6)],
+        'claim': 'BLUE says so', 'refutation': {'reason': 'x'}, 'modelFamily': 'gpt', 'agreementRatio': 0.5,
+        'stratum': 'contested', 'isSentinel': True, 'computation': {'computed': 'made up'},
+        'codeVerification': {'status': 'confirmed', 'decision': 'PROVEN', 'computed': '0.024', 'reported': '0.03',
+                             'operands': [], 'excuseHint': {'kind': 'bonferroni'}, 'note': 'n', 'reason': 'r'},
+    }
+
+    def packet(self, seed='s', source_context=None, **changes):
+        (item,) = mod.prepare_b_layer_packet([{**self.ITEM, **changes}], seed=seed, source_context=source_context)['items']
+        return item
+
+    def test_every_kind_and_answer(self):
+        real, spin, gold, fp = mod.CATEGORY_IDS
+        table = {('VALUE_PAIR', 'SUBTOTAL_STRUCTURE'): (real, fp, fp),
+                 ('METHOD_STATED', 'DENOMINATOR_STATED', 'CITATION_EXISTS'): (fp, 'needs_review', real)}
+        for kinds, (yes, no, decisive_no) in table.items():
+            for kind in kinds:
+                for decisive in (False, True):
+                    item = self.packet(questionKind=kind, decisiveOnNo=decisive)
+                    self.assertFalse(item['expertOnly'])
+                    answers = {choice: mod.resolve_b_layer_answer(item, {'answer': choice})['verdict'] for choice in item['options']}
+                    self.assertEqual(answers, {'yes': yes, 'no': decisive_no if decisive else no, 'cannot_tell': 'needs_review'})
+        for kind in ('CLAIM_VS_EVIDENCE', 'TERM_POLARITY'):
+            item = self.packet(questionKind=kind)
+            self.assertTrue(item['expertOnly'])
+            for choice in (real, spin, gold, fp):
+                self.assertEqual(mod.resolve_b_layer_answer(item, {'answer': choice})['verdict'], choice)
+            self.assertEqual(mod.resolve_b_layer_answer(item, {'answer': 'cannot_tell'})['verdict'], 'needs_review')
+        self.assertEqual(len(mod.B_LAYER_QUESTIONS), 7)
+        for kind in ('METHOD_STATED', 'DENOMINATOR_STATED', 'CITATION_EXISTS'):
+            question = self.packet(questionKind=kind)['question']
+            for words in ('explicitly', 'mortality at day 30', 'no exception'):
+                self.assertIn(words, question)
+
+    def test_the_rater_sees_whole_shuffled_spans_and_nothing_about_the_case(self):
+        item = self.packet()
+        self.assertEqual(set(item), {'schema', 'itemId', 'questionKind', 'question', 'options', 'expertOnly', 'decisiveOnNo',
+                                     'spans', 'computation'})
+        self.assertEqual(item['computation'], {'computed': '0.024', 'reported': '0.03', 'operands': []})
+        self.assertNotIn('computation', self.packet(codeVerification=None))
+        self.assertEqual({key for span in item['spans'] for key in span}, {'segmentId', 'text'})
+        self.assertEqual({span['text'] for span in item['spans']}, {span['text'] for span in self.ITEM['spans']})
+        self.assertEqual(item, self.packet())
+        self.assertGreater(len({tuple(span['segmentId'] for span in self.packet(seed)['spans']) for seed in 'abcde'}), 1)
+
+    def test_source_context_needs_the_item_or_its_paper(self):
+        ids = dict(paperHash='p', clusterId='c')
+        for key, shown in [('i1', True), (('p', 'c'), True), ('p:c', True), ('c', False)]:
+            self.assertEqual('sourceContext' in self.packet(source_context={key: 'text'}, **ids), shown)
+
+    def test_flags_keep_the_answers(self):
+        packet = mod.prepare_b_layer_packet([{**self.ITEM, 'itemId': f'i{n}'} for n in range(3)], seed='s')
+        result = mod.resolve_b_layer_packet(packet, [
+            {'itemId': 'i0', 'answer': 'yes', 'seconds': 181}, {'itemId': 'i1', 'answer': 'cannot_tell', 'seconds': 180},
+            {'itemId': 'i2', 'answer': 'yes', 'authorType': 'model'}])
+        self.assertEqual([row['verdict'] for row in result['verdicts']], ['pure_fp', 'needs_review', 'pure_fp'])
+        self.assertEqual([row['flags'] for row in result['verdicts']], [['slow_answer'], [], []])
+        self.assertEqual(result['flags'], ['cannot_tell_rate_high'])
+        self.assertEqual(result['verdicts'][2]['authorType'], 'model')
+
+    def test_bad_input(self):
+        for code, call in [('question_kind_invalid', lambda: self.packet(questionKind='OTHER')),
+                           ('b_layer_answer_invalid', lambda: mod.resolve_b_layer_answer(self.packet(), {'answer': 'maybe'}))]:
+            with self.assertRaisesRegex(mod.AdjudicationError, code):
+                call()
+
+
 class MissingPdfLibraryTests(unittest.TestCase):
     def test_from_evaluation_exits_2_when_pymupdf_is_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
