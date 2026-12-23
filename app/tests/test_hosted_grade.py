@@ -234,6 +234,14 @@ class MetricParityTests(unittest.TestCase):
                     dict(resultCoverage=dict(rejectedItems=[dict(code='model_refusal')]))]:
             self.assertFalse(can_score_result(dict(findings=raw, coverage=cov)))
 
+    def test_key_kind_js_parity(self):
+        grading = dict(items=[item('D1', 'detected', ['F1']), item('D2')], excludedMatches=[])
+        for kind in ('natural-partial', 'synthetic-complete'):
+            self.compare_js(FINDINGS, dict(KEY, keyKind=kind), grading)
+        natural = compute_run_metrics(project_hosted_findings(FINDINGS), dict(KEY, keyKind='natural-partial'), grading)
+        self.assertEqual((natural['keyKind'], natural['effectivePrecision'], natural['unmatched']),
+                         ('natural-partial', None, None))
+
 
 class KeyKindTests(unittest.TestCase):
     grading = dict(items=[item('D1', 'detected', ['F1']), item('D2')], excludedMatches=[])
