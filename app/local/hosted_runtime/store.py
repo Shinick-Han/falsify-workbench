@@ -33,6 +33,11 @@ KNOWN_PRESET_HASHES = {
 }
 _BLUE_JOBS = """ FROM jobs j INNER JOIN uploads u ON j.upload_id=u.id AND j.owner_id=u.owner_id
                  WHERE j.state='completed' AND j.role='blue'"""
+# archive_runs.grade_json also holds operator-only audit fields; only these leave through the archive API.
+PUBLIC_GRADE_FIELDS = ('T', 'detected', 'partial', 'missed', 'strictRecall', 'weightedScore', 'weightedRecall',
+                       'findingCount', 'matchedCount', 'excludedCount', 'effectivePrecision', 'unmatched', 'contradiction',
+                       'incomplete', 'cleanControl', 'cleanFlagCount', 'judgeModel', 'rubricHash', 'keyKind', 'keyVersion',
+                       'byType')
 TERMINAL_STATES = frozenset({'cancelled', 'completed', 'failed', 'interrupted'})
 ACTIVE_STATES = ('queued', 'running', 'cancelling')
 _UNSET = object()
@@ -283,6 +288,9 @@ class Store:
         def flag(key):
             return None if r[key] is None else bool(r[key])
 
+        grade = _load(r['grade_json'])
+        if grade is not None:
+            grade = {key: grade[key] for key in PUBLIC_GRADE_FIELDS if key in grade}
         return dict(archiveId=r['archive_id'], createdAt=r['created_at'], completedAt=r['completed_at'],
                     durationSec=r['duration_sec'], paperSlot='p_' + slot('paper_hash', 16), model=r['model'],
                     effort=r['effort'], promptLabel=r['prompt_label'], promptSlot='pr_' + slot('prompt_hash', 12),
@@ -291,7 +299,7 @@ class Store:
                     externalOracleReq=flag('external_oracle_req'), useEvidence=flag('use_evidence'),
                     maxCalls=r['max_calls'], harnessId=r['harness_id'], engineVersion=r['engine_version'],
                     findingCount=r['finding_count'], usage=_load(r['usage_json']), observed=_load(r['observed_json']),
-                    grade=_load(r['grade_json']), gradedAt=r['graded_at'])
+                    grade=grade, gradedAt=r['graded_at'])
 
     def list_archive_runs(self, limit=100, before=None):
         if type(limit) is not int or not 1 <= limit <= 100:

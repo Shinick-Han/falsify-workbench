@@ -384,12 +384,13 @@ class KeyKindTests(unittest.TestCase):
             self.assertEqual(len(grade_findings(dict(KEY, keyKind=kind), [])['items']), 2)
 
     def test_verification_fields_are_opt_in(self):
-        raw = [dict(FINDINGS[0], quoteStatus=' ' + 's' * 40, codeVerification=dict(status='error', reason='r', note='', x=1)),
+        proof = dict(status='error', reason='r', decision='CONDITIONAL', templateId='T1', grounding='span_locked', excuseHint=dict(kind='rounding'))
+        raw = [dict(FINDINGS[0], quoteStatus=' ' + 's' * 40, codeVerification=dict(proof, note='', operands=[1])),
                dict(FINDINGS[1], quoteStatus=' ', codeVerification='bad')]
         plain = project_hosted_findings(raw)
         self.assertFalse({'quoteStatus', 'codeVerification'} & set().union(*plain))
         self.assertEqual(project_hosted_findings(raw, include_verify=True), [
-            dict(plain[0], quoteStatus='s' * 40, codeVerification=dict(status='error', reason='r')), plain[1]])
+            dict(plain[0], quoteStatus='s' * 40, codeVerification=proof), plain[1]])
 
 
 class GradeHttpTests(unittest.TestCase):
