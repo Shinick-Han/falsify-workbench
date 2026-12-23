@@ -23,7 +23,8 @@ TRIAGE_SCHEMA = "falsify.mcp-workspace-triage.v1"
 MAX_WORKSPACE_PAPERS = 32
 MAX_SCAN_DEPTH = 2
 MASKED_REASON = "answer_key_name"
-MASK_NAME_PARTS = ("gold", "ledger", "answer", "answerkey", "solution", "red-plan", "whythard")
+MASK_NAME_PARTS = ("gold", "ledger", "answer", "answerkey", "solution", "red-plan", "whythard",
+                   "self-identity", "self_identity")
 _PRIORITY_WEIGHTS = {"D1": 5, "D2": 4, "D6": 4, "D4-1": 3, "D7": 5, "D5": 3, "D4-2": 3}
 _CHUNK = 1 << 20
 

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
+from oracle_firewall import build_self_identity_closure
 import retraction_watch_index as rw
 
 TITLE = 'Long-term changes in coastal flood risk'
@@ -74,6 +75,28 @@ class RetractionWatchTests(unittest.TestCase):
             self.assertIsNone(rw.lookup_retraction_watch(self.db, title=TITLE, **other))
         self.assertIsNone(rw.lookup_retraction_watch(self.db, title='Short title', year=2018))
         self.assertIsNone(rw.lookup_retraction_watch(self.db, pmid='0'))
+
+    def test_title_year_can_be_switched_off(self):
+        self.assertIsNone(rw.lookup_retraction_watch(self.db, title=TITLE, year=2018, allow_title_year=False))
+        self.assertEqual(rw.lookup_retraction_watch(self.db, pmid='12345', title=TITLE, year=2018, allow_title_year=False)['recordId'], '1')
+
+    def test_closure_lookup_works_from_either_side(self):
+        row = dict(recordId='1', originalDoi='10.1000/orig', retractionDoi='10.1000/notice', originalPmid='12345', retractionDate='2020-06-09')
+        for query in (dict(dois=['10.1000/ORIG']), dict(dois=['10.1000/notice']), dict(pmids=['12345']), dict(dois=['10.1000/orig'], pmids=['12345'])):
+            self.assertEqual(rw.lookup_retraction_watch_closure(self.db, **query), [row])
+        self.assertEqual(rw.lookup_retraction_watch_closure(self.db, dois=['10.1000/none']), [])
+        self.assertIsNone(rw.lookup_retraction_watch_closure(self.db.with_suffix('.missing'), dois=['10.1000/orig']))
+
+    def test_self_identity_joins_original_and_notice(self):
+        for seed in ('10.1000/orig', '10.1000/notice'):
+            built = build_self_identity_closure({'dois': [seed]}, metadata_fetcher=lambda *_id: [], rw_db=self.db)
+            self.assertEqual((built['dois'], built['noticeDois'], built['pmids']), (['10.1000/notice', '10.1000/orig'], ['10.1000/notice'], ['12345']))
+            self.assertEqual((built['firstDisclosureDate'], built['closureIncomplete']), ('2020-06-09', False))
+        with self.csv.open('a', encoding='utf-8', newline='') as out:
+            csv.writer(out).writerow(['20', 'Other', '10.1000/other', '10.1000/notice', '', '2018', '2020', 'Retraction', ''])
+        rw.build_retraction_watch_db(self.csv, self.db)
+        joint = build_self_identity_closure({'dois': ['10.1000/orig']}, metadata_fetcher=lambda *_id: [], rw_db=self.db)
+        self.assertEqual((joint['dois'], joint['closureIncomplete']), (['10.1000/notice', '10.1000/orig'], False))
 
     def test_reinstatement_nulls_and_metadata(self):
         for name in ('lifted', '6', '7', '8', '9'):

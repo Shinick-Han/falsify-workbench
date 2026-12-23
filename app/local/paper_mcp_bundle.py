@@ -7,6 +7,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 import zipfile
 
+from oracle_firewall import FirewallBlocked, open_firewall
 import paper_blue_sensor
 import paper_code_audit
 from paper_clinical_trials import (
@@ -17,7 +18,7 @@ from paper_clinical_trials import (
     fetch_trial_record,
 )
 from paper_evidence_blue import require_summary
-from paper_evidence_text import _open_pdf, _require_bound_pdf, list_references
+from paper_evidence_text import MAX_REF_LIMIT, _open_pdf, _require_bound_pdf, list_references
 from paper_external_grounding import (
     CROSSREF_404_NOTE,
     MISSING_MATCH_NOTE,
@@ -30,6 +31,7 @@ from paper_registry_identifiers import (
     MAX_LOOKUPS_LIMIT,
     TRUTHFULNESS_NOTE,
     extract_scientific_identifiers,
+    fetch_identifier_json,
     verify_identifiers_online,
 )
 from paper_figure_forensics import audit_figure_forensics
@@ -586,6 +588,13 @@ def run_blue_sensor_payload(
     return _compact_sensor_digest(res, include_argument_outline=include_argument_outline)
 
 
+def _fence_bibliography(bibliography, manuscript_date, firewall):
+    """Leave out retractions a benchmark manuscript could not know yet; the reviewer reads this reply directly."""
+    results = bibliography["results"]
+    paper_blue_sensor._merge_rw_and_finalize_retractions(results, None, manuscript_date, [], firewall)
+    bibliography["summary"]["retractedCount"] = sum(item["retracted"] is True for item in results)
+
+
 def verify_references_payload(
     store,
     paper_id,
@@ -593,6 +602,9 @@ def verify_references_payload(
     max_refs=25,
     include_claim_grounding=False,
     transport=None,
+    self_identity=None,
+    benchmark_mode=False,
+    manuscript_date=None,
 ):
     """Opt-in P2 bibliography verification (Crossref/EuropePMC) and optional claim grounding."""
     if type(max_refs) is not int or not 1 <= max_refs <= MAX_ORACLE_REFS:
@@ -601,13 +613,20 @@ def verify_references_payload(
         raise ValueError("include_claim_grounding")
     bound_id, actual_hash, summary, raw = _require_bound_pdf(paper_id, store)
     require_summary(summary, paper_id=bound_id, file_hash=file_hash)
-    refs = list_references(bound_id, offset=0, limit=max_refs, store=store).get("references") or []
+    firewall = open_firewall(self_identity, benchmark_mode=benchmark_mode, manuscript_date=manuscript_date,
+                             expected_file_hash=actual_hash)
+    refs = list_references(bound_id, offset=0, limit=MAX_REF_LIMIT if firewall else max_refs, store=store).get("references") or []
     active_transport = fetch_json if transport is None else transport
-    bibliography = verify_bibliography(refs, max_refs=max_refs, transport=active_transport)
+    bibliography = verify_bibliography(refs, max_refs=max_refs, transport=active_transport,
+                                       manuscript_date=manuscript_date, firewall=firewall)
+    if benchmark_mode:
+        _fence_bibliography(bibliography, manuscript_date, firewall)
     claim_groundings = None
     if include_claim_grounding:
         page_items = _read_pdf_page_items(raw, MAX_PDF_SUPP_PAGES)
-        claim_groundings = ground_cited_claims(page_items, refs, max_claims=12, transport=active_transport)
+        verified = {item["index"]: item for item in bibliography["results"] if item["status"] != "blocked_self"}
+        claim_groundings = ground_cited_claims(page_items, [item["parsed"] for item in verified.values()], max_claims=12,
+                                               transport=active_transport, verified=verified)
     out = {
         "schema": "falsify.mcp-reference-oracle.v1",
         "paperId": bound_id,
@@ -616,6 +635,8 @@ def verify_references_payload(
         "claimGroundings": claim_groundings,
         "limitations": f"{SCOPE_NOTE} {MISSING_MATCH_NOTE} {CROSSREF_404_NOTE}",
     }
+    if firewall is not None:
+        out["blockedSelfCount"] = firewall.blockedSelfCount
     _assert_no_red_keys(out)
     return out
 
@@ -625,6 +646,8 @@ def _fetch_trial_records_safe(trial_ids, transport):
     for nct in trial_ids:
         try:
             records.append(fetch_trial_record(nct, transport=transport))
+        except FirewallBlocked as blocked:
+            records.append({"nctId": nct, "status": str(blocked)})
         except Exception as exc:
             records.append({"nctId": nct, "status": "lookup_failed", "error": type(exc).__name__})
     return records
@@ -637,19 +660,27 @@ def verify_registries_payload(
     max_lookups=20,
     registry_transport=None,
     identifier_fetcher=None,
+    self_identity=None,
+    benchmark_mode=False,
+    manuscript_date=None,
 ):
     """Opt-in P2 ClinicalTrials.gov v2 and OSF/PROSPERO/GEO/PDB identifier verification."""
     if type(max_lookups) is not int or not 1 <= max_lookups <= MAX_LOOKUPS_LIMIT:
         raise ValueError("limit")
     bound_id, actual_hash, summary, raw = _require_bound_pdf(paper_id, store)
     require_summary(summary, paper_id=bound_id, file_hash=file_hash)
+    firewall = open_firewall(self_identity, benchmark_mode=benchmark_mode, manuscript_date=manuscript_date,
+                             expected_file_hash=actual_hash)
     page_items = _read_pdf_page_items(raw, MAX_PDF_SUPP_PAGES)
     full_text = "\n\n".join(item["text"] for item in page_items)
     trial_ids = extract_trial_ids(full_text)
     active_trial_transport = fetch_study_json if registry_transport is None else registry_transport
+    if firewall is not None:
+        active_trial_transport = firewall.wrap_transport(active_trial_transport)
+        identifier_fetcher = firewall.wrap_transport(identifier_fetcher or fetch_identifier_json)
     trial_records = _fetch_trial_records_safe(trial_ids, active_trial_transport)
     comp = (
-        compare_paper_with_registry(full_text, trial_records)
+        compare_paper_with_registry(full_text, trial_records, manuscript_date)
         if trial_records
         else {"status": "empty", "registryComparisons": [], "extractedSentenceCount": 0, "note": COMPARISON_FRAMING}
     )
@@ -669,5 +700,7 @@ def verify_registries_payload(
         "identifiers": identifiers,
         "limitations": f"{TRUTHFULNESS_NOTE} {COMPARISON_FRAMING}",
     }
+    if firewall is not None:
+        out["blockedSelfCount"] = firewall.blockedSelfCount
     _assert_no_red_keys(out)
     return out

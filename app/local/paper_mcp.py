@@ -30,6 +30,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
+from oracle_firewall import FirewallBlocked
 from paper_evidence_blue import require_summary
 
 MAX_PDF_BYTES = 25 * 1024 * 1024
@@ -140,7 +141,7 @@ def _guard(bound, file_hash, paper_id, action):
         payload = action()
     except KeyError:
         return _error("paper_evidence_unknown_id")
-    except ValueError as exc:
+    except (ValueError, FirewallBlocked) as exc:
         return _error(_fixed(exc))
     except Exception:
         return _error("paper_evidence_failed")
@@ -388,49 +389,87 @@ def _register_supplement_tools(server, store, binding, supplements):
         return result if isinstance(result, CallToolResult) else _ok(result)
 
 
-def _register_oracle_tools(server, store, binding):
+def _load_json_object(path):
+    if not path:
+        return None
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        raise ValueError("self_identity_invalid") from None
+    if not isinstance(value, dict):
+        raise ValueError("self_identity_invalid")
+    return value
+
+
+def _oracle_options(args):
+    """Per-paper oracle settings as a function of the file hash selected at call time.
+
+    --self-identity-map is {fileHash: {"selfIdentity": {...}, "manuscriptDate": "YYYY-MM-DD"}} and may
+    also map a hash straight to its identity; --self-identity and --manuscript-date apply otherwise.
+    """
+    if args.manuscript_date is not None:
+        from paper_external_grounding import _parse_manuscript_date
+        _parse_manuscript_date(args.manuscript_date)
+    single = _load_json_object(args.self_identity)
+    by_hash = {str(key).lower(): entry for key, entry in (_load_json_object(args.self_identity_map) or {}).items()}
+
+    def options(file_hash):
+        entry = by_hash.get(file_hash)
+        entry = entry if isinstance(entry, dict) else {"selfIdentity": single}
+        return {
+            "benchmark_mode": args.benchmark_mode,
+            "self_identity": entry.get("selfIdentity", entry),
+            "manuscript_date": entry.get("manuscriptDate", args.manuscript_date),
+        }
+    return options
+
+
+def _register_oracle_tools(server, store, binding, oracle_options=None):
     from paper_mcp_bundle import verify_references_payload, verify_registries_payload
+
+    def options():
+        return oracle_options(binding.file_hash) if oracle_options else {}
 
     @server.tool(annotations=_ORACLE_READONLY)
     def verify_references(paperId: str, maxRefs: int = 25, includeClaimGrounding: bool = False) -> CallToolResult:
         """Verify bibliography references and retractions via bounded P2 Crossref/EuropePMC lookups. Read-only."""
-        result = _guard_bound(binding, paperId, lambda: verify_references_payload(store, paperId, binding.file_hash, max_refs=maxRefs, include_claim_grounding=includeClaimGrounding))
+        result = _guard_bound(binding, paperId, lambda: verify_references_payload(store, paperId, binding.file_hash, max_refs=maxRefs, include_claim_grounding=includeClaimGrounding, **options()))
         return result if isinstance(result, CallToolResult) else _ok(result)
 
     @server.tool(annotations=_ORACLE_READONLY)
     def verify_registries(paperId: str, maxLookups: int = 20) -> CallToolResult:
         """Verify ClinicalTrials.gov, OSF, PROSPERO, GEO, and PDB identifiers via bounded P2 lookups. Read-only."""
-        result = _guard_bound(binding, paperId, lambda: verify_registries_payload(store, paperId, binding.file_hash, max_lookups=maxLookups))
+        result = _guard_bound(binding, paperId, lambda: verify_registries_payload(store, paperId, binding.file_hash, max_lookups=maxLookups, **options()))
         return result if isinstance(result, CallToolResult) else _ok(result)
 
 
-def _compose(server, store, binding, enable_analysis=False, supplements=None, enable_oracle=False):
+def _compose(server, store, binding, enable_analysis=False, supplements=None, enable_oracle=False, oracle_options=None):
     _register_core_tools(server, store, binding)
     if enable_analysis:
         _register_analysis_tools(server, store, binding)
     if supplements:
         _register_supplement_tools(server, store, binding, supplements)
     if enable_oracle:
-        _register_oracle_tools(server, store, binding)
+        _register_oracle_tools(server, store, binding, oracle_options)
     return server
 
 
-def build_server(store, paper_id, file_hash, enable_analysis=False, supplements=None, enable_oracle=False):
+def build_server(store, paper_id, file_hash, enable_analysis=False, supplements=None, enable_oracle=False, oracle_options=None):
     """FastMCP stdio app bound to one prepared paper. No write or browse tool is registered."""
     selected = {"paperId": paper_id, "fileHash": file_hash}
     if supplements:
         selected["supplementCount"] = len(supplements)
     server = FastMCP(name=SERVER_NAME, instructions=INSTRUCTIONS + "\nSelected PDF: " + json.dumps(selected), log_level="ERROR")
-    return _compose(server, store, _FixedBinding(paper_id, file_hash), enable_analysis, supplements, enable_oracle)
+    return _compose(server, store, _FixedBinding(paper_id, file_hash), enable_analysis, supplements, enable_oracle, oracle_options)
 
 
-def build_workspace_server(session, enable_analysis=False, supplements=None, enable_oracle=False):
+def build_workspace_server(session, enable_analysis=False, supplements=None, enable_oracle=False, oracle_options=None):
     """FastMCP stdio app bound to one workspace scan. The selection is resolved per call."""
     from paper_mcp_workspace import register_workspace_tools
 
     session.startup_supplements = tuple(supplements or ())
     server = FastMCP(name=SERVER_NAME, instructions=WORKSPACE_INSTRUCTIONS, log_level="ERROR")
-    _compose(server, session.store, session, enable_analysis, None, enable_oracle)
+    _compose(server, session.store, session, enable_analysis, None, enable_oracle, oracle_options)
     _register_supplement_tools(server, session.store, session, supplements)
     return register_workspace_tools(server, session)
 
@@ -442,6 +481,10 @@ def _parser():
     parser.add_argument('--analysis', action='store_true', help='Enable explicit local OCR/chart model tools; models run only on demand.')
     parser.add_argument("--supplement", action="append", default=[], help="Read-only startup supplement file path (repeatable, max 12 files / 25 MiB total).")
     parser.add_argument("--oracle", action="store_true", help="Enable opt-in P2 Crossref/EuropePMC/ClinicalTrials/OSF/GEO/PDB lookup tools.")
+    parser.add_argument("--benchmark-mode", action="store_true", help="Refuse every lookup without a complete self identity and manuscript date for the selected PDF.")
+    parser.add_argument("--self-identity", metavar="JSON", help="Self-identity file of the PDF; its own records, versions and notices are blocked.")
+    parser.add_argument("--self-identity-map", metavar="JSON", help="Self identities and manuscript dates keyed by PDF SHA-256, for --workspace.")
+    parser.add_argument("--manuscript-date", metavar="DATE", help="Manuscript date as YYYY, YYYY-MM or YYYY-MM-DD.")
     return parser
 
 
@@ -460,6 +503,7 @@ def _single_server(args):
         enable_analysis=args.analysis,
         supplements=supplements,
         enable_oracle=args.oracle,
+        oracle_options=_oracle_options(args),
     )
 
 
@@ -473,6 +517,7 @@ def _workspace_server(args):
         enable_analysis=args.analysis,
         supplements=load_workspace_supplements(args.supplement),
         enable_oracle=args.oracle,
+        oracle_options=_oracle_options(args),
     )
 
 

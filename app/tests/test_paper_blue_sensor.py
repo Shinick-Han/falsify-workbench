@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pymupdf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "local"))
+from oracle_firewall import OracleFirewall
 import paper_blue_sensor as sensor
 import paper_evidence as pe
 import paper_evidence_http as http
@@ -644,6 +645,31 @@ class OracleIntegrationTests(unittest.TestCase):
         expired = self.run_sensor(self.transport, oracle_deadline_seconds=0)["oraclePack"]
         self.assertIs(expired["oracle"]["partialTimeout"], True)
         self.assertEqual(expired["claimGroundings"], [])
+
+    def test_verified_references_and_self_count(self):
+        report = self.run_sensor(self.transport)
+        self.assertEqual(report["oraclePack"]["verifiedReferences"], [{
+            "index": 1, "provider": "europepmc", "doi": "10.1000/time1", "title": "Effects of aspirin on cardiovascular mortality",
+            "authors": "Smith J", "year": 2021}])
+        self.assertNotIn("blockedSelfCount", report["oraclePack"]["oracle"])
+        own = {"dois": ["10.1000/time1"]}
+        blocked = self.run_sensor(self.transport, self_identity=own)["oraclePack"]
+        self.assertEqual((blocked["verifiedReferences"], blocked["retractedReferences"]), ([], []))
+        self.assertEqual(blocked["oracle"]["blockedSelfCount"], 1)
+
+    def test_self_references_do_not_use_the_quota(self):
+        own = [dict(index=i, pageIndex=0, rawText=f"[{i}] doi:10.1000/self", doi="10.1000/self") for i in range(1, 4)]
+        firewall = OracleFirewall({"dois": ["10.1000/self"]})
+        with patch.object(sensor, "list_references", return_value={"references": [*own, dict(index=4, rawText=_CITATION_LINE)]}):
+            self.assertEqual([ref["index"] for ref in sensor._oracle_refs("id", [], self.store, 1, firewall)], [4])
+        self.assertEqual(firewall.blockedSelfCount, 3)
+
+    def test_title_and_year_are_not_enough_for_a_benchmark_snapshot_hit(self):
+        for benchmark in (False, True):
+            firewall = OracleFirewall({"dois": ["10.1000/self"], "fileHash": "a" * 64, "closureIncomplete": False}, benchmark_mode=benchmark)
+            with patch.object(sensor, "lookup_retraction_watch", return_value=None) as lookup:
+                sensor._rw_lookup("snapshot", {}, firewall)
+            self.assertIs(lookup.call_args.kwargs["allow_title_year"], not benchmark)
 
     def test_epmc_search_and_xml_share_throttle(self):
         for first, second in [("europepmc", "europepmc_xml"), ("europepmc_xml", "europepmc")]:

@@ -1,5 +1,6 @@
 """BLUE Layer 0 offline PDF forensic sensor with optional P2 external oracle pack."""
 from datetime import datetime, timezone
+import hashlib
 import json
 import re
 import time
@@ -7,6 +8,7 @@ from urllib.parse import quote, urlsplit
 
 import pymupdf
 
+from oracle_firewall import FirewallBlocked, open_firewall
 from paper_clinical_trials import (
     compare_paper_with_registry,
     extract_trial_ids,
@@ -32,9 +34,9 @@ from paper_argument_outline import audit_argument_outline
 from paper_claim_entailment import build_claim_groundings
 from retraction_watch_index import lookup_retraction_watch
 from paper_external_grounding import (
-    _RAW_RETRACTION_ACK_RE, _certainly_after, _try_partial_date, _clean_doi, _doi_matches, _with_epmc_pmcid,
+    _RAW_RETRACTION_ACK_RE, _RETRACTED_TITLE_RE, _EOC_TITLE_RE, _certainly_after, _try_partial_date, _clean_doi, _doi_matches, _with_epmc_pmcid,
     _fetch_api_json, _collect_chronology, _summarize_bib_results, _verify_one, _remaining,
-    parallel_lookups,
+    blocked_reference, parallel_lookups,
     _compare_record,
     _is_chimera_mismatch,
     _parse_manuscript_date,
@@ -50,6 +52,7 @@ from paper_meta_and_table_audit import audit_meta_and_tables
 from paper_pdf_security_forensics import audit_pdf_security
 from paper_registry_identifiers import (
     audit_identifiers_offline,
+    fetch_identifier_json,
     verify_identifiers_online,
 )
 from paper_stat_audit import audit_paper_statistics
@@ -785,6 +788,8 @@ def _call_datacite(doi, bib_transport):
                 return 200, res[0], res[1]
             return None, None, None
         return _fetch_datacite_json(path)
+    except FirewallBlocked:
+        raise
     except Exception:
         return None, None, None
 
@@ -848,7 +853,11 @@ def _apply_datacite_fallback(bib_results, bib_transport):
         if not doi:
             updated.append(item)
             continue
-        status, data, sha = _call_datacite(doi, bib_transport)
+        try:
+            status, data, sha = _call_datacite(doi, bib_transport)
+        except FirewallBlocked as blocked:
+            updated.append(blocked_reference(item["parsed"], str(blocked)))
+            continue
         at = datetime.now(timezone.utc).isoformat()
         if status == 200:
             dc_rec = _normalize_datacite_record(data, sha, at)
@@ -955,12 +964,14 @@ def _oracle_bib_signals(results, entries):
 def _trial_record(nct, transport):
     try:
         return fetch_trial_record(nct, transport=transport or fetch_study_json)
+    except FirewallBlocked as blocked:
+        return {"nctId": nct, "status": str(blocked)}
     except Exception:
         return {"nctId": nct, "status": "lookup_failed"}
 
 
-def _oracle_trial_checks(full_text, records, hosted):
-    comp = compare_paper_with_registry(full_text, records)
+def _oracle_trial_checks(full_text, records, hosted, manuscript_date=None):
+    comp = compare_paper_with_registry(full_text, records, manuscript_date)
     signals = []
     for rec in comp.get("registryComparisons", []):
         for flag in rec.get("flags", []):
@@ -976,16 +987,19 @@ def _oracle_trial_checks(full_text, records, hosted):
                     {"nctId": rec.get("nctId"), "excerpt": excerpt},
                     comparison,
                 ))
+                signals[-1]["postPublicationSource"] = bool(rec.get("postPublicationSource"))
     return signals, comp.get("registryComparisons", [])
 
 
-def _oracle_refs(paper_id, entries, store, limit):
+def _oracle_refs(paper_id, entries, store, limit, firewall=None):
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("max_refs_bound")
     refs = list_references(paper_id, offset=0, limit=200, store=store).get("references") or []
     if not refs:
         refs = [{"index": e["index"], "pageIndex": e["pageIndex"], "rawText": e["rawText"],
                  "doi": e["dois"][0] if e["dois"] else None, "year": e["year"]} for e in entries[:200]]
+    if firewall is not None:
+        refs, _blocked = firewall.split_references(refs)
 
     def priority(ref):
         if ref.get("doi") or _VALID_DOI_RE.search(ref["rawText"]):
@@ -1053,11 +1067,17 @@ def _scheduled_oracle(refs, trials, transport, deadline, cancelled, manuscript_d
     return out, hints, records, len(completed) < len(jobs) and time.monotonic() >= deadline
 
 
-def _rw_lookup(db, item):
+def _rw_lookup(db, item, firewall=None):
+    if db is None:
+        return {}
     parsed, record = item.get("parsed") or {}, item.get("retrievedRecord") or {}
-    return lookup_retraction_watch(db, doi=parsed.get("doi") or record.get("doi"),
+    hit = lookup_retraction_watch(db, doi=parsed.get("doi") or record.get("doi"),
         pmid=parsed.get("pmid") or record.get("pmid"), title=record.get("title") or parsed.get("title"),
-        year=record.get("year") or parsed.get("year")) or {}
+        year=record.get("year") or parsed.get("year"),
+        allow_title_year=firewall is None or not firewall.benchmark_mode) or {}
+    if firewall is not None:
+        firewall.check_request(hit.get("originalDoi"), hit.get("retractionDoi"))
+    return hit
 
 
 def _retraction_sources(item, hit):
@@ -1102,11 +1122,44 @@ def _acknowledged(item, hit):
             or _RAW_RETRACTION_ACK_RE.search(item.get("rawText") or ""))
 
 
-def _merge_rw_and_finalize_retractions(results, db, manuscript_date, hints):
+def _date_exclusion(firewall, manuscript, parts, source):
+    """Hint kind for a notice the manuscript could not cite, or None to keep the notice active."""
+    if manuscript and parts and _certainly_after(parts, manuscript):
+        return "retracted_after_manuscript"
+    reason = firewall.date_exclusion(source.get("date")) if firewall is not None else None
+    return "retracted_after_manuscript" if reason == "after_manuscript" else reason
+
+
+def _hide_excluded_retraction(item):
+    """Drop the retraction marks a provider added to a record after the manuscript date."""
+    record = item.get("retrievedRecord") or {}
+    title = record.get("title") or ""
+    clean = _EOC_TITLE_RE.sub("", _RETRACTED_TITLE_RE.sub("", title)).lstrip(" :")
+    for details in filter(None, (item.get("matchDetails"), item.get("mismatchDetails"))):
+        details["retrievedTitle"] = clean
+    if not record:
+        return
+    record.update(title=clean, retracted=False, retractionType=None, retractionDetails=None)
+    if title != clean and record.get("text"):
+        record["text"] = record["text"].replace(title, clean, 1)
+        record["textSha256"] = hashlib.sha256(record["text"].encode("utf-8")).hexdigest()
+
+
+def _rw_hits(results, db, firewall):
+    """(item, Retraction Watch hit) for each entry the firewall lets through."""
+    for item in results:
+        if item.get("status") == "blocked_self":
+            continue
+        try:
+            yield item, _rw_lookup(db, item, firewall)
+        except FirewallBlocked as blocked:
+            item.update(blocked_reference(item["parsed"], str(blocked)))
+
+
+def _merge_rw_and_finalize_retractions(results, db, manuscript_date, hints, firewall=None):
     manuscript = _parse_manuscript_date(manuscript_date) if manuscript_date else None
     hits = 0
-    for item in results:
-        hit = _rw_lookup(db, item) if db is not None else {}
+    for item, hit in _rw_hits(results, db, firewall):
         if hit.get("matched"):
             hits += 1
             item["rwChecked"] = True
@@ -1116,16 +1169,19 @@ def _merge_rw_and_finalize_retractions(results, db, manuscript_date, hints):
         else:
             for kind, parts, source in _coalesced_events(item, hit):
                 provider = source.get("provider") or item.get("provider")
-                if manuscript and parts and _certainly_after(parts, manuscript):
-                    hints.append(dict(family="D2", kind="retracted_after_manuscript", advisoryOnly=True,
+                excluded = _date_exclusion(firewall, manuscript, parts, source)
+                if excluded:
+                    hints.append(dict(family="D2", kind=excluded, advisoryOnly=True,
                                       refIndex=item.get("index"), manuscriptDate=manuscript_date, provider=provider,
-                                      retractionDate=source["date"], retractionType=kind))
+                                      retractionDate=source.get("date"), retractionType=kind))
                 else:
                     active.append(source)
                     providers.setdefault(kind, provider)
         rtype = "retraction" if "retraction" in providers else next(iter(providers), None)
         item.update(retracted=bool(active), retractionType=rtype, retractionProvider=providers.get(rtype),
                     retractionDetails={"sources": active} if active else None)
+        if firewall is not None and firewall.benchmark_mode and not active:
+            _hide_excluded_retraction(item)
     return hits
 
 
@@ -1153,8 +1209,23 @@ def _oracle_groundings(pages, results, deadline, cancelled, transport):
     return build_claim_groundings(pages, parsed, verified, deadline=deadline, cancelled=cancelled, xml_transport=transport)
 
 
-def _bibliography_summary(bib_out, dc_count, retracted_refs):
+def _verified_references(results):
+    """Bibliography records a review may rely on: found in an index and past the firewall."""
+    verified = []
+    for item in results:
+        if item.get("status") in ("verified_match", "verified_by_metadata", "verified_by_datacite"):
+            record = item.get("retrievedRecord") or {}
+            verified.append({"index": item.get("index"), "provider": record.get("provider") or item.get("provider"),
+                             **{key: record.get(key) for key in ("doi", "title", "authors", "year")}})
+    return verified
+
+
+def _bibliography_summary(bib_out, dc_count, retracted_refs, results=()):
     counts = dict(bib_out.get("summary") or {})
+    blocked = sum(item.get("status") == "blocked_self" for item in results)
+    if blocked:  # an entry blocked after the first summary leaves the not-found count
+        still_missing = sum(item.get("status") == "doi_not_found_in_crossref" for item in results)
+        counts.update(blockedSelf=blocked, doiNotFoundInCrossref=still_missing + dc_count)
     if dc_count:
         counts["verifiedByDatacite"] = dc_count
         counts["doiNotFoundInCrossref"] = max(0, counts.get("doiNotFoundInCrossref", 0) - dc_count)
@@ -1164,18 +1235,29 @@ def _bibliography_summary(bib_out, dc_count, retracted_refs):
     return counts
 
 
+def _checked_registry_identifiers(extracted, transport, firewall):
+    if firewall is not None:
+        transport = firewall.wrap_transport(transport or fetch_identifier_json)
+    return verify_identifiers_online(extracted or {}, transport=transport)
+
+
 def _run_external_oracle(
     paper_id, entries, page_texts, store, bib_transport, trial_transport,
     *, body_page_texts, fulltext_transport, retraction_watch_db,
     extracted_identifiers=None, identifier_transport=None, manuscript_date=None,
     max_oracle_refs=MAX_ORACLE_REFS, oracle_deadline_seconds=None, include_registry_identifiers=True, cancelled=None,
+    self_identity=None, benchmark_mode=False, file_hash=None,
 ):
+    firewall = open_firewall(self_identity, benchmark_mode=benchmark_mode, manuscript_date=manuscript_date,
+                             expected_file_hash=file_hash)
     deadline = time.monotonic() + oracle_deadline_seconds if oracle_deadline_seconds is not None else None
-    refs = _oracle_refs(paper_id, entries, store, max_oracle_refs)
+    refs = _oracle_refs(paper_id, entries, store, max_oracle_refs, firewall)
     full_text = "\n\n".join(txt for _p, txt in page_texts)
     trials = extract_trial_ids(full_text)
     end = deadline if deadline is not None else float("inf")
     transport = _oracle_transport(bib_transport, trial_transport, fulltext_transport, end, cancelled)
+    if firewall is not None:
+        transport = firewall.wrap_transport(transport)
     if deadline is not None or cancelled is not None:
         bib_out, citation_hints, records, bib_timed_out = _scheduled_oracle(
             refs, trials, transport, end, cancelled, manuscript_date)
@@ -1185,22 +1267,25 @@ def _run_external_oracle(
         bib_out, citation_hints = _verified_bibliography(refs, transport, manuscript_date, max_oracle_refs)
         updated_results, dc_count = _apply_datacite_fallback(bib_out.get("results", []), transport)
         records = [_trial_record(nct, lambda path: transport("clinicaltrials", path)) for nct in trials]
-    rw_hits = _merge_rw_and_finalize_retractions(updated_results, retraction_watch_db, manuscript_date, citation_hints)
+    rw_hits = _merge_rw_and_finalize_retractions(updated_results, retraction_watch_db, manuscript_date, citation_hints, firewall)
     bib_signals, mismatched, retracted_refs = _oracle_bib_signals(updated_results, entries)
-    bib_summary = _bibliography_summary(bib_out, dc_count, retracted_refs)
+    bib_summary = _bibliography_summary(bib_out, dc_count, retracted_refs, updated_results)
     groundings, xml_timed_out = _oracle_groundings(body_page_texts, updated_results, deadline, cancelled, transport)
     counts = _oracle_counts(updated_results, bib_signals, bib_timed_out or xml_timed_out,
                             rw_hits=rw_hits, groundings=groundings)
-    trial_signals, registry_comparisons = _oracle_trial_checks(full_text, records, deadline is not None)
-    id_res = (verify_identifiers_online(extracted_identifiers or {}, transport=identifier_transport)
+    trial_signals, registry_comparisons = _oracle_trial_checks(full_text, records, deadline is not None, manuscript_date)
+    id_res = (_checked_registry_identifiers(extracted_identifiers, identifier_transport, firewall)
               if include_registry_identifiers else {})
     id_signals = id_res.get("signals", [])
+    if firewall is not None:
+        counts["blockedSelfCount"] = firewall.blockedSelfCount
     oracle_pack = {
         "tier": "P2",
         "claimGroundings": groundings, "oracle": counts,
         "bibliographySummary": {"status": bib_out.get("status"), "checkedCount": bib_out.get("checkedCount", 0), "counts": bib_summary},
         "mismatchedReferences": mismatched[:max_oracle_refs],
         "retractedReferences": retracted_refs[:max_oracle_refs],
+        "verifiedReferences": _verified_references(updated_results),
         "registryComparisons": registry_comparisons,
         "identifierChecks": {k: v for k, v in id_res.items() if k != "signals"},
     }
@@ -1503,8 +1588,14 @@ def run_blue_sensor(
     include_argument_outline=False,
     include_meta_and_tables=False,
     include_pdf_security=False,
+    self_identity=None,
+    benchmark_mode=False,
 ):
-    """Run BLUE Layer 0 offline PDF forensic sensor (and opt-in P2 oracle pack)."""
+    """Run BLUE Layer 0 offline PDF forensic sensor (and opt-in P2 oracle pack).
+
+    self_identity keeps the paper's own records, versions and notices out of the oracle pack.
+    benchmark_mode requires a complete one for this file plus manuscript_date before any lookup.
+    """
     _validate_sensor_args(
         max_signals,
         (
@@ -1515,6 +1606,7 @@ def run_blue_sensor(
             ("include_argument_outline", include_argument_outline),
             ("include_meta_and_tables", include_meta_and_tables),
             ("include_pdf_security", include_pdf_security),
+            ("benchmark_mode", benchmark_mode),
         ),
     )
     _validate_manuscript_date(manuscript_date)
@@ -1541,7 +1633,7 @@ def run_blue_sensor(
             extracted_identifiers=extracted_identifiers, identifier_transport=identifier_transport,
             manuscript_date=manuscript_date, max_oracle_refs=max_oracle_refs,
             oracle_deadline_seconds=oracle_deadline_seconds, include_registry_identifiers=include_registry_identifiers,
-            cancelled=cancelled,
+            cancelled=cancelled, self_identity=self_identity, benchmark_mode=benchmark_mode, file_hash=actual_hash,
         )
         if include_external_oracle else ([], None, [])
     )

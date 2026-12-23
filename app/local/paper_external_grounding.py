@@ -13,6 +13,8 @@ import ssl
 import time
 from urllib.parse import quote, urlencode
 
+from oracle_firewall import FirewallBlocked, extract_closure_relations  # noqa: F401  (closure API of this module)
+
 PROVIDERS = ('crossref', 'europepmc', 'openalex')
 HOSTS = {
     'crossref': 'api.crossref.org',
@@ -201,6 +203,8 @@ def _error_code(error):
 def _call_transport(transport, provider, path):
     try:
         result = transport(provider, path)
+    except FirewallBlocked:
+        raise
     except ValueError as error:
         if str(error) == 'api_status_404':
             return 404, None, hashlib.sha256(b'').hexdigest(), None
@@ -424,7 +428,7 @@ def _title_retraction_kind(title):
 
 def _collect_crossref_updates(row):
     for field in ('update-to', 'updated-by'):
-        for item in _dict_items(row.get(field))[:10]:
+        for item in _dict_items(row.get(field)):
             utype = plain(item.get('type')).lower()
             if utype in _RETRACTION_UPDATE_TYPES:
                 kind = 'expression_of_concern' if utype in _EOC_UPDATE_TYPES else 'retraction'
@@ -441,7 +445,7 @@ def _collect_crossref_relations(row):
     for key in ('is-retracted-by', 'has-retraction'):
         items = _dict_items(rel.get(key)) if isinstance(rel, dict) else []
         if items:
-            yield dict(source=f'relation.{key}', ids=[plain(x['id']) for x in items[:5] if x.get('id')], retractionType='retraction')
+            yield dict(source=f'relation.{key}', ids=[plain(x['id']) for x in items if x.get('id')], retractionType='retraction')
 
 
 def _retraction_info(provider, title, details):
@@ -1117,10 +1121,20 @@ def _verify_metadata_entry(parsed, transport):
     return _annotate_bibliography_entry(parsed, result, transport, crossref_fact, europepmc_fact)
 
 
+def blocked_reference(parsed, status='blocked_self'):
+    """Terminal result of a reference the self-identity firewall stopped; it holds no provider data."""
+    return {'index': parsed['index'], 'rawText': parsed['rawText'], 'parsed': parsed, 'requests': [], 'status': status,
+            'provider': None, 'responseSha256': None, 'retrievedAt': None, 'retrievedRecord': None,
+            'retracted': False, 'retractionType': None, 'scope': SCOPE_NOTE}
+
+
 def _verify_one(parsed, transport):
-    if parsed['doi']:
-        return _verify_doi_entry(parsed, transport)
-    return _verify_metadata_entry(parsed, transport)
+    try:
+        if parsed['doi']:
+            return _verify_doi_entry(parsed, transport)
+        return _verify_metadata_entry(parsed, transport)
+    except FirewallBlocked as blocked:
+        return blocked_reference(parsed, str(blocked))
 
 
 def _summary_counts():
@@ -1158,11 +1172,14 @@ def _summarize_bib_results(results, truncated):
         if tier_key:
             counts[tier_key] += 1
         counts['openAlexCalls'] += _count_openalex_calls(item)
+    blocked = sum(item['status'] == 'blocked_self' for item in results)
+    if blocked:
+        counts['blockedSelf'] = blocked
     non_failed = len(results) - counts['lookupFailed']
     status = 'completed' if non_failed == len(results) else 'partial' if non_failed > 0 else 'failed'
     return {
         'status': status,
-        'checkedCount': len(results),
+        'checkedCount': len(results) - blocked,
         'truncated': truncated,
         'summary': counts,
         'results': results,
@@ -1301,22 +1318,28 @@ def parallel_lookups(items, lookup, deadline=None, cancelled=None):
     return [done[i] for i in sorted(done)]
 
 
-def verify_bibliography(references, *, max_refs=25, transport=fetch_json, manuscript_date=None):
+def verify_bibliography(references, *, max_refs=25, transport=fetch_json, manuscript_date=None, firewall=None):
     """Verify up to max_refs (1..50) bibliography entries against Crossref and Europe PMC.
 
     OpenAlex is queried only when those two do not both return a consistent match, and each
     such call counts toward the same per-run reference limit. manuscript_date, when given as
-    YYYY, YYYY-MM, or YYYY-MM-DD, adds advisory triageHints and is never a defect.
+    YYYY, YYYY-MM, or YYYY-MM-DD, adds advisory triageHints and is never a defect. References that
+    firewall recognizes as the paper itself end as blocked_self before the limit is applied.
     """
     manuscript_parts = _parse_manuscript_date(manuscript_date) if manuscript_date is not None else None
     if type(max_refs) is not int or not 1 <= max_refs <= MAX_REFS:
         raise ValueError('max_refs_bound')
     if not isinstance(references, list):
         raise ValueError('references_invalid')
+    blocked = []
+    if firewall is not None:
+        references, blocked = firewall.split_references(references)
+        transport = firewall.wrap_transport(transport)
     sliced = [parse_reference_entry(r) for r in references[:max_refs]]
-    if not sliced:
+    if not sliced and not blocked:
         return _empty_bibliography(manuscript_parts)
     results = parallel_lookups(sliced, lambda p: _verify_one(p, transport))
+    results += [blocked_reference(parse_reference_entry(r)) for r in blocked]
     hints = _collect_chronology(results, manuscript_date, manuscript_parts)
     out = _summarize_bib_results(results, len(references) > max_refs)
     if hints is not None:
@@ -1443,8 +1466,11 @@ def _collect_prioritized_claims(segments_or_text, parsed_refs):
     return candidates, ref_by_index
 
 
-def ground_cited_claims(segments_or_text, references, *, max_claims=12, transport=fetch_json):
-    """Link prioritized quantitative/causal citing sentences to bounded retrieved abstracts (T2)."""
+def ground_cited_claims(segments_or_text, references, *, max_claims=12, transport=fetch_json, verified=None):
+    """Link prioritized quantitative/causal citing sentences to bounded retrieved abstracts (T2).
+
+    verified maps reference indices to finished _verify_one results, which are used without a new lookup.
+    """
     if type(max_claims) is not int or not 1 <= max_claims <= MAX_CLAIMS:
         raise ValueError('max_claims_bound')
     if not isinstance(references, list):
@@ -1452,10 +1478,11 @@ def ground_cited_claims(segments_or_text, references, *, max_claims=12, transpor
     parsed_refs = _normalize_ref_indices([parse_reference_entry(r) for r in references])
     candidates, ref_by_index = _collect_prioritized_claims(segments_or_text, parsed_refs)
     selected = candidates[:max_claims]
-    unique_indices = list(dict.fromkeys(c[4] for c in selected if c[4] in ref_by_index))
+    verified_map = dict(verified or {})
+    unique_indices = list(dict.fromkeys(c[4] for c in selected if c[4] in ref_by_index and c[4] not in verified_map))
     with ThreadPoolExecutor(max_workers=4) as pool:
         verified_list = list(pool.map(lambda idx: (idx, _verify_one(ref_by_index[idx], transport)), unique_indices))
-    verified_map = dict(verified_list)
+    verified_map.update(verified_list)
     groundings = []
     for neg_score, _order, seg_id, sentence, ref_idx, marker in selected:
         v = verified_map.get(ref_idx)

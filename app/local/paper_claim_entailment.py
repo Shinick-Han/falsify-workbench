@@ -1,6 +1,7 @@
 """Rank source passages for review of verified citations."""
 import json, re, time
 from xml.parsers import expat
+from oracle_firewall import FirewallBlocked
 import paper_external_grounding as peg
 from paper_evidence_text import _REF_HEADING, _POST_REF_HEADING
 
@@ -94,6 +95,8 @@ def _fetch(ids, deadline, cancelled, transport):
             if isinstance(data, tuple):
                 data = data[1] if data[0] == 200 else None
             return pmcid, data, False
+        except FirewallBlocked as blocked:
+            return pmcid, blocked, False
         except Exception as exc:
             return pmcid, None, isinstance(exc, TimeoutError)
     if not ids or (deadline is not None and deadline - time.monotonic() < 5):
@@ -109,6 +112,8 @@ def build_claim_groundings(page_texts, parsed_refs, verified_by_index, *, max_cl
     xml, timed_out = _fetch(list(ids)[:max_fulltexts], deadline, cancelled, xml_transport)
     items = []
     for page, sentence, idx, marker, rec, pmcid in claims:
+        if isinstance(xml.get(pmcid), FirewallBlocked):
+            continue
         try:
             evidence = extract_relevant_passages(xml[pmcid], sentence) if xml.get(pmcid) else None
         except (ValueError, LookupError):

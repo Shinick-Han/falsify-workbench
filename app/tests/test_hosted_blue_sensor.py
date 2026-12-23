@@ -5,7 +5,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -17,6 +17,7 @@ import blue_report_validate
 import blue_service
 from hosted_runtime.blue_sensor_bridge import annotate_quote_status, format_sensor_advisory, format_specialist_advisory
 from hosted_runtime.blue_sensor_bridge import run_hosted_blue_sensor, summarize_sensor
+from hosted_runtime.service import ServiceError, _accepts_verified_citations
 
 MARKER = 'UNVERIFIED_LAYER0_FORENSIC_SIGNALS_V1'
 QUOTE = 't(38) = 1.10, p = 0.004'
@@ -162,6 +163,56 @@ class HostedBlueSensorTests(BaseRuntimeTest):
             job = self.review()
         self.assertEqual(job['state'], 'cancelled', job)
         self.assertEqual(provider.prompts, [])
+
+
+    def benchmark(self, **options):
+        own = {'fileHash': self.uploaded['sha256'], 'closureIncomplete': False, 'dois': ['10.1234/self']}
+        body = {'role': 'blue', 'externalOracle': True, 'benchmarkMode': True, 'manuscriptDate': '2020-01-01', 'selfIdentity': own, **options}
+        return self.body(self.uploaded, **{key: value for key, value in body.items() if value is not None})
+
+    def test_benchmark_requests_without_a_usable_identity_are_refused(self):
+        own = self.benchmark()['selfIdentity']
+        bad = [dict(selfIdentity=None), dict(manuscriptDate=None), dict(manuscriptDate='2020-13'), dict(useEvidence=False),
+               dict(benchmarkMode='true'), dict(role='red', externalOracle=None),
+               *(dict(selfIdentity={**own, 'closureIncomplete': value}) for value in (True, 'true', None)),
+               dict(selfIdentity={**own, 'fileHash': 'b' * 64}), dict(selfIdentity={'fileHash': own['fileHash'], 'dois': own['dois']})]
+        with patch.object(self.runtime, '_schedule') as schedule, patch.object(self.runtime.store, 'create_job') as create, \
+                patch.object(self.runtime.store, 'get_upload', wraps=self.runtime.store.get_upload):
+            for options in bad:
+                with self.subTest(options=options), self.assertRaises(ServiceError) as caught:
+                    self.runtime.submit_job(self.benchmark(**options))
+                self.assertEqual((caught.exception.status, caught.exception.code), (400, 'invalid_request'))
+        schedule.assert_not_called()
+        create.assert_not_called()
+
+    def test_benchmark_run_forwards_identity_and_hides_newer_registry_signals(self):
+        trial = dict(family='D4-1', kind='potential_outcome_switch', pageIndex=0, excerpt='trial text', detail='', reported={}, computed={})
+        cited = [{'index': 1, 'doi': '10.1234/x', 'title': 'T', 'authors': 'A', 'year': 2019, 'provider': 'crossref'}]
+        report = dict(schema='s', tier='P2', signalCount=2, oraclePack={'verifiedReferences': cited},
+                      signals=[{**trial, 'excerpt': 'newer record', 'postPublicationSource': True}, {**trial, 'postPublicationSource': False}])
+        answer = {'schema': 'falsify.document-blue.v1', 'findings': [], 'coverage': {'calls': 1}}
+        body = self.benchmark()
+        with patch('paper_blue_sensor.run_blue_sensor', return_value=report) as run, patch('blue_service.run_review', return_value=answer) as review:
+            job, _ = self.runtime.submit_job(body)
+            job = wait_state(self.runtime, OWNER, job['id'])
+        self.assertEqual(job['state'], 'completed', job)
+        self.assertEqual({key: run.call_args.kwargs[key] for key in ('self_identity', 'benchmark_mode', 'manuscript_date')},
+                         {'self_identity': body['selfIdentity'], 'benchmark_mode': True, 'manuscript_date': '2020-01-01'})
+        self.assertEqual(self.artifact(job, 'sensor.json')['signals'], report['signals'])
+        advisory = review.call_args.kwargs['sensor_advisory'](5000)
+        self.assertIn('trial text', advisory)
+        self.assertNotIn('newer record', advisory)
+        self.assertEqual(review.call_args.kwargs['verified_citations'], cited)
+
+    def test_offline_and_older_engines_get_no_citations(self):
+        request = Mock(use_evidence=True, use_visual=False, team_up=False, external_oracle=False, benchmark_mode=False)
+        evidence = dict(paperId='paper', fileHash='hash')
+        for pack in (None, {}, {'verifiedReferences': []}):
+            with patch('hosted_runtime.service.run_hosted_blue_sensor', return_value={'signals': [], 'oraclePack': pack}), \
+                    patch.object(self.runtime.store, 'add_artifact'):
+                self.assertEqual(set(self.runtime._blue_inputs(request, evidence, [])[1]), {'sensor_advisory'})
+        self.assertFalse(_accepts_verified_citations(lambda data, progress, cancelled, *, two_pass=False: None))
+        self.assertTrue(_accepts_verified_citations(lambda data, *, verified_citations=None: None))
 
 
 class SensorBridgeTests(unittest.TestCase):

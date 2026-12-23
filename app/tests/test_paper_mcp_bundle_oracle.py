@@ -320,6 +320,29 @@ class OracleToolsAndPayloadTests(unittest.TestCase):
         self.assertEqual(res["claimGroundings"]["status"], "completed")
         self.assertIn("not full text", res["limitations"])
 
+    def test_oracle_options_follow_the_selected_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            own, mapping = Path(tmp) / "own.json", Path(tmp) / "map.json"
+            own.write_text(json.dumps({"dois": ["10.1000/a"]}), encoding="utf-8")
+            mapping.write_text(json.dumps({"A" * 64: {"selfIdentity": {"dois": ["10.1000/b"]}, "manuscriptDate": "2019"},
+                                           "b" * 64: {"dois": ["10.1000/c"]}}), encoding="utf-8")
+            args = ["--pdf", "x", "--self-identity", str(own), "--self-identity-map", str(mapping), "--manuscript-date", "2020"]
+            options = paper_mcp._oracle_options(paper_mcp._parser().parse_args(args))
+            for digest, doi, date in (("a", "10.1000/b", "2019"), ("b", "10.1000/c", "2020"), ("c", "10.1000/a", "2020")):
+                self.assertEqual(options(digest * 64), {"benchmark_mode": False, "self_identity": {"dois": [doi]}, "manuscript_date": date})
+            own.write_text("[]", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "self_identity_invalid"):
+                paper_mcp._oracle_options(paper_mcp._parser().parse_args(args))
+
+    def test_benchmark_call_without_identity_is_a_fixed_error(self):
+        raw = _make_pdf_bytes([["Trial NCT01234567."]])
+        summary = self.store.prepare(raw, hashlib.sha256(raw).hexdigest())
+        options = paper_mcp._oracle_options(paper_mcp._parser().parse_args(["--pdf", "x", "--benchmark-mode"]))
+        server = paper_mcp.build_server(self.store, summary["paperId"], summary["fileHash"], enable_oracle=True, oracle_options=options)
+        for name in ("verify_references", "verify_registries"):
+            reply = server._tool_manager._tools[name].fn(summary["paperId"])
+            self.assertEqual((reply.isError, reply.structuredContent), (True, {"error": "blocked_missing_identity"}))
+
     def test_verify_registries_payload_nct_osf_prospero_geo_pdb_offline(self):
         raw = _make_pdf_bytes([[
             "Clinical trial NCT01234567 enrolled 200 participants.",

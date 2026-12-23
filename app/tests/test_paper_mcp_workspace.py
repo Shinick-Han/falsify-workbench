@@ -141,6 +141,14 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(plain["paperId"], "ws-" + hashlib.sha256((self.root / "alpha.pdf").read_bytes()).hexdigest()[:16])
         self.assertEqual(plain["byteLength"], len((self.root / "alpha.pdf").read_bytes()))
 
+    def test_self_identity_files_are_masked_and_never_paired(self):
+        self.write("alpha.pdf", make_pdf("ALPHA"))
+        self.write("alpha-self-identity.json", SECRET.encode())
+        with track_masked_reads():
+            entries = {item["name"]: item for item in paper_mcp_workspace.scan_workspace(self.root)["papers"]}
+        self.assertTrue(entries["alpha-self-identity.json"]["masked"])
+        self.assertNotIn("pairedSupplementCount", entries["alpha.pdf"])
+
     def test_payload_never_contains_a_path(self):
         self.write("alpha.pdf", make_pdf("ALPHA"))
         scanned = paper_mcp_workspace.scan_workspace(self.root)

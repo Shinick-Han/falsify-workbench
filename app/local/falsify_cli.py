@@ -1,7 +1,7 @@
 """Unified headless agent JSON CLI for falsify RED/BLUE workflows.
 
 Usage:
-    python app/local/falsify_cli.py blue scan --pdf PATH [--supplement PATH ...] [--oracle [--manuscript-date YYYY[-MM[-DD]]]] [--figure-forensics] [--flow-triage] [--internal-consistency] [--argument-outline] [--meta-tables] [--pdf-security] [--recompute-raw] [--audit-code] [--cache-dir DIR] [--sarif SARIF_PATH] [--max-signals 50] [--digest-only] [--out JSON_PATH]
+    python app/local/falsify_cli.py blue scan --pdf PATH [--supplement PATH ...] [--oracle [--manuscript-date YYYY[-MM[-DD]]] [--self-identity IDENTITY_JSON] [--benchmark-mode]] [--figure-forensics] [--flow-triage] [--internal-consistency] [--argument-outline] [--meta-tables] [--pdf-security] [--recompute-raw] [--audit-code] [--cache-dir DIR] [--sarif SARIF_PATH] [--max-signals 50] [--digest-only] [--out JSON_PATH]
     python app/local/falsify_cli.py blue scan-workspace --workspace DIR [--max-papers 32] [--max-signals-per-paper 25] [--figure-forensics] [--no-recompute-raw] [--no-flow-triage] [--no-internal-consistency] [--argument-outline] [--cache-dir DIR] [--out JSON_PATH]
     python app/local/falsify_cli.py blue validate --pdf BLIND_PDF --report BLUE_REPORT [--supplement PATH ...] [--ledger CANDIDATES_JSON] [--emit-repair-pack] [--csv OUT_CSV] [--out JSON_PATH]
     python app/local/falsify_cli.py blue finalize --pdf BLIND_PDF --report BLUE_REPORT [--repairs REPAIRS_JSON] [--supplement PATH ...] [--ledger CANDIDATES_JSON] [--out-report FINAL_REPORT_JSON] [--csv OUT_CSV] [--sarif SARIF_PATH] [--out JSON_PATH]
@@ -25,7 +25,7 @@ Usage:
     python app/local/falsify_cli.py corpus mutate --case DIR --spec FILE --out DIR [--no-compile]
     python app/local/falsify_cli.py corpus verify --build DIR --case DIR [--bundle-out DIR]
     python app/local/falsify_cli.py schemas [--id SCHEMA_ID] [--out OUT_JSON]
-    python app/local/falsify_cli.py mcp-config (--pdf PATH | --workspace DIR) [--role blue|red|both] [--analysis] [--oracle] [--supplement PATH ...] [--format json]
+    python app/local/falsify_cli.py mcp-config (--pdf PATH | --workspace DIR) [--role blue|red|both] [--analysis] [--oracle [--manuscript-date YYYY[-MM[-DD]]] [--self-identity IDENTITY_JSON | --self-identity-map MAP_JSON] [--benchmark-mode]] [--supplement PATH ...] [--format json]
 """
 from __future__ import annotations
 
@@ -58,6 +58,7 @@ for _path in (str(_HERE.parent), str(_EVAL_DIR)):
 from agreement_selective import compute_krippendorff_alpha, compute_selective_prediction  # noqa: E402
 from blue_report_validate import BlueReportError, finalize_blue_report, validate_blue_report  # noqa: E402
 from falsify_corpus_cli import CorpusCliError  # noqa: E402
+from oracle_firewall import FirewallBlocked  # noqa: E402
 from paper_blue_sensor import compact_argument_outline, run_blue_sensor  # noqa: E402
 from paper_chart_edit_service import ChartEditService  # noqa: E402
 from paper_evidence import EvidenceStore  # noqa: E402
@@ -607,8 +608,28 @@ def _compact_argument_outline(summary: dict) -> dict:
     return compact_argument_outline(summary)
 
 
+def _read_self_identity(path_str):
+    if not path_str:
+        return None
+    path = _require_readable_file(path_str, "--self-identity")
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as exc:
+        raise _CliError("invalid_arguments", f"--self-identity is not valid JSON: {exc}", exit_code=2) from None
+
+
+def _guarded_blue_sensor(*args, **options):
+    try:
+        return run_blue_sensor(*args, **options)
+    except FirewallBlocked as blocked:
+        raise _CliError(
+            str(blocked), "The oracle did not run: this PDF has no usable self identity or manuscript date.", exit_code=2,
+            recovery_hint="Pass --self-identity from natural_key_builder.py build-self-identity for this PDF and --manuscript-date.",
+        ) from None
+
+
 def _compute_blue_scan_payload(store, pid: str, fhash: str, args, deadline) -> tuple[dict, list[str]]:
-    sensor_res = run_blue_sensor(
+    sensor_res = _guarded_blue_sensor(
         pid, file_hash=fhash, max_signals=args.max_signals,
         include_external_oracle=bool(args.oracle),
         include_figure_forensics=bool(getattr(args, "figure_forensics", False)),
@@ -618,6 +639,8 @@ def _compute_blue_scan_payload(store, pid: str, fhash: str, args, deadline) -> t
         manuscript_date=getattr(args, "manuscript_date", None),
         include_meta_and_tables=bool(getattr(args, "meta_tables", False)),
         include_pdf_security=bool(getattr(args, "pdf_security", False)),
+        self_identity=_read_self_identity(getattr(args, "self_identity", None)),
+        benchmark_mode=bool(getattr(args, "benchmark_mode", False)),
         store=store,
     )
     supp_paths, supp_res, raw_res, code_res = _scan_attached_audits(store, pid, fhash, args, deadline)
@@ -652,7 +675,7 @@ def _cmd_blue_scan(args, deadline: float | None = None) -> tuple[dict, int]:
     supp_paths = _flatten_paths(args.supplement)
     for sp in supp_paths:
         _require_readable_file(sp, "--supplement")
-    _guard_output_paths([args.out, getattr(args, "sarif", None)], [args.pdf, *supp_paths])
+    _guard_output_paths([args.out, getattr(args, "sarif", None)], [args.pdf, *supp_paths, getattr(args, "self_identity", None)])
     _check_deadline(deadline)
     cache_dir = getattr(args, "cache_dir", None)
     if cache_dir and not args.oracle:
@@ -914,6 +937,14 @@ def _mcp_config_argv(args) -> list[str]:
         argv.extend(["--workspace", str(Path(args.workspace).expanduser().resolve())])
     if args.oracle:
         argv.append("--oracle")
+    if args.benchmark_mode:
+        argv.append("--benchmark-mode")
+    for flag, value in (("--self-identity", args.self_identity), ("--self-identity-map", args.self_identity_map)):
+        if value:
+            argv.extend([flag, str(_require_readable_file(value, flag))])
+    if args.manuscript_date:
+        _reject_manuscript_date(args.manuscript_date)
+        argv.extend(["--manuscript-date", args.manuscript_date])
     return argv
 
 
@@ -2362,6 +2393,8 @@ def _add_blue_parser(subparsers, parent):
     scan.add_argument("--internal-consistency", action="store_true")
     scan.add_argument("--argument-outline", action="store_true")
     scan.add_argument("--manuscript-date", default=None)
+    scan.add_argument("--self-identity", default=None)
+    scan.add_argument("--benchmark-mode", action="store_true")
     scan.add_argument("--meta-tables", action="store_true")
     scan.add_argument("--pdf-security", action="store_true")
     scan.add_argument("--recompute-raw", action="store_true")
@@ -2664,6 +2697,10 @@ def _build_parser() -> _JsonArgumentParser:
     mcp_config.add_argument("--role", choices=["blue", "red", "both"], default="blue")
     mcp_config.add_argument("--analysis", action="store_true")
     mcp_config.add_argument("--oracle", action="store_true")
+    mcp_config.add_argument("--benchmark-mode", action="store_true")
+    mcp_config.add_argument("--self-identity", default=None)
+    mcp_config.add_argument("--self-identity-map", default=None)
+    mcp_config.add_argument("--manuscript-date", default=None)
     mcp_config.add_argument("--supplement", action="append", nargs="+")
     mcp_config.add_argument("--format", choices=["json"], default="json")
     return root

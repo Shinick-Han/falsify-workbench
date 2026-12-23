@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import hashlib
 import re
 
+from oracle_firewall import FirewallBlocked, date_exclusion
 from paper_external_grounding import MAX_BYTES, TIMEOUT_SECONDS, _fetch_api_json
 
 HOST = 'clinicaltrials.gov'
@@ -152,6 +153,8 @@ def _normalize_protocol(norm, data, response_sha, retrieved_at):
         'secondaryOutcomes': _normalize_secondary_outcomes(outcomes_mod.get('secondaryOutcomes')),
         'registrationDate': reg_date,
         'primaryCompletionDate': _clean_str(comp_struct.get('date')),
+        'lastUpdatePostDate': _clean_str(_as_dict(status_mod.get('lastUpdatePostDateStruct')).get('date')),
+        'resultsFirstPostDate': _clean_str(_as_dict(status_mod.get('resultsFirstPostDateStruct')).get('date')),
         'responseSha256': response_sha,
         'retrievedAt': retrieved_at,
         'scope': REGISTRY_SCOPE,
@@ -166,7 +169,10 @@ def fetch_trial_record(nct_id, *, transport=fetch_study_json):
     """Fetch and normalize one ClinicalTrials.gov v2 study record by NCT ID."""
     norm = _validate_nct_id(nct_id)
     retrieved_at = datetime.now(timezone.utc).isoformat()
-    status, data, response_sha = _call_transport(transport, norm)
+    try:
+        status, data, response_sha = _call_transport(transport, norm)
+    except FirewallBlocked as blocked:
+        return {'status': str(blocked), 'nctId': norm, 'retrievedAt': retrieved_at, 'scope': REGISTRY_SCOPE}
     if status == 404:
         text = f'NCT: {norm}\nStatus: not_found_in_clinicaltrials_v2'
         return {
@@ -296,8 +302,12 @@ def _compare_single_record(sentences, record):
     }
 
 
-def compare_paper_with_registry(paper_text, trial_records):
-    """Compare paper primary-outcome and enrollment statements against ClinicalTrials.gov records."""
+def compare_paper_with_registry(paper_text, trial_records, manuscript_date=None):
+    """Compare paper primary-outcome and enrollment statements against ClinicalTrials.gov records.
+
+    With manuscript_date, a comparison against a snapshot last updated after it, or undated, carries
+    postPublicationSource: True.
+    """
     if not isinstance(paper_text, str):
         raise ValueError('paper_text_invalid')
     if not isinstance(trial_records, list):
@@ -305,6 +315,9 @@ def compare_paper_with_registry(paper_text, trial_records):
     sentences = _split_sentences(paper_text)
     relevant = [s for s in sentences if _PRIMARY_MENTION_RE.search(s) or _ENROLLMENT_MENTION_RE.search(s)]
     comparisons = [_compare_single_record(relevant, rec) for rec in trial_records if isinstance(rec, dict)]
+    for comparison, record in zip(comparisons, (rec for rec in trial_records if isinstance(rec, dict))):
+        if manuscript_date and comparison['status'] == 'compared' and date_exclusion(record.get('lastUpdatePostDate'), manuscript_date):
+            comparison['postPublicationSource'] = True
     return {
         'status': 'completed' if comparisons else 'empty',
         'registryComparisons': comparisons,

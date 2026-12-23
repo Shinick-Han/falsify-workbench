@@ -4,9 +4,10 @@ Commands
     from-spot           SPOT JSON array or JSONL -> natural-partial key files
     verify-candidates   keep erratum candidates whose error text survives in the PDF
     make-clean-control  empty-defect control keys for hosted_runtime/backfill_grade.py
+    build-self-identity ids, versions and notices of one paper for the oracle firewall
     pair-diff           compare BLUE findings on an error PDF and its corrected version
 
-No command calls a model or the network. PyMuPDF is required (blue_ensemble imports it);
+No command calls a model, and only build-self-identity --online uses the network. PyMuPDF is required (blue_ensemble imports it);
 from-spot and verify-candidates also need the MCP SDK for the RED distance rule.
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ from pathlib import Path
 import random
 import re
 import sys
+from urllib.parse import quote, urlencode
 
 _EVAL_DIR = Path(__file__).resolve().parent
 if str(_EVAL_DIR) not in sys.path:
@@ -28,6 +30,7 @@ from blue_ensemble import (  # noqa: E402  (also puts app/local on sys.path)
     _findings_of, _label_of, _norm_quote, _observation, _quote_close, _quote_of,
 )
 from leak_dependence import mcnemar_exact, wilson_interval  # noqa: E402
+from oracle_firewall import build_self_identity_closure, check_pdf_self_notice  # noqa: E402
 from hosted_runtime.grade_service import project_hosted_findings  # noqa: E402
 
 KEY_KIND = 'natural-partial'
@@ -294,23 +297,26 @@ def _count_error(before: str, after: str, text: str) -> int:
     return _count(before, text)
 
 
-def locate_before(issue: dict, pages: list[str]) -> tuple[str, int | None]:
-    """('kept', page) when before occurs exactly once, else (reason, page)."""
+def locate_before(issue: dict, pages: list) -> tuple[str, int | None]:
+    """('kept', page) when before occurs exactly once, else (reason, page).
+
+    A page is its text or a list of independent segments; no match crosses a segment boundary.
+    """
     before, after = _squash(issue['before']), _squash(issue['after'])
-    texts = {number: _squash(text) for number, text in enumerate(pages, 1)
-             if issue['page'] in (None, number)}
-    counts = {number: _count_error(before, after, text) for number, text in texts.items()}
+    texts = {number: [_squash(text) for text in ([page] if isinstance(page, str) else page)]
+             for number, page in enumerate(pages, 1) if issue['page'] in (None, number)}
+    counts = {number: sum(_count_error(before, after, text) for text in segments) for number, segments in texts.items()}
     total = sum(counts.values())
     if total == 1:
         return 'kept', next(number for number, count in counts.items() if count)
     if total > 1:
         return 'before_ambiguous', issue['page']
-    if any(_contains(after, text) for text in texts.values()):
+    if any(_contains(after, text) for segments in texts.values() for text in segments):
         return 'already_corrected', issue['page']
     return 'before_missing', issue['page']
 
 
-def _classify(issue: dict, pages: list[str]) -> str:
+def _classify(issue: dict, pages: list) -> str:
     """Set the located page and return kept, excluded, already_corrected or a rejection reason."""
     hidden = issue['detectability'] == 'none'
     if hidden and not issue['before']:
@@ -332,14 +338,22 @@ def _dropped(reason: str, issues: list[dict]) -> list[dict]:
     return [{'defectId': issue['defectId'], 'page': issue['page'], 'reason': reason} for issue in issues]
 
 
-def verify_candidates(candidates, error_pdf_pages: list[str], *, sensor_signals=None,
+def verify_candidates(candidates, error_pdf_pages: list, *, sensor_signals=None,
                       paper: dict | None = None, source: dict | None = None,
-                      key_version: str = 'v1') -> dict:
-    """Check candidates (a list, or a document with candidates/defects) against page texts."""
+                      key_version: str = 'v1', self_identity: dict | None = None) -> dict:
+    """Check candidates (a list, or a document with candidates/defects) against page texts or segments.
+
+    A PDF that already prints its own correction gives no key: contaminatedInput is True instead.
+    """
     rows, known, listed_paper, listed_source = _read_candidates(candidates)
     source = {'dataset': 'erratum', 'confirmedBy': '', **(source or listed_source)}
     paper = _paper(paper or listed_paper, source['dataset'])
     issues = [_issue(raw, index) for index, raw in enumerate(rows, 1)]
+    notice = check_pdf_self_notice(error_pdf_pages, self_identity, after_values=[issue['after'] for issue in issues])
+    if notice['contaminated']:
+        return {'key': None, 'contaminatedInput': True, 'selfNotice': notice, 'alreadyCorrected': [],
+                'rejected': _dropped('self_notice_in_input', issues), 'excludedOriginalIssues': known,
+                'skippedNoPositiveDefects': [_paper_name(paper)]}
     groups: dict[str, list[dict]] = {}
     for issue in issues:
         groups.setdefault(_classify(issue, error_pdf_pages), []).append(issue)
@@ -348,18 +362,90 @@ def verify_candidates(candidates, error_pdf_pages: list[str], *, sensor_signals=
     corrected = _dropped('already_corrected', groups.pop('already_corrected', []))
     rejected = [row for reason, items in groups.items() for row in _dropped(reason, items)]
     key = _build_key(paper, source, defects, excluded, key_version)
-    name = paper['fileHash'] or paper.get('sourceUrl') or 'paper'
     return {'key': key, 'rejected': rejected, 'alreadyCorrected': corrected,
-            'excludedOriginalIssues': excluded, 'skippedNoPositiveDefects': [] if key else [name]}
+            'excludedOriginalIssues': excluded, 'skippedNoPositiveDefects': [] if key else [_paper_name(paper)]}
 
 
-def pdf_page_texts(raw: bytes) -> list[str]:
-    """Page texts with ligatures expanded and line-end hyphenation joined."""
+def _paper_name(paper: dict) -> str:
+    return paper['fileHash'] or paper.get('sourceUrl') or 'paper'
+
+
+def _box_union(boxes) -> list[float]:
+    left, top, right, bottom = zip(*boxes)
+    return [min(left), min(top), max(right), max(bottom)]
+
+
+def _column_pieces(line: dict, width: float) -> list[tuple]:
+    """(box, text) parts of one PDF line, cut where a wide gap between spans crosses the page middle."""
+    groups: list[list[dict]] = []
+    spans = [span for span in line['spans'] if span['text'].strip()]
+    for span in sorted(spans, key=lambda item: item['bbox'][0]):
+        end = max(item['bbox'][2] for item in groups[-1]) if groups else 0
+        gutter = span['bbox'][0] - end >= 0.05 * width and end <= width / 2 <= span['bbox'][0]
+        if not groups or gutter:
+            groups.append([])
+        groups[-1].append(span)
+    if len(groups) == 1:  # keep the spaces between its spans
+        return [(list(line['bbox']), ''.join(span['text'] for span in line['spans']))]
+    return [(_box_union(span['bbox'] for span in group), ' '.join(span['text'] for span in group)) for group in groups]
+
+
+def _side(box, width: float) -> str:
+    return 'left' if box[2] <= width / 2 else 'right' if box[0] >= width / 2 else 'full'
+
+
+def _virtual_blocks(pieces: list[tuple], width: float) -> list[dict]:
+    """One PDF block as one block, or as a block per column when it holds lines of both columns."""
+    sides = [_side(box, width) for box, _text in pieces]
+    if not {'left', 'right'} <= set(sides):
+        sides = ['full'] * len(pieces)
+    runs: list[dict] = []
+    for side, piece in zip(sides, pieces):
+        if not runs or 'full' in (side, *runs[-1]) and side not in runs[-1]:
+            runs.append({})
+        runs[-1].setdefault(side, []).append(piece)
+    return [{'bbox': _box_union(box for box, _text in part), 'lines': [text for _box, text in part]}
+            for run in runs for part in run.values()]
+
+
+def _join_lines(lines: list[str]) -> str:
+    """Lines of one column as running text, with line-end hyphenation joined."""
+    return re.sub(r'(?<=[^\W\d_])-\s*\n\s*(?=[^\W\d_A-Z])', '', '\n'.join(lines))
+
+
+def _page_segments(page) -> list[str]:
+    import paper_evidence
+    import paper_evidence_text
     import pymupdf
 
-    flags = pymupdf.TEXT_PRESERVE_WHITESPACE | pymupdf.TEXT_DEHYPHENATE
+    page.set_rotation(0)
+    width = float(page.rect.width)
+    _lines, spans = paper_evidence._collect_text_data(page)
+    tables, _failed = paper_evidence._collect_tables(page, spans)
+    cells = [cell['text'] for table in tables for cell in table['cells'] if cell['text'].strip()]
+    regions = [table['bbox'] for table in tables]
+    blocks = []
+    for block in page.get_text('dict', flags=pymupdf.TEXT_MEDIABOX_CLIP)['blocks']:
+        pieces = [piece for line in block.get('lines', []) for piece in _column_pieces(line, width)
+                  if piece[1].strip() and not paper_evidence._center_inside(piece[0], regions)]
+        blocks += _virtual_blocks(pieces, width) if pieces else []
+    ordered = paper_evidence_text._order_blocks(blocks, width)
+    two_columns = any(block['column'] == 'right' for block in ordered)
+    prose, column = [], None
+    for block in ordered:
+        if not prose or two_columns and block['column'] != column:
+            prose.append([])
+        column = block['column']
+        prose[-1] += block['lines']
+    return [*map(_join_lines, prose), *cells]
+
+
+def pdf_page_segments(raw: bytes) -> list[list[str]]:
+    """Per page: the running text of each column in reading order, then every table cell by itself."""
+    import pymupdf
+
     with pymupdf.open(stream=raw, filetype='pdf') as doc:
-        return [page.get_text('text', flags=flags) for page in doc]
+        return [_page_segments(page) for page in doc]
 
 
 def pdf_sensor_signals(raw: bytes) -> list[dict]:
@@ -375,7 +461,8 @@ def pdf_sensor_signals(raw: bytes) -> list[dict]:
     return list(report.get('signals') or [])
 
 
-def verify_candidates_pdf(candidates, raw: bytes, *, sensor_signals=None, key_version: str = 'v1') -> dict:
+def verify_candidates_pdf(candidates, raw: bytes, *, sensor_signals=None, key_version: str = 'v1',
+                          self_identity: dict | None = None) -> dict:
     digest = hashlib.sha256(raw).hexdigest()
     paper = dict(candidates.get('paper') or {}) if isinstance(candidates, dict) else {}
     declared = _text(paper, 'fileHash').lower()
@@ -383,8 +470,30 @@ def verify_candidates_pdf(candidates, raw: bytes, *, sensor_signals=None, key_ve
         raise ValueError(f'--error-pdf is {digest}, but the candidates name paper {declared}')
     if sensor_signals is None:
         sensor_signals = pdf_sensor_signals(raw)
-    return verify_candidates(candidates, pdf_page_texts(raw), sensor_signals=sensor_signals,
-                             paper={**paper, 'fileHash': digest}, key_version=key_version)
+    return verify_candidates(candidates, pdf_page_segments(raw), sensor_signals=sensor_signals,
+                             paper={**paper, 'fileHash': digest}, key_version=key_version, self_identity=self_identity)
+
+
+# --- build-self-identity ---------------------------------------------------
+
+def online_metadata(kind: str, value: str) -> list[dict]:
+    """Raw Crossref and Europe PMC records of one id; both list the notices about a paper on its own record."""
+    import paper_external_grounding as peg
+
+    rows = []
+    if kind == 'doi':
+        _status, data, _sha = peg.fetch_json('crossref', '/works/' + quote(value, safe=''))
+        rows += [data['message']] if data else []
+    query = {'doi': f'DOI:"{value}"', 'pmid': f'EXT_ID:{value} AND SRC:MED', 'pmcid': f'PMCID:PMC{value}'}[kind]
+    _status, data, _sha = peg.fetch_json('europepmc', '/europepmc/webservices/rest/search?' + urlencode(
+        {'query': query, 'format': 'json', 'resultType': 'core', 'pageSize': 25}))
+    return rows + data['resultList']['result']
+
+
+def snapshot_metadata(snapshot: dict):
+    """Fetcher over a saved {"doi:10.1/x": [raw records]}; an id the file lacks leaves the closure incomplete."""
+    records = {key.lower(): rows for key, rows in snapshot.items()}
+    return lambda kind, value: records.get(f'{kind}:{value}'.lower())
 
 
 # --- make-clean-control ----------------------------------------------------
@@ -477,7 +586,23 @@ def _score_defect(defect: dict, errors: list[dict], corrections: list[dict]) -> 
             'pairDetected': error and not corrected, 'cancelledOut': error and corrected}
 
 
+def _only_post_publication(finding: dict) -> bool:
+    """Whether a finding rests solely on registry records newer than the manuscript."""
+    evidence = finding.get('evidence')
+    items = [item for item in evidence if isinstance(item, dict)] if isinstance(evidence, list) else []
+    return all(item.get('postPublicationSource') is True for item in items or [finding])
+
+
 def score_pair_diff(answer_key: dict, error_findings: list[dict], corrected_findings: list[dict]) -> dict:
+    """Pair score, plus the same counts without findings that only a post-publication record supports."""
+    known = [[item for item in findings if not _only_post_publication(item)]
+             for findings in (error_findings, corrected_findings)]
+    without = _pair_report(answer_key, *known)
+    return {**_pair_report(answer_key, error_findings, corrected_findings),
+            'withoutPostPublication': {name: without[name] for name in (*PAIR_COUNTS, 'mcnemar', 'wilson95')}}
+
+
+def _pair_report(answer_key: dict, error_findings: list[dict], corrected_findings: list[dict]) -> dict:
     errors, corrections = normalize_findings(error_findings), normalize_findings(corrected_findings)
     rows = [_score_defect(defect, errors, corrections) for defect in answer_key['defects']]
     total = len(rows)
@@ -510,19 +635,27 @@ def _paper_cluster_ci95(clusters: list[dict]):
 
 def score_pair_diff_corpus(paper_reports: list[dict]) -> dict:
     """Totals over per-paper score_pair_diff reports, or {'paperHash', 'report'} wrappers of them."""
-    papers: dict[str, dict] = {}
+    rows, known = [], []
     for entry in paper_reports:
         report = entry.get('report') or entry
         paper_hash = entry.get('paperHash') or report.get('paperHash')
         if not paper_hash:
             raise ValueError('every pair-diff report needs a paperHash')
+        rows.append((paper_hash, report))
+        known.append((paper_hash, report.get('withoutPostPublication') or report))
+    return {'schema': PAIR_SCHEMA, **_corpus_totals(rows), 'excludingPostPublicationRegistry': _corpus_totals(known)}
+
+
+def _corpus_totals(rows: list[tuple[str, dict]]) -> dict:
+    papers: dict[str, dict] = {}
+    for paper_hash, report in rows:
         counts = papers.setdefault(paper_hash, dict.fromkeys(PAIR_COUNTS, 0))
         for name in PAIR_COUNTS:
             counts[name] += report[name]
     clusters = [papers[paper_hash] for paper_hash in sorted(papers) if papers[paper_hash]['total']]
     totals = {name: sum(row[name] for row in clusters) for name in PAIR_COUNTS}
     return {
-        'schema': PAIR_SCHEMA, 'paperCount': len(clusters), **totals,
+        'paperCount': len(clusters), **totals,
         'pairDetectedRate': totals['error_only'] / totals['total'] if clusters else None,
         'paperClusterCi95': _paper_cluster_ci95(clusters),
     }
@@ -577,15 +710,22 @@ def _cmd_from_spot(args) -> dict:
 
 def _cmd_verify(args) -> dict:
     candidates = _load(args.candidates)
-    signals = _load(args.sensor_signals) if args.sensor_signals else None
+    options = {'sensor_signals': _load(args.sensor_signals) if args.sensor_signals else None,
+               'key_version': args.key_version,
+               'self_identity': _load(args.self_identity) if args.self_identity else None}
     if args.error_pdf:
-        report = verify_candidates_pdf(candidates, args.error_pdf.read_bytes(), sensor_signals=signals,
-                                       key_version=args.key_version)
+        report = verify_candidates_pdf(candidates, args.error_pdf.read_bytes(), **options)
     else:
-        report = verify_candidates(candidates, _load(args.error_pages), sensor_signals=signals,
-                                   key_version=args.key_version)
+        report = verify_candidates(candidates, _load(args.error_pages), **options)
     key = report.pop('key')
     return {**_write_natural_keys(args.out_dir, {args.candidates.stem: key} if key else {}), **report}
+
+
+def _cmd_self_identity(args) -> dict:
+    fetcher = online_metadata if args.online else snapshot_metadata(_load(args.metadata)) if args.metadata else None
+    identity = build_self_identity_closure(_load(args.seeds), metadata_fetcher=fetcher, rw_db=args.retraction_watch_db,
+                                           file_hash=hashlib.sha256(args.pdf.read_bytes()).hexdigest())
+    return {'written': _write_json(args.out, identity), 'closureIncomplete': identity['closureIncomplete']}
 
 
 def _cmd_clean(args) -> dict:
@@ -617,7 +757,18 @@ def _build_parser() -> argparse.ArgumentParser:
     pages.add_argument('--error-pdf', type=Path)
     pages.add_argument('--error-pages', type=Path, help='JSON list of page texts')
     verify.add_argument('--sensor-signals', type=Path, help='JSON list of precomputed sensor signals')
+    verify.add_argument('--self-identity', type=Path, help='build-self-identity output, to detect the paper\'s own notice')
     verify.set_defaults(run=_cmd_verify)
+
+    identity = commands.add_parser('build-self-identity', help='collect the ids, versions and notices of one paper')
+    identity.add_argument('--seeds', type=Path, required=True, help='JSON object with dois, pmids, arxivIds, trialIds, titles, ...')
+    identity.add_argument('--pdf', type=Path, required=True, help='the PDF this identity belongs to')
+    records = identity.add_mutually_exclusive_group()
+    records.add_argument('--metadata', type=Path, help='saved raw records keyed like "doi:10.1234/x"')
+    records.add_argument('--online', action='store_true', help='look records up in Crossref and Europe PMC')
+    identity.add_argument('--retraction-watch-db', type=Path)
+    identity.add_argument('--out', type=Path, required=True)
+    identity.set_defaults(run=_cmd_self_identity)
 
     clean = commands.add_parser('make-clean-control', help='write empty-defect control keys')
     clean.add_argument('--hashes', nargs='+', required=True, metavar='SHA256')

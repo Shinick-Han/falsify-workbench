@@ -194,6 +194,68 @@ class VerifyCandidateTests(unittest.TestCase):
             nk.verify_candidates_pdf({'paper': {'fileHash': SHA_A}, 'candidates': [item]}, raw)
 
 
+def text_pdf(*items, table=()):
+    import pymupdf
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    for x, y, text in items:
+        page.insert_text((x, y), text, fontsize=11)
+    for row, cells in enumerate(table):
+        for column, text in enumerate(cells):
+            box = pymupdf.Rect(60 + 100 * column, 300 + 20 * row, 160 + 100 * column, 320 + 20 * row)
+            page.draw_rect(box)
+            page.insert_text((box.x0 + 5, box.y1 - 6), text, fontsize=10)
+    raw = doc.tobytes()
+    doc.close()
+    return raw
+
+
+class PageSegmentTests(unittest.TestCase):
+    COLUMNS = ((48, 100, 'The primary value'), (320, 100, 'Other group 2'), (48, 114, 'was 0.23.'), (320, 114, 'was 0.25.'))
+
+    def status(self, raw, before, after=''):
+        report = nk.verify_candidates_pdf([candidate(page=1, before=before, after=after, quote='')], raw, sensor_signals=[])
+        return 'kept' if report['key'] else (report['rejected'] or report['alreadyCorrected'])[0]['reason']
+
+    def test_columns_are_read_one_at_a_time(self):
+        raw = text_pdf(*self.COLUMNS)
+        self.assertEqual(nk.pdf_page_segments(raw), [['The primary value\nwas 0.23.', 'Other group 2\nwas 0.25.']])
+        self.assertEqual(self.status(raw, 'The primary value was 0.23.'), 'kept')
+        self.assertEqual(self.status(raw, 'Other group 2 was 0.25.'), 'kept')
+        for crossed in ('Other group 2 was 0.23.', 'The primary value Other group 2'):
+            self.assertEqual(self.status(raw, crossed), 'before_missing')
+
+    def test_one_line_with_spans_of_both_columns_is_cut(self):
+        line = {'bbox': (48, 100, 400, 112), 'spans': [{'text': 'left text', 'bbox': (48, 100, 280, 112)}, {'text': 'right text', 'bbox': (320, 100, 400, 112)}]}
+        self.assertEqual([text for _box, text in nk._column_pieces(line, 595)], ['left text', 'right text'])
+        line['spans'][1]['bbox'] = (290, 100, 400, 112)
+        self.assertEqual(len(nk._column_pieces(line, 595)), 1)
+
+    def test_single_column_text_stays_whole(self):
+        raw = text_pdf((48, 60, 'A paragraph line that is long enough to cross the middle of this page and'), (48, 74, 'ends with an inter-'), (48, 88, 'action of 0.77.'))
+        self.assertEqual(self.status(raw, 'page and ends with an interaction of 0.77'), 'kept')
+
+    def test_table_cells_are_separate_and_counted_once(self):
+        raw = text_pdf((60, 100, 'Table 1 reports recall.'), table=(('Model', 'Recall', 'N'), ('Base', '0.54', '120'), ('New', '0.61', '118')))
+        self.assertEqual(nk.pdf_page_segments(raw)[0][1:], ['Model', 'Recall', 'N', 'Base', '0.54', '120', 'New', '0.61', '118'])
+        self.assertEqual(self.status(raw, '0.54', '0.45'), 'kept')
+        self.assertEqual(self.status(raw, 'Base 0.54'), 'before_missing')
+
+    def test_segments_are_independent_in_every_status(self):
+        pages = [['recall was', '0.54'], ['0.45 here']]
+        for before, after, expected in (('0.54', '0.45', ('kept', 1)), ('was 0.54', '', ('before_missing', None)), ('0.99', '0.45', ('already_corrected', None))):
+            self.assertEqual(nk.locate_before({'before': before, 'after': after, 'page': None}, pages), expected)
+
+    def test_a_pdf_with_its_own_notice_gives_no_key(self):
+        own = {'normTitles': ['A study of recall'], 'authorSurnames': ['Lee'], 'noticeDois': ['10.1234/notice']}
+        body = ((48, 60, 'A study of recall'), (48, 80, 'Lee K'), (48, 100, 'Recall was 0.54.'))
+        cited = (*body, (48, 200, 'References'), (48, 220, '1. Lee K. Erratum: Another paper. J Test. 2019.'))
+        for lines, contaminated in ((cited, False), ((*cited, (48, 400, 'Correction'), (48, 420, 'Recall of 0.54 should read 0.45.')), True),
+                                    ((*body, (48, 300, 'https://doi.org/10.1234/notice')), True)):
+            report = nk.verify_candidates_pdf([candidate(page=1, quote='')], text_pdf(*lines), sensor_signals=[], self_identity=own)
+            self.assertEqual((report.get('contaminatedInput', False), report['key'] is None), (contaminated, contaminated))
+
+
 class CleanControlTests(unittest.TestCase):
     def test_key_shape_is_accepted_by_the_grader(self):
         keys = nk.make_clean_control_keys([SHA_A.upper(), SHA_A, SHA_B], 'real-original', [SHA_C])
@@ -290,6 +352,17 @@ class PairDiffTests(unittest.TestCase):
         self.assertEqual(report['mcnemar'], mcnemar_exact(1, 1))
         self.assertEqual(report['wilson95'], wilson_interval(1, 4))
 
+    def test_findings_known_only_from_newer_registry_records_are_split_off(self):
+        newer, paper = {'postPublicationSource': True, 'quote': 'registry'}, {'quote': 'Baseline recall was 0.54'}
+        cases = [({}, 1), ({'postPublicationSource': True}, 0), ({'evidence': [newer]}, 0), ({'evidence': [newer, paper]}, 1),
+                 ({'postPublicationSource': True, 'evidence': [paper]}, 1)]
+        for extra, kept in cases:
+            with self.subTest(extra=extra):
+                report = nk.score_pair_diff({**self.KEY, 'paperHash': SHA_A}, [{**self.HIT, **extra}], [])
+                self.assertEqual((report['error_only'], report['withoutPostPublication']['error_only']), (1, kept))
+                corpus = nk.score_pair_diff_corpus([report])
+                self.assertEqual((corpus['pairDetectedRate'], corpus['excludingPostPublicationRegistry']['pairDetectedRate']), (1.0, float(kept)))
+
     def test_empty_key_and_unmatchable_defect(self):
         self.assertIsNone(nk.score_pair_diff({'defects': []}, [], [])['wilson95'])
         with self.assertRaisesRegex(ValueError, 'verify-candidates'):
@@ -369,6 +442,20 @@ class CommandLineTests(unittest.TestCase):
         code, error = self.run_cli(*argv, self.save('g.json', {'other': []}))
         self.assertEqual(code, 2)
         self.assertIn('no findings list', error)
+
+    def test_build_self_identity_then_verify(self):
+        pdf = self.root / 'error.pdf'
+        pdf.write_bytes(text_pdf((48, 60, 'A study of recall'), (48, 80, 'Recall was 0.54. See 10.1234/notice')))
+        seeds = self.save('seeds.json', {'dois': ['10.1234/a'], 'titles': ['A study of recall']})
+        records = {'doi:10.1234/a': [{'DOI': '10.1234/a', 'updated-by': [{'DOI': '10.1234/notice', 'type': 'erratum'}]}]}
+        argv = ['build-self-identity', '--seeds', seeds, '--pdf', pdf, '--out', self.root / 'own.json', '--metadata']
+        self.assertTrue(self.run_cli(*argv, self.save('m1.json', records))[1]['closureIncomplete'])
+        self.assertFalse(self.run_cli(*argv, self.save('m2.json', {**records, 'doi:10.1234/notice': []}))[1]['closureIncomplete'])
+        own = json.loads((self.root / 'own.json').read_text(encoding='utf-8'))
+        self.assertEqual((own['noticeDois'], own['fileHash']), (['10.1234/notice'], hashlib.sha256(pdf.read_bytes()).hexdigest()))
+        code, report = self.run_cli('verify-candidates', '--candidates', self.save('c.json', [candidate(page=1)]), '--error-pdf', pdf,
+                                    '--sensor-signals', self.save('s.json', []), '--self-identity', self.root / 'own.json', '--out-dir', self.root / 'keys')
+        self.assertEqual((code, report['contaminatedInput'], report['written']), (0, True, []))
 
     def test_clean_control(self):
         manifest = self.save('red.json', {'sourceSha256': SHA_A, 'blindPdfSha256': SHA_B})

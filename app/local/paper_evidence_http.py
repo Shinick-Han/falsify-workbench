@@ -42,7 +42,23 @@ def _query_blue_sensor(paper_id, data, store):
     if type(include_external) is not bool:
         raise ValueError('paper_evidence_request_invalid')
     from paper_blue_sensor import run_blue_sensor
-    return run_blue_sensor(paper_id, max_signals=max_signals, include_external_oracle=include_external, store=store)
+    return run_blue_sensor(paper_id, max_signals=max_signals, include_external_oracle=include_external, store=store,
+                           **_identity_options(paper_id, data, store))
+
+
+def _identity_options(paper_id, data, store):
+    """Firewall options of a request; benchmark mode needs this PDF's complete identity and a date."""
+    from oracle_firewall import FirewallBlocked, open_firewall
+    names = {'benchmark_mode': 'benchmarkMode', 'manuscript_date': 'manuscriptDate', 'self_identity': 'selfIdentity'}
+    options = {name: data[field] for name, field in names.items() if data.get(field) is not None}
+    if type(options.get('benchmark_mode', False)) is not bool:
+        raise ValueError('paper_evidence_request_invalid')
+    try:
+        open_firewall(options.get('self_identity'), benchmark_mode=options.get('benchmark_mode', False),
+                      manuscript_date=options.get('manuscript_date'), expected_file_hash=store.status(paper_id)['fileHash'])
+    except FirewallBlocked:
+        raise ValueError('paper_evidence_request_invalid') from None
+    return options
 
 
 def _query_supplement_audit(paper_id, data, store):
@@ -81,7 +97,7 @@ def query(data, *, store=None):
     fields = {
         'status': set(), 'list': {'kind', 'pageIndex', 'offset', 'limit'},
         'item': {'itemId'}, 'render': {'pageIndex', 'bbox', 'dpi'}, 'analyses': set(), 'analysis': {'analysisId'},
-        'blue_sensor': {'maxSignals', 'includeExternalOracle'},
+        'blue_sensor': {'maxSignals', 'includeExternalOracle', 'benchmarkMode', 'manuscriptDate', 'selfIdentity'},
         'supplement_audit': {'supplements'},
     }
     if not isinstance(operation, str) or operation not in fields or set(data) - {'paperId', 'operation'} - fields[operation]:

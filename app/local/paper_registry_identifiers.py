@@ -9,6 +9,7 @@ import ssl
 import time
 from urllib.parse import quote
 
+from oracle_firewall import FirewallBlocked
 from paper_clinical_trials import extract_trial_ids
 from paper_external_grounding import (
     MAX_BYTES,
@@ -244,6 +245,8 @@ def audit_identifiers_offline(full_text):
 def _call_id_transport(transport, provider, path):
     try:
         result = transport(provider, path)
+    except FirewallBlocked:
+        raise
     except ValueError as error:
         if str(error) == "api_status_404":
             return 404, None, hashlib.sha256(b"").hexdigest(), None
@@ -377,7 +380,10 @@ def _run_online_id_checks(extracted, active_transport, budget):
     runners = (("osf", _verify_one_osf), ("geo", _verify_one_geo), ("pdb", _verify_one_pdb))
     for key, fn in runners:
         for ident in extracted.get(key) or []:
-            chk, sig, hit_limit = fn(ident, active_transport, budget)
+            try:
+                chk, sig, hit_limit = fn(ident, active_transport, budget)
+            except FirewallBlocked as blocked:
+                chk, sig, hit_limit = {"type": key, "id": ident, "status": str(blocked)}, None, False
             if hit_limit:
                 truncated = True
             if chk is not None:

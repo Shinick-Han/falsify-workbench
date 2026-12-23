@@ -60,16 +60,31 @@ def build_retraction_watch_db(csv_path, out_db_path):
     finally:
         path.unlink(missing_ok=True)
 
-def lookup_retraction_watch(db_path, *, doi=None, pmid=None, title=None, year=None):
+def _open_index(db_path):
+    return closing(sqlite3.connect(f'{Path(db_path).resolve().as_uri()}?mode=ro&immutable=1', uri=True, timeout=1.0))
+
+def lookup_retraction_watch_closure(db_path, *, dois=(), pmids=()):
+    """Every record whose original or notice carries one of the ids, or None when the index cannot be read."""
+    found = {}
+    with suppress(sqlite3.Error, OSError):
+        with _open_index(db_path) as db:
+            for column, values in (('original_doi', map(_doi, dois)), ('retraction_doi', map(_doi, dois)), ('original_pmid', map(_pmid, pmids))):
+                for value in filter(None, values):
+                    for row in db.execute('SELECT record_id, original_doi, retraction_doi, original_pmid, retraction_date '
+                                          f'FROM rw_entries WHERE {column}=?', (value,)):
+                        found[row[0]] = dict(recordId=row[0], originalDoi=row[1], retractionDoi=row[2],
+                                             originalPmid=row[3], retractionDate=row[4])
+        return list(found.values())
+
+def lookup_retraction_watch(db_path, *, doi=None, pmid=None, title=None, year=None, allow_title_year=True):
     if db_path is None:
         return None
     doi, pmid, title = _doi(doi), _pmid(pmid), _normalize_title(title)
     queries = [('doi', 'original_doi=?', (doi,)), ('pmid', 'original_pmid=?', (pmid,))]
-    if not doi and not pmid and len(title.split()) >= 5:
+    if allow_title_year and not doi and not pmid and len(title.split()) >= 5:
         queries.append(('title_year', 'norm_title=? AND orig_year=?', (title, year)))
     with suppress(sqlite3.Error, OSError):
-        uri = f'{Path(db_path).resolve().as_uri()}?mode=ro&immutable=1'
-        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as db:
+        with _open_index(db_path) as db:
             if db.execute('SELECT 1 FROM rw_entries WHERE retraction_doi=?', (doi,)).fetchone():
                 return dict(matched=False, isRetractionNotice=True)
             for basis, clause, params in queries:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -15,10 +16,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from oracle_firewall import FirewallBlocked, open_firewall
 from review_limits import hosted_profile
 
 from .blue_sensor_bridge import (annotate_quote_status, format_sensor_advisory,
-                                 run_hosted_blue_sensor, summarize_sensor)
+                                 run_hosted_blue_sensor, summarize_sensor, without_post_publication)
 from .blue_visual_crops import select_hosted_blue_visual_crops
 from .config import _VERSION, AGY_FLEX_EFFORTS, EFFORTS, RuntimeConfig, provider_for_model, valid_agy_effort
 from .evidence import (EvidenceError, apply_edits as apply_evidence_edits,
@@ -374,12 +376,16 @@ class _JobRequest:
     two_pass: bool = False
     team_up: bool = False
     code_verify: bool = False
+    benchmark_mode: bool = False
+    manuscript_date: str | None = None
+    self_identity: dict | None = None
 
 
 BLUE_FLAGS = ('externalOracle', 'useVisual', 'twoPass', 'teamUp', 'codeVerify')
 JOB_BODY_KEYS = {'jobId', 'ownerId', 'idempotencyKey', 'requestHash', 'role', 'prompt',
                  'uploadId', 'model', 'effort', 'budget', 'harness', 'edits',
-                 'visualEdits', 'attackTypes', 'level', 'applyOnly', 'useEvidence', *BLUE_FLAGS}
+                 'visualEdits', 'attackTypes', 'level', 'applyOnly', 'useEvidence', *BLUE_FLAGS,
+                 'benchmarkMode', 'manuscriptDate', 'selfIdentity'}
 HARNESS_KEYS = {'schema', 'id', 'name', 'version', 'role', 'instructions', 'maxCalls', 'adapter'}
 
 
@@ -423,6 +429,35 @@ def _job_flags(body):
             _require(role == 'blue' and type(body[key]) is bool)
     _require(not (apply_only and role != 'red'))
     return role, apply_only, use_evidence
+
+
+def _job_benchmark(body, role):
+    """BLUE-only self-identity options of the external oracle."""
+    options = {key: body.get(key) for key in ('benchmarkMode', 'manuscriptDate', 'selfIdentity')}
+    if any(key in body for key in options):
+        _require(role == 'blue' and type(body.get('benchmarkMode', False)) is bool)
+    if options['manuscriptDate'] is not None:
+        from paper_external_grounding import _try_partial_date
+        _require(_try_partial_date(options['manuscriptDate']) is not None)
+    _require(options['selfIdentity'] is None or isinstance(options['selfIdentity'], dict))
+    return {**options, 'benchmarkMode': options['benchmarkMode'] is True}
+
+
+def _require_oracle_identity(job, file_hash):
+    """An oracle run may start only when its self identity names the uploaded file."""
+    if not job['externalOracle']:
+        return
+    _require(job['useEvidence'] or not job['benchmarkMode'])
+    try:
+        open_firewall(job['selfIdentity'], benchmark_mode=job['benchmarkMode'],
+                      manuscript_date=job['manuscriptDate'], expected_file_hash=file_hash)
+    except FirewallBlocked:
+        raise ServiceError('invalid_request', 400) from None
+
+
+def _accepts_verified_citations(run_review):
+    parameters = inspect.signature(run_review).parameters.values()
+    return any(item.name == 'verified_citations' or item.kind is item.VAR_KEYWORD for item in parameters)
 
 
 def _job_prompt(body, apply_only, max_prompt_chars):
@@ -659,6 +694,7 @@ class RuntimeService:
             upload = self.store.get_upload(owner, validated['uploadId'])
         except StoreNotFound:
             raise ServiceError('not_found', 404) from None
+        _require_oracle_identity(validated, upload['sha256'])
         progress = {
             'completedCalls': 0,
             'requiredCalls': 0,
@@ -711,6 +747,8 @@ class RuntimeService:
             use_visual=validated['useVisual'],
             two_pass=validated['twoPass'],
             team_up=validated['teamUp'], code_verify=validated['codeVerify'],
+            benchmark_mode=validated['benchmarkMode'], manuscript_date=validated['manuscriptDate'],
+            self_identity=validated['selfIdentity'],
         )
         self._schedule(request)
         return self.snapshot(job), False
@@ -906,22 +944,29 @@ class RuntimeService:
             result['sensorSummary'] = summarize_sensor(sensor)
         self._complete_review(request, upload, raw, result)
 
+    def _oracle_options(self, request):
+        if not request.external_oracle:
+            return {}
+        options = dict(include_external_oracle=True, oracle_only=not request.use_evidence, cancelled=request.cancelled)
+        given = dict(retraction_watch_db=self.config.retraction_watch_db, manuscript_date=request.manuscript_date,
+                     self_identity=request.self_identity, benchmark_mode=request.benchmark_mode or None)
+        return {**options, **{name: value for name, value in given.items() if value is not None}}
+
     def _blue_inputs(self, request, evidence, segments):
         paper_id = evidence['paperId']
         sensor, engine_options = None, {}
         if request.use_evidence or request.external_oracle:
-            options = {}
-            if request.external_oracle:
-                options.update(include_external_oracle=True, oracle_only=not request.use_evidence,
-                               cancelled=request.cancelled)
-                if self.config.retraction_watch_db is not None:
-                    options['retraction_watch_db'] = self.config.retraction_watch_db
-            sensor = run_hosted_blue_sensor(self.evidence_store, paper_id, evidence['fileHash'], **options)
+            sensor = run_hosted_blue_sensor(self.evidence_store, paper_id, evidence['fileHash'],
+                                            **self._oracle_options(request))
             self.store.add_artifact(request.owner_id, request.job_id, 'sensor.json',
                                     'application/json', _json_bytes(sensor))
-            engine_options['sensor_advisory'] = lambda cap: format_sensor_advisory(sensor, cap)
+            advised = without_post_publication(sensor) if request.benchmark_mode is True else sensor
+            engine_options['sensor_advisory'] = lambda cap: format_sensor_advisory(advised, cap)
             if request.team_up:
-                engine_options['specialist_advisory'] = lambda cap, role: _specialist_advisory(sensor, cap, role)
+                engine_options['specialist_advisory'] = lambda cap, role: _specialist_advisory(advised, cap, role)
+            citations = (sensor.get('oraclePack') or {}).get('verifiedReferences')
+            if citations:
+                engine_options['verified_citations'] = citations
         if not request.use_visual or request.cancelled.is_set():
             return sensor, engine_options, None
         visual_model = request.model
@@ -1062,7 +1107,7 @@ class RuntimeService:
         return dict(model=model, effort=effort) if cross else None
 
     def _run_engine(self, data, request, *, sensor_advisory=None, visual_images=None, visual_labels=(),
-                    specialist_advisory=None):
+                    specialist_advisory=None, verified_citations=None):
         progress = self._progress_callback(request)
         if self.review_runner is not None:
             return self.review_runner(data, progress, request.cancelled)
@@ -1083,6 +1128,8 @@ class RuntimeService:
                 return run_team_review(data, progress, request.cancelled, available_models=self.config.models,
                                        efforts=self.config.efforts, two_pass=request.two_pass,
                                        specialist_advisory=specialist_advisory, **kwargs)
+            if verified_citations and _accepts_verified_citations(module.run_review):
+                kwargs['verified_citations'] = verified_citations
             if request.two_pass:
                 kwargs['two_pass'] = True
                 verifier = self._select_verifier(request.model, request.effort,
@@ -1221,6 +1268,7 @@ class RuntimeService:
             'applyOnly': apply_only,
             'useEvidence': use_evidence,
             **{key: body.get(key, False) for key in BLUE_FLAGS},
+            **_job_benchmark(body, role),
         }
 
     # --------------------------------------------------------------------- close

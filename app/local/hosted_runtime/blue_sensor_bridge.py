@@ -7,7 +7,8 @@ from .evidence import EvidenceError, _extraction_code
 
 
 def run_hosted_blue_sensor(store, paper_id, file_hash, *, include_external_oracle=False, oracle_only=False,
-                           cancelled=None, retraction_watch_db=None):
+                           cancelled=None, retraction_watch_db=None, manuscript_date=None, self_identity=None,
+                           benchmark_mode=False):
     try:
         import paper_blue_sensor
         offline = not oracle_only
@@ -15,6 +16,10 @@ def run_hosted_blue_sensor(store, paper_id, file_hash, *, include_external_oracl
                        cancelled=cancelled) if include_external_oracle else {}
         if retraction_watch_db is not None:
             options["retraction_watch_db"] = retraction_watch_db
+        if benchmark_mode or self_identity is not None:
+            options.update(self_identity=self_identity, benchmark_mode=benchmark_mode)
+        if manuscript_date is not None:
+            options["manuscript_date"] = manuscript_date
         return paper_blue_sensor.run_blue_sensor(
             paper_id, file_hash=file_hash, store=store, include_external_oracle=include_external_oracle,
             oracle_only=oracle_only, signal_priority=_priority, **options,
@@ -24,6 +29,11 @@ def run_hosted_blue_sensor(store, paper_id, file_hash, *, include_external_oracl
         )
     except Exception as error:
         raise EvidenceError(_extraction_code(error)) from None
+
+
+def without_post_publication(report):
+    """The report a benchmark reviewer sees: no trial signal taken from a registry record newer than the paper."""
+    return {**report, "signals": [signal for signal in report["signals"] if signal.get("postPublicationSource") is not True]}
 
 
 def summarize_sensor(report):
