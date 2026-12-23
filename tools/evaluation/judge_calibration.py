@@ -142,6 +142,8 @@ def _gold_bound(rows, papers, lcb_cp):
         return ('ok', None, lcb_cp) if len(rows) >= GOLD_MIN_PAIRS else ('underpowered', None, None)
     if papers < GOLD_MIN_PAPERS:
         return 'unidentifiable_clusters', None, None
+    if len(rows) < GOLD_MIN_PAIRS:
+        return 'underpowered', None, None
     lcb_boot = _bootstrap_lcb(rows)
     return 'ok', lcb_boot, min(lcb_cp, lcb_boot)
 

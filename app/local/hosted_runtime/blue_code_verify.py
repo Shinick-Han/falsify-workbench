@@ -80,7 +80,8 @@ def _annotate_proof(finding, result):
         note += f"; consistent only if {hint['kind']} {json.dumps(hint['params'], ensure_ascii=False)}"
     finding['codeVerification'] = dict(
         status=status, computed=result['computed'], reported=result['reported'], note=note, reason=result['reason'],
-        grounding='span_locked', decision=result['decision'], excuseHint=hint, operands=result['operands'])
+        grounding='span_locked', templateId=result['templateId'], decision=result['decision'],
+        excuseHint=hint, operands=result['operands'])
     return status
 
 def _annotate(finding, result):

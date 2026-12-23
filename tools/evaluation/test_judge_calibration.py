@@ -102,6 +102,7 @@ class HumanGoldTests(unittest.TestCase):
     def test_clustered_pairs_need_thirty_papers_and_both_bounds(self):
         for papers in (1, 29):
             self.check(gold_rows(150, 150, papers), 'unidentifiable_clusters', False)
+        self.check(gold_rows(31, 31, 30), 'underpowered', False)
         self.check(gold_rows(150, 150, 30), 'ok', True)
         # 285 of 300 clears the binomial bound, but all 15 errors sit in two of 30 papers.
         rows = gold_rows(300, 300, 30)

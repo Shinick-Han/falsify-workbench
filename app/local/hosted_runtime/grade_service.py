@@ -701,6 +701,11 @@ def _key_version(answer_key):
 REFUTED_COUNTS = ('candidates', 'strict', 'strictPlusPartial')
 
 
+def _refute_kind(item):
+    refutation = item.get('refutation') or {}
+    return refutation.get('refuteKind') or refutation.get('kind') or refutation.get('status') or 'unknown'
+
+
 def measure_refuted_true_positives(answer_key, refuted_candidates, *, grade_fn=grade_findings):
     """How many second-pass refutations hit a known defect; grade_fn(answer_key, findings) grades the candidates.
 
@@ -708,10 +713,7 @@ def measure_refuted_true_positives(answer_key, refuted_candidates, *, grade_fn=g
     number of defects that at least one refuted candidate hit.
     """
     raw = [{**item, 'id': f'R{index}', 'reportNumber': None} for index, item in enumerate(refuted_candidates or [], 1)]
-    kinds = {}
-    for item in raw:
-        refutation = item.get('refutation') or {}
-        kinds[item['id']] = refutation.get('kind') or refutation.get('status') or 'unknown'
+    kinds = {item['id']: _refute_kind(item) for item in raw}
     findings = project_hosted_findings(raw)
     grading = grade_fn(answer_key, findings)
     if grading.get('incomplete') is True:
