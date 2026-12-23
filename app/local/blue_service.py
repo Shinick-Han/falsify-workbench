@@ -1342,10 +1342,10 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         coverage = result['coverage']
         coverage['requiredCalls'] = calls
         coverage['codeVerify'] = code_cov or _skipped_code(_skip_reason('abstain', [], calls >= budget))
-    return _review_coverage(result, two_pass, verify_pass, refuted, visual_images, visual_labels, sent)
+    return _review_coverage(result, two_pass, verify_pass, visual_images, visual_labels, sent, refuted=refuted)
 
 
-def _review_coverage(result, requested, verify_pass, refuted, visual_images, visual_labels, sent):
+def _review_coverage(result, requested, verify_pass, visual_images, visual_labels, sent, *, refuted=()):
     coverage = result['coverage']
     if refuted and verify_pass['applied']:
         result['refutedCandidates'] = list(refuted)
