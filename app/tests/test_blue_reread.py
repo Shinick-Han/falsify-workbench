@@ -118,6 +118,19 @@ class RereadTests(unittest.TestCase):
         Fake, _ = fake(lambda _: ok(targets=[target('s3', CLAIM)]), lambda _: ok(findings=[finding()]), scan)
         self.assertEqual(len(run(paper(), Fake)['findings']), 1)
 
+    def test_scan_quote_counts_only_where_its_chunk_held_it(self):
+        early, late = 'Age was restricted in the early part of the study.', 'x' * 71000
+        text = early + ' ' + late + ' ' + early + ' ' + CLAIM + ' ' + filler(4000, 'end')
+        source, spans = {'s0': text}, blue._fragment_spans(blue._batch_segments([dict(id='s0', label='l', text=text)], 72000))
+        self.assertEqual(spans, [[('s0', 0, 72000)], [('s0', 72000, len(text))]])
+        first, second = map(blue._spans_by_segment, spans)
+        def scan(quote, chunk):
+            return blue._valid_scan_evidence([{'segmentId': 's0', 'quote': quote, 'relation': 'r'}], source, chunk)
+        self.assertEqual(scan(early, first)[1], [('s0', 0, len(early)), ('s0', text.rindex(early), text.rindex(early) + len(early))])
+        self.assertEqual(scan(early, second), ([], []))
+        self.assertEqual(scan(CLAIM, second), ([], []))   # delivered to the first scan only
+        self.assertEqual(scan(CLAIM.replace(' ', '\n', 1), first)[0][0]['quote'], CLAIM)
+
     def test_false_id_or_anchor_rejected_before_final(self):
         for bad in [target('s9', QUAL), target('s1', 'Invented sentence that is not supplied.'), target('s1', 'met background sentence')]:
             Fake, log = fake(lambda _, bad=bad: ok(targets=[bad]), lambda _: ok(findings=[]))
@@ -308,6 +321,49 @@ class ReanchorTests(unittest.TestCase):
         self.assertEqual((f['quote'], f['evidence'][0]['quote']), (CLAIM, QUAL))
         s3 = paper()['segments'][3]['text']
         self.assertEqual(f['span'], [s3.index(CLAIM), s3.index(CLAIM) + len(CLAIM)])
+
+
+class DeliveredSpanTests(unittest.TestCase):
+    source = {'s': 'A 0.23 B 0.23'}
+
+    def check(self, span, delivered, evidence='0.23'):
+        f = {'segmentId': 's', 'quote': '0.23', 'span': span, 'evidence': [{'segmentId': 's', 'quote': evidence}]}
+        blue._validate_delivered_finding(f, delivered, self.source)
+
+    def test_undelivered_occurrence_is_rejected(self):
+        for delivered in ({'s': [(0, 6)]}, {'s': ['A 0.23']}):
+            self.check([2, 6], delivered)
+            for span, evidence in (([9, 13], '0.23'), ([2, 6], 'B 0.23')):
+                with self.assertRaises(ValueError):
+                    self.check(span, delivered, evidence)
+        self.check([9, 13], None)
+        for delivered in ({'s': ['0.23']}, {'s': [(0, 5), (5, 13)]}, {}):   # ambiguous text, or a cut through the span
+            with self.assertRaises(ValueError):
+                self.check([2, 6], delivered)
+
+    def test_public_partition_uses_the_chosen_occurrence(self):
+        segments = [{'id': 's', 'label': 'l', 'text': self.source['s']}]
+        def outcome(occurrence):
+            item = {'id': 'f', 'segmentId': 's', 'quote': '0.23', 'rationale': 'r', 'occurrence': occurrence,
+                    'evidence': [{'segmentId': 's', 'quote': 'A 0.23', 'relation': 'same'}], 'uncertainty': None}
+            return [len(part) for part in blue.partition_findings(ok(findings=[item]), segments, {'s': ['A 0.23']}, True)]
+        self.assertEqual((outcome(0), outcome(1)), ([1, 0, 0], [0, 1, 0]))
+
+    def test_split_fragments_keep_source_offsets(self):
+        segments = [{'id': 'a', 'label': 'l', 'text': 'q"\n' * 400}, {'id': 'b', 'label': 'l', 'text': 'tail ' * 50}]
+        items = [pair for s in segments for pair in blue._split_segment_json(s, 300, 200)]
+        batches = blue._pack_json_batches(items, 700)
+        text = {s['id']: s['text'] for s in segments}
+        self.assertGreater(len(batches), 2)
+        for batch, row in zip(batches, blue._fragment_spans(batches)):
+            for fragment, (sid, start, end) in zip(batch, row, strict=True):
+                self.assertEqual((set(fragment), fragment['id']), ({'id', 'label', 'text'}, sid))
+                self.assertEqual(fragment['text'], text[sid][start:end])
+
+    def test_run_review_accepts_verified_citations(self):
+        Fake, _ = fake(lambda _: ok(targets=[target('s3', CLAIM)]), lambda _: ok(findings=[]))
+        r = blue.run_review(paper(), lambda _: None, threading.Event(), Fake, verified_citations=[{'doi': 'x'}])
+        self.assertEqual((r['status'], set(r['provider'])), ('ok', {'id', 'models', 'requestId'}))
 
 
 CATEGORIES = ('Table', 'Formula', 'Reference', 'Terminology')

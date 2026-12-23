@@ -69,6 +69,22 @@ class StatMathCoreTests(unittest.TestCase):
         self.assertEqual(one_tail["status"], "decision_inconsistent")
         self.assertTrue(one_tail["oneTailedCompatible"])
 
+    def test_signed_tails(self):
+        two = sm.stat_pvalue("z", 1.96)
+        self.assertAlmostEqual(sm.stat_pvalue("z", 1.96, tail="right"), two / 2, delta=1e-15)
+        self.assertAlmostEqual(sm.stat_pvalue("z", -1.96, tail="right"), 1 - two / 2, delta=1e-15)
+        self.assertAlmostEqual(sm.stat_pvalue("t", -2.0, 10, tail="left"), sm.stat_pvalue("t", 2.0, 10) / 2, delta=1e-15)
+        for tail in ("right", "left"):
+            self.assertEqual(sm.stat_pvalue("chi2", 3.84, 1, tail=tail), sm.stat_pvalue("chi2", 3.84, 1))
+        self.assertEqual(sm.stat_pvalue("F", 4.0, 1, 20, two_tailed=False), sm.stat_pvalue("F", 4.0, 1, 20))
+        chi2 = sm.check_stat_pvalue("chi2", 3.84, 1, None, "=", 0.025, 3)
+        self.assertEqual((chi2["status"], chi2["oneTailedCompatible"], chi2["oneTailedP"]), ("inconsistent", False, None))
+        self.assertEqual(sm.check_stat_pvalue("t", "2.50", 17.3, None, "=", "0.023", 3)["status"], "consistent")  # Welch df
+        for value, tail, status in (("1.80", "right", "consistent"), ("-1.80", "left", "consistent"),
+                                    ("-1.80", "right", "decision_inconsistent")):
+            res = sm.check_stat_pvalue("t", value, 28, None, "=", "0.041", 3, tail=tail)
+            self.assertEqual((res["status"], res["oneTailedCompatible"]), (status, False))
+
     def test_check_count_percentage_and_grim_and_ci(self):
         self.assertTrue(sm.check_count_percentage(24, 120, 20.0, 1)["consistent"])
         self.assertTrue(sm.check_count_percentage(1, 3, 33.3, 1)["withinHalfUlp"])
@@ -88,6 +104,22 @@ class StatMathCoreTests(unittest.TestCase):
         self.assertEqual(sm.check_ci_bounds(2.5, 1.0, 2.0)["issues"], ["point_outside_ci"])
         self.assertEqual(sm.check_ci_bounds("2.00", "1.00", "9.00", "OR")["issues"], ["log_asymmetry"])
         self.assertTrue(sm.check_ci_bounds("2.00", "1.00", "4.00", "OR")["consistent"])
+
+
+class LocalContextTests(unittest.TestCase):
+    def test_stated_tail_reaches_the_statistic_check(self):
+        for text, count in (("One-tailed t(28) = 1.80, p = 0.041.", 0), ("One-sided t(28) = -1.80, p = 0.041.", 0),
+                            ("Right-tailed t(28) = -1.80, p = 0.041.", 1), ("The t(28) = 1.80, p = 0.041.", 1),
+                            ("One-tailed tests came first. The t(28) = 1.80, p = 0.041.", 1)):
+            with self.subTest(text):
+                self.assertEqual(len(audit._scan_stat_pvalues(text, 0)), count)
+
+    def test_named_test_reaches_the_2x2_check(self):
+        for claim, count in (("p = 0.008", 0), ("Fisher's exact p = 0.008", 1), ("Fisher's exact p = 0.014", 0),
+                             ("Pearson chi-square p = 0.014", 1), ("chi-square p = 0.014", 0),
+                             ("Yates-corrected chi-square p = 0.014", 0), ("Fisher or chi-square p = 0.008", 0)):
+            with self.subTest(claim):
+                self.assertEqual(len(audit._scan_two_by_two(f"Response 24/100 vs 10/100, {claim}.", 0)), count)
 
 
 class PaperStatAuditTests(unittest.TestCase):

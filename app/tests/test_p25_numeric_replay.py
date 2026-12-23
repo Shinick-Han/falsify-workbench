@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
+from hosted_runtime.numeric_proof import build_proof_catalog
 from hosted_runtime.numeric_replay import SAFE_FUNCS, eval_safe_expr, run_numeric_check
 
 
@@ -169,6 +170,18 @@ class ReplayTests(unittest.TestCase):
                 spec = dict(op='sum', reported=1, values=[1])
                 spec[key] = value
                 self.assertEqual(run_numeric_check(spec)['error'], 'invalid_spec', key)
+
+    def test_proof_reads_numbers_from_the_source(self):
+        segments = [dict(id='s', text='Overall 3/20 (25%) responded.')]
+        ids = {e['raw']: e['refId'] for e in build_proof_catalog(segments)['numericCatalog']}
+        spec = dict(op='proof', templateId='count_share', scopeRefIds=None, excuseRefIds=None,
+                    bindingsJson=json.dumps(dict(count=ids['3'], total=ids['20'], share=ids['25%'])))
+        result = run_numeric_check(spec, segments)
+        self.assertEqual((result['ok'], result['decision'], result['reported']), (True, 'PROVEN_INCONSISTENT_AS_REPORTED', '25%'))
+        self.assertEqual([o['raw'] for o in result['operands']], ['3', '20', '25%'])
+        self.assertEqual(run_numeric_check(spec, [])['decision'], 'NOT_EVALUABLE')
+        for raw in (None, '{', '{"count": NaN'):
+            self.assertEqual(run_numeric_check(dict(spec, bindingsJson=raw), segments)['error'], 'invalid_spec')
 
     def test_matrix_chain(self):
         for dims, valid in (([[1, 2], [2, 3], [3, 10**9]], True), ([[1, 2], [2, 3], [2, 1]], False)):

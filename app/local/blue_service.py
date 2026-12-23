@@ -337,11 +337,47 @@ def validate_request(data, *, two_pass=False, code_verify=False):
     return chunks, required
 
 
-def _validate_delivered_finding(f, delivered):
-    if delivered is not None:
-        for sid, quote in [(f['segmentId'], f['quote'])] + [(e['segmentId'], e['quote']) for e in f['evidence']]:
-            if not any(quote in text for text in delivered.get(sid, ())):
-                raise ValueError('BLUE 지적/근거 인용이 최종 단계에 전달된 원문 창이나 검증된 스캔 인용에 없습니다.')
+def _fragment_spans(batches):
+    """(segmentId, start, end) of every prompt fragment; batches cover each segment in order without gaps."""
+    cursor, rows = {}, []
+    for batch in batches:
+        row = []
+        for fragment in batch:
+            start = cursor.get(fragment['id'], 0)
+            cursor[fragment['id']] = start + len(fragment['text'])
+            row.append((fragment['id'], start, cursor[fragment['id']]))
+        rows.append(row)
+    return rows
+
+
+def _spans_by_segment(rows):
+    spans = {}
+    for sid, start, end in rows:
+        spans.setdefault(sid, []).append((start, end))
+    return spans
+
+
+def _delivered_span(item, text):
+    """An exact (start, end), or the span of a delivered string that occurs once in the segment."""
+    if not isinstance(item, str):
+        return item
+    start = text.find(item)
+    return (start, start + len(item)) if start >= 0 and text.find(item, start + 1) < 0 else None
+
+
+def _validate_delivered_finding(f, delivered, source=None):
+    """delivered: segmentId -> exact (start, end) spans, or delivered strings. The finding is held to its own span;
+    evidence carries no occurrence, so one delivered copy of its quote is enough."""
+    if delivered is None:
+        return
+    for item in (f, *f['evidence']):
+        sid, quote = item['segmentId'], item['quote']
+        text = (source or {}).get(sid, '')
+        spans = list(filter(None, (_delivered_span(d, text) for d in delivered.get(sid, ()))))
+        places = [item['span']] if item.get('span') else [(m.start(), m.start() + len(quote))
+                                                          for m in re.finditer(f'(?={re.escape(quote)})', text)]
+        if not any(text[a:b] == quote and ds <= a and b <= de for a, b in places for ds, de in spans):
+            raise ValueError('BLUE 지적/근거 인용이 최종 단계에 전달된 원문 창이나 검증된 스캔 인용에 없습니다.')
 
 class AmbiguousLocation(ValueError):
     """A quote matches more than once and the caller must choose; never silently pick an offset."""
@@ -380,7 +416,7 @@ def _validate_finding(f, source, ids, delivered, allow_occurrence=False):
         raise ValueError('BLUE 설명/한계 제한 초과')
     _reanchor_quotes(f['evidence'], source)
     evidence_check(f['evidence'], source)
-    _validate_delivered_finding(f, delivered)
+    _validate_delivered_finding(f, delivered, source)
 
 
 def _reanchor_quotes(items, source):
@@ -391,7 +427,7 @@ def _reanchor_quotes(items, source):
 
 
 def validate_findings(response, segments, delivered=None, allow_occurrence=False):
-    """delivered: segmentId -> texts the final pass actually received (raw windows, validated scan quotes).
+    """delivered: segmentId -> source spans the final pass actually received (raw windows, validated scan quotes).
     None means the whole supplied text was in the same call (single chunk)."""
     source = {s['id']: s['text'] for s in segments}
     if response['status'] != 'ok' and response['findings']:
@@ -713,11 +749,8 @@ def _selection_visible(index, quotes):
     return visible
 
 
-def _final_delivered(windows, notes):
-    delivered = {}
-    for w in windows: delivered.setdefault(w['segmentId'], []).append(w['text'])
-    for e in (e for n in notes for e in n['evidence']): delivered.setdefault(e['segmentId'], []).append(e['quote'])
-    return delivered
+def _final_delivered_spans(windows, scan_spans):
+    return _spans_by_segment([(w['segmentId'], w['start'], w['end']) for w in windows] + scan_spans)
 
 
 _VISUAL_STRIP_KEYS = ('base64', 'mime', 'fileHash', 'sourceHash', 'width', 'height', 'rotation')
@@ -781,35 +814,50 @@ def _invoke_blue_call(engine, prompt, schema, call_images, call_refs, cancelled,
     return response
 
 
-def _scan_chunks(first, source, invoke, hosted=False):
-    notes = []
+def _scan_chunks(first, source, chunk_spans, invoke, hosted=False):
+    """(notes, source spans of their quotes, status, chunks read)."""
+    notes, scan_spans = [], []
     scan_schema = _HOSTED_SCAN if hosted else SCAN
     for i, prompt in enumerate(first):
         note = invoke(prompt, scan_schema, 'reviewing')
         if note['status'] != 'ok':
-            return None, note['status'], i + 1
+            return None, [], note['status'], i + 1
         summary = note['summary']
         if len(summary) > 2500:
             if not hosted:
                 raise ValueError('BLUE 요약 제한 초과')
             summary = summary[:2499].rstrip() + '…'
-        notes.append({**note, 'summary': summary, 'evidence': _valid_scan_evidence(note.get('evidence'), source)})
-    return notes, 'ok', len(first)
+        evidence, spans = _valid_scan_evidence(note.get('evidence'), source, _spans_by_segment(chunk_spans[i]))
+        notes.append({**note, 'summary': summary, 'evidence': evidence})
+        scan_spans += spans
+    return notes, scan_spans, 'ok', len(first)
 
 
-def _valid_scan_evidence(items, source):
-    """Keep each scan quote that is (or uniquely re-anchors to) exact source text; drop only the invalid ones."""
-    valid = []
+def _locate_scan_quote(item, source, chunk):
+    """Exact text and source spans of a scan quote, looked up only inside the chunk that this scan received."""
+    sid = item['segmentId']
+    for start, end in chunk[sid]:
+        text = source[sid][start:end]
+        quote = reanchor_unique_quote(item['quote'], text)
+        if quote:
+            return quote, [(sid, start + at, start + at + len(quote)) for at in _match_offsets(text, quote)]
+    raise ValueError('BLUE 스캔 인용이 전달된 청크에 없습니다.')
+
+
+def _valid_scan_evidence(items, source, chunk):
+    """Keep each scan quote that is (or uniquely re-anchors to) exact text of its chunk; drop only the invalid ones."""
+    valid, spans = [], []
     for item in items or []:
         if len(valid) >= 4:
             break
         try:
-            _reanchor_quotes([item], source)
+            item['quote'], found = _locate_scan_quote(item, source, chunk)
             evidence_check([item], source, 600)
         except (KeyError, TypeError, ValueError):
             continue
         valid.append(item)
-    return valid
+        spans += found
+    return valid, spans
 
 
 def _final_partition(response, segments, delivered, allow_occ, limits):
@@ -843,7 +891,8 @@ def _run_single_chunk(data, structured, images, initial_refs, first, invoke, fin
 def _run_multi_chunk(data, structured, images, initial_refs, first, chunks, policy, final, source, invoke, finish,
                      progress, visual_observations, calls, required, limits, schema, verify):
     allow_occ = data.get('allowOccurrenceTargeting') is True
-    notes, scan_status, done_chunks = _scan_chunks(first, source, invoke, hosted=limits['hosted'])
+    notes, scan_spans, scan_status, done_chunks = _scan_chunks(first, source, _fragment_spans(chunks), invoke,
+                                                               hosted=limits['hosted'])
     if notes is None:
         return finish(scan_status, [], done_chunks, reread_record('incomplete'), complete=False,
                       model_status=scan_status)
@@ -872,7 +921,7 @@ def _run_multi_chunk(data, structured, images, initial_refs, first, chunks, poli
     visual_reserve = len(_visual_prompt_suffix(call_refs)) if call_images else 0
     prompt, windows, truncated = _reread_prompt(policy, final, targets, data, notes, reread_items, visual_reserve, limits)
     response = invoke(prompt, schema, 'finalizing', call_images, call_refs, [w['segmentId'] for w in windows])
-    return _multi_finish(data, response, windows, notes, targets, truncated, limits, allow_occ,
+    return _multi_finish(data, response, windows, scan_spans, targets, truncated, limits, allow_occ,
                          chunks, structured, selected_items, auto_crops, call_images, finish,
                          visual_observations, verify)
 
@@ -886,9 +935,9 @@ def _selection_schema(limits):
                           'targets': {'type': 'array', 'items': TARGET, 'maxItems': limits['blue_max_targets']}})
 
 
-def _multi_finish(data, response, windows, notes, targets, truncated, limits, allow_occ, chunks,
+def _multi_finish(data, response, windows, scan_spans, targets, truncated, limits, allow_occ, chunks,
                   structured, selected_items, auto_crops, call_images, finish, visual_observations, verify):
-    delivered = _final_delivered(windows, notes)
+    delivered = _final_delivered_spans(windows, scan_spans)
     parts = _final_partition(response, data['segments'], delivered, allow_occ, limits)
     accepted, rejected, unresolved = verify(response['status'], parts) if verify else parts
     if call_images:
@@ -910,12 +959,9 @@ def image_batches(images, per_batch):
     return [images[i:i + per_batch] for i in range(0, len(images), per_batch)] or [[]]
 
 
-def _hosted_blue_pair(data, text_index, batch, image_index, group, refs, policy, final, invoke, schema,
+def _hosted_blue_pair(data, text_index, batch, delivered, image_index, group, refs, policy, final, invoke, schema,
                       limits, allow_occ, accepted, rejected, unresolved, seen_keys, seen_ids, seen_observations,
                       visual_observations):
-    delivered = {}
-    for segment in batch:
-        delivered.setdefault(segment['id'], []).append(segment['text'])
     prompt = _hosted_batch_prompt(policy, final, text_index, len(data['_text_batches']), batch, limits)
     response = invoke(prompt, schema, 'reviewing', group, refs)
     if response.get('status') != 'ok':
@@ -1079,6 +1125,7 @@ def _run_hosted_blue(data, text_batches, images, initial_refs, policy, final, in
     image_groups = image_batches(images, limits['images_per_batch'])
     ref_groups = image_batches(initial_refs, limits['images_per_batch'])
     data['_text_batches'] = text_batches
+    batch_spans = [_spans_by_segment(rows) for rows in _fragment_spans(text_batches)]
     total_pairs = len(text_batches) * len(image_groups)
     budget = min(data['maxCalls'], harness['maxCalls'])
     pass1_budget = min(budget, total_pairs)
@@ -1089,7 +1136,7 @@ def _run_hosted_blue(data, text_batches, images, initial_refs, policy, final, in
             if completed >= pass1_budget:
                 break
             statuses.append(_hosted_blue_pair(
-                data, text_index, batch, image_index, group, refs, policy, final, invoke, schema, limits,
+                data, text_index, batch, batch_spans[text_index], image_index, group, refs, policy, final, invoke, schema, limits,
                 allow_occ, accepted, rejected, unresolved, seen_keys, seen_ids, seen_observations,
                 visual_observations))
             completed += 1
@@ -1153,7 +1200,7 @@ def _skip_reason(status, findings, exhausted):
 
 def _skipped_code(reason):
     return dict(attempted=False, applied=False, skippedReason=reason, candidates=0, executed=0,
-                confirmed=0, consistent=0, skipped=0, errors=0)
+                confirmed=0, consistent=0, conditional=0, not_evaluable=0, skipped=0, errors=0)
 
 
 def _verify_code(findings, segments, invoke, room, verifier, reason, cancelled, check_cancelled):
@@ -1192,7 +1239,8 @@ def _adjudicate(parts, segments, allow_occ, limits, prompt, schema, invoke, room
 def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_factory=ClaudeBackend,
                hosted_factory=None, cli_socket=None, *, sensor_advisory=None, two_pass=False,
                visual_images=None, visual_labels=(), verifier_selection=None, code_verify=False,
-               code_verifier=None, on_model_result=None, openai_factory=None, agy_factory=None):
+               code_verifier=None, on_model_result=None, openai_factory=None, agy_factory=None,
+               verified_citations=None):
     mode, chunks, required, structured, harness, harness_hash, images, limits = _plan_review(data, two_pass=two_pass, code_verify=code_verify)
     verify_pass, code_cov, refuted = {}, {}, []
     hosted = limits['hosted']
@@ -1208,7 +1256,7 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
     source = {s['id']: s['text'] for s in data['segments']}
     calls = 0
     usage_totals = {}
-    provider_state = {'request_id': None, 'models': set()}
+    provider_state = {'request_id': None, 'models': set(), 'verified_citations': verified_citations}
     def accumulate(result):
         if on_model_result is not None:
             on_model_result(result)

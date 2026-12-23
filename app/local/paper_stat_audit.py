@@ -81,6 +81,14 @@ _ADJ_2X2_RE = re.compile(
     re.I,
 )
 _ONE_TAILED_RE = re.compile(r"\b(?:one[- ]?(?:tailed|sided)|단측)\b", re.I)
+_TWO_TAILED_RE = re.compile(r"\b(?:two[- ]?(?:tailed|sided)|양측)\b", re.I)
+_LEFT_TAILED_RE = re.compile(r"\b(?:left|lower)[- ]?(?:tailed|sided)\b", re.I)
+_RIGHT_TAILED_RE = re.compile(r"\b(?:right|upper)[- ]?(?:tailed|sided)\b", re.I)
+_P_METHOD_RES = {
+    "fisher": re.compile(r"\bfisher(?:['’]?s)?\b", re.I),
+    "yates": re.compile(r"\byates\b|\bcontinuity[- ]correct", re.I),
+    "pearson": re.compile(r"\bchi[- ]?squared?\b|χ\s*[2²]|\bchi2\b", re.I),
+}
 _COUNT_ROW_CUE_RE = re.compile(r"(?:\bn\s*\(\s*%\s*\)|%|events?|cases?|deaths?|mortality|incidence|responders?|outcomes?|positive|yes|no\.?\s*of)", re.I)
 _CONT_ROW_CUE_RE = re.compile(r"\b(?:age|years?|mean|median|sd|iqr|bmi|score|weight|height|bp|mmhg|mg|kg|cm|duration|days|months)\b", re.I)
 _KM_HEADER_RE = re.compile(r"(?:number|no\.?|patients?|subjects?)\s+at\s+risk|위험군\s*수", re.I)
@@ -193,6 +201,26 @@ def _sentence_window(norm, start, end, radius=140):
     return norm[lo:hi]
 
 
+def _detect_p_method(context):
+    """The one 2x2 test that the local text names, or None. A bare chi-square may or may not be Yates-corrected."""
+    named = [method for method, pattern in _P_METHOD_RES.items() if pattern.search(context)]
+    if named == ["pearson"]:
+        return "pearson" if re.search(r"\b(?:pearson|uncorrected)\b", context, re.I) else None
+    if named == ["yates", "pearson"]:
+        return "yates"
+    return named[0] if len(named) == 1 else None
+
+
+def _detect_tail(context, stat_value=None):
+    """'left', 'right' or 'two'. A one-tailed z/t test without a stated side points where the statistic does."""
+    left, right = bool(_LEFT_TAILED_RE.search(context)), bool(_RIGHT_TAILED_RE.search(context))
+    if left != right:
+        return "left" if left else "right"
+    if stat_value is None or _TWO_TAILED_RE.search(context) or not _ONE_TAILED_RE.search(context):
+        return "two"
+    return "right" if stat_value >= 0.0 else "left"
+
+
 def _should_suppress_stat_mismatch(norm, match, res, rep_p, p_dec, header_context):
     local_ctx = _sentence_window(norm, match.start(), match.end(), radius=140)
     window = f"{header_context} {local_ctx}".strip()
@@ -219,6 +247,7 @@ def _scan_stat_pvalues(text, page_index, item_id=None, header_context=""):
             res = check_stat_pvalue(
                 kind, groups["val"], df1, df2, groups["op"], groups["p"], p_dec,
                 stat_decimals=count_decimals(groups["val"]),
+                tail=_detect_tail(_sentence_window(norm, match.start(), match.end()), val),
             )
         except ValueError:
             continue
@@ -434,6 +463,7 @@ def _check_2x2_with_exemptions(a1, n1, a2, n2, claims, window, page_index, item_
             a1, n1, a2, n2,
             reported_kind=rep_kind, reported_est=rep_est, est_decimals=est_dec,
             reported_p=rep_p, p_op=p_op, p_decimals=p_dec, one_tailed=one_tailed,
+            p_method=_detect_p_method(window), tail=_detect_tail(window),
         )
     except ValueError:
         return None

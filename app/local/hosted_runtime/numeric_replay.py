@@ -5,6 +5,8 @@ import math
 import operator
 from decimal import Decimal, InvalidOperation
 
+from .numeric_proof import build_proof_catalog, evaluate_span_locked_proof
+
 _BINARY = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
            ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow}
 _UNARY = {ast.UAdd: operator.pos, ast.USub: operator.neg}
@@ -218,9 +220,18 @@ def _matrix(dims):
     valid = all(a[1] == b[0] for a, b in zip(dims, dims[1:]))
     return dict(ok=True, computed=valid, reported=True, discrepancy=not valid, note=f'Matrix chain valid: {valid}')
 
-def run_numeric_check(spec):
+def _proof(spec, segments, catalog):
+    raw = spec.get('bindingsJson')
+    _require(isinstance(raw, str), 'invalid bindingsJson')
+    proof = dict(spec, bindings=json.loads(raw))
+    return dict(ok=True, **evaluate_span_locked_proof(proof, catalog or build_proof_catalog(segments), segments))
+
+def run_numeric_check(spec, segments=(), catalog=None):
+    """Replay one check. op 'proof' reads its numbers from segments through the host catalog."""
     try:
-        _require(isinstance(spec, dict) and spec.get('op') in ('expr', 'sum', 'matrix_dim'), 'invalid operation')
+        _require(isinstance(spec, dict) and spec.get('op') in ('expr', 'sum', 'matrix_dim', 'proof'), 'invalid operation')
+        if spec['op'] == 'proof':
+            return _proof(spec, segments, catalog)
         return _matrix(spec.get('dims')) if spec['op'] == 'matrix_dim' else _compare(spec)
     except (_Invalid, InvalidOperation, json.JSONDecodeError, TypeError, RecursionError) as error:
         return dict(ok=False, error='invalid_spec', reason=str(error))

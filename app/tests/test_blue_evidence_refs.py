@@ -182,6 +182,14 @@ class CatalogTests(unittest.TestCase):
         built, _, _ = refs.build_evidence_refs(segments, index, [('s7', NUM)], 10**7)
         self.assertFalse(any(r['text'] == NUM for r in built))
 
+    def test_single_number_keeps_sign_exponent_unit_and_relation(self):
+        text = 'rate −1.20e−3% <0.001 then 0.003   0.001 and 7.25'
+        built, _, _ = refs.build_evidence_refs(
+            [{'id': 's7', 'label': 'Results', 'text': text + '1 mg'}],
+            [{'segmentId': 's7', 'offset': 0, 'preview': text}], [], 10**7)
+        numbers = [r['text'] for r in built if len(r['text']) < 20]
+        self.assertEqual(numbers, ['−1.20e−3%', '<0.001', NUM])  # the last number runs past the preview as 7.251
+
     def test_truncation_keeps_prefix_ids_and_reports(self):
         text = ' '.join(f'{i}.000   0.00{i}' for i in range(30))
         segments = [{'id': 's7', 'label': 'Results', 'text': text}]

@@ -15,6 +15,7 @@ import schema_wire
 from harness_adapter import AdapterFailure
 from red_service import ReviewCancelled
 from hosted_runtime.blue_code_verify import NUMERIC_CHECK_SCHEMA, verify_findings_with_code
+from hosted_runtime.numeric_proof import build_proof_catalog
 
 
 def finding(fid, **changes):
@@ -25,7 +26,8 @@ def finding(fid, **changes):
 
 def check(fid, **changes):
     base = dict(findingId=fid, op='expr', expr='1+2', reported=4, reportedDecimals=None,
-                inputDecimals=None, absTol=None, varsJson=None, values=None, dims=None)
+                inputDecimals=None, absTol=None, varsJson=None, values=None, dims=None, templateId=None,
+                bindingsJson=None, scopeRefIds=None, excuseRefIds=None)
     return dict(base, **changes)
 
 
@@ -50,10 +52,13 @@ class SchemaTests(unittest.TestCase):
     def test_checks_validate(self):
         validator = Draft202012Validator(NUMERIC_CHECK_SCHEMA)
         validator.validate(dict(checks=[check('a'), check('b', op='sum', expr=None, values=[1, 2.1]),
-                                        check('c', op='matrix_dim', expr=None, reported=None, dims=[[1, 2], [2, 3]])]))
+                                        check('c', op='matrix_dim', expr=None, reported=None, dims=[[1, 2], [2, 3]]),
+                                        check('d', op='proof', expr=None, reported=None, templateId='nhst_p',
+                                              bindingsJson='{}', scopeRefIds=['cl1'], excuseRefIds=[])]))
         missing = check('a')
         del missing['absTol']
-        for item in (missing, check('a', op='unknown'), check('a', extra=1), check('a', dims=[[1.5]])):
+        for item in (missing, check('a', op='unknown'), check('a', extra=1), check('a', dims=[[1.5]]),
+                     check('a', templateId='other'), check('a', scopeRefIds='cl1')):
             with self.assertRaises(ValidationError):
                 validator.validate(dict(checks=[item]))
 
@@ -66,7 +71,8 @@ class VerificationTests(unittest.TestCase):
         invoke.assert_not_called()
         self.assertIs(result, findings)
         self.assertEqual(stats, dict(attempted=False, applied=False, skippedReason='no_numeric_candidates',
-                                     candidates=0, executed=0, confirmed=0, consistent=0, skipped=0, errors=0))
+                                     candidates=0, executed=0, confirmed=0, consistent=0, conditional=0,
+                                     not_evaluable=0, skipped=0, errors=0))
 
     def test_prompt_scope_and_instructions(self):
         fallback = finding('fallback', quote='2.5%', rationale='3%')
@@ -122,12 +128,13 @@ class VerificationTests(unittest.TestCase):
                                                 check('b', reported=3)]))
         result, stats = verify_findings_with_code(findings, [], invoke)
         self.assertEqual(stats, dict(attempted=True, applied=True, candidates=3, executed=2,
-                                     confirmed=1, consistent=1, skipped=1, errors=0))
+                                     confirmed=1, consistent=1, conditional=0, not_evaluable=0, skipped=1, errors=0))
         a, b, missing = result
         self.assertEqual(missing, finding('missing'))
         for item, status, reported in ((a, 'confirmed', 4), (b, 'consistent', 3)):
             annotation = item['codeVerification']
-            self.assertEqual(annotation, dict(status=status, computed=3, reported=reported, note=annotation['note']))
+            self.assertEqual(annotation, dict(status=status, computed=3, reported=reported, note=annotation['note'],
+                                              grounding='unanchored_legacy'))
             self.assertEqual(item['verdictLabel'], '아님')
         self.assertEqual((a['rationale'], b['rationale']), ('가'*3000, 'claim'))
 
@@ -148,7 +155,7 @@ class VerificationTests(unittest.TestCase):
         self.assertTrue(annotation['reason'])
         self.assertEqual(result, [finding('a', codeVerification=annotation)])
         self.assertEqual(stats, dict(attempted=True, applied=False, candidates=1, executed=0,
-                                     confirmed=0, consistent=0, skipped=0, errors=1))
+                                     confirmed=0, consistent=0, conditional=0, not_evaluable=0, skipped=0, errors=1))
 
     def test_absolute_tolerance_is_validated_but_never_widens(self):
         invoke = Mock(return_value=dict(checks=[check('a', absTol=-1), check('b', expr='30.8', reported=54, absTol=30)]))
@@ -161,7 +168,50 @@ class VerificationTests(unittest.TestCase):
         result, stats = verify_findings_with_code(findings, [], invoke)
         self.assertIs(result, findings)
         self.assertEqual(stats, dict(attempted=True, applied=False, candidates=2, executed=0,
-                                     confirmed=0, consistent=0, skipped=2, errors=1))
+                                     confirmed=0, consistent=0, conditional=0, not_evaluable=0, skipped=2, errors=1))
+
+    def test_catalogs_are_sent_and_proofs_are_annotated(self):
+        text = ('Overall 3/20 (25%) responded. Another 4/20 (20%) did not. The test gave z = 2.51, p = 0.07. '
+                'No Bonferroni correction was applied.')
+        segments = [dict(id='p1', text=text)]
+        catalog = build_proof_catalog(segments)
+        numbers = {e['raw']: e['refId'] for e in reversed(catalog['numericCatalog'])}
+        clause = next(e['refId'] for e in catalog['clauseCatalog'] if e['text'].startswith('No Bonferroni'))
+
+        def proof(fid, template, slots, **more):
+            return check(fid, op='proof', expr=None, reported=None, templateId=template,
+                         bindingsJson=json.dumps({k: numbers.get(v, v) for k, v in slots.items()}), **more)
+        invoke = Mock(return_value=dict(checks=[
+            proof('a', 'count_share', dict(count='3', total='20', share='25%')),
+            proof('b', 'nhst_p', dict(statistic='2.51', p='0.07'), excuseRefIds=[clause]),
+            proof('c', 'count_share', dict(count='4', total='20', share='25%', rest='nt0')),
+            proof('d', 'count_share', dict(count='3', total='20', share='20%'))]))
+        findings = [finding(f, quote='Overall 3/20 (25%) responded.') for f in 'abcd']
+        result, stats = verify_findings_with_code(findings, segments, invoke)
+        prompt = invoke.call_args.args[0]
+        sent = json.loads(prompt[prompt.index('{"candidates"'):])
+        self.assertEqual([e['refId'] for e in sorted(sent['numericCatalog'], key=lambda e: e['start'])],
+                         [e['refId'] for e in catalog['numericCatalog']])
+        self.assertIn(clause, [e['refId'] for e in sent['clauseCatalog']])
+        self.assertEqual([f['codeVerification']['status'] for f in result],
+                         ['confirmed', 'conditional', 'not_evaluable', 'conditional'])
+        self.assertEqual(stats, dict(attempted=True, applied=True, candidates=4, executed=3, confirmed=1, consistent=0,
+                                     conditional=2, not_evaluable=1, skipped=0, errors=0))
+        hint = result[1]['codeVerification']
+        self.assertEqual((hint['excuseHint']['kind'], hint['grounding']), ('sidak', 'span_locked'))
+        self.assertIn('only if sidak {"m": 6}', hint['note'])
+        self.assertTrue(all(f['rationale'] == 'claim' and f['verdictLabel'] == '아님' for f in result))
+
+    def test_catalog_shrinks_to_the_prompt_limit_nearest_quote_first(self):
+        text = ' '.join(f'Row {i} had {i}/900 cases.' for i in range(1, 300))
+        findings = [finding('a', quote='Row 150 had 150/900 cases.')]
+        invoke = Mock(return_value={'checks': []})
+        verify_findings_with_code(findings, [dict(id='p1', text=text)], invoke, max_prompt=14000)
+        prompt = invoke.call_args.args[0]
+        self.assertTrue(13000 < len(prompt) <= 14000)
+        sent = json.loads(prompt[prompt.index('{"candidates"'):])
+        self.assertIn('Row 150 had 150/900 cases.', [e['text'] for e in sent['clauseCatalog']])
+        self.assertNotIn('Row 1 had 1/900 cases.', [e['text'] for e in sent['clauseCatalog']])
 
     def test_cancellation_propagates(self):
         error = ReviewCancelled('cancelled', usage={'calls': 1})

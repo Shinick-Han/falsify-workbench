@@ -1,11 +1,14 @@
 """Pure-Python deterministic statistical distribution and arithmetic check helpers.
 
-Uses only the Python 3.12 standard library (math, decimal) with no scipy or
+Uses only the Python 3.12 standard library (math, decimal, fractions) with no scipy or
 external dependencies. All functions keep low cyclomatic complexity.
 """
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, ROUND_HALF_UP
+from fractions import Fraction
 import math
 import re
+
+import stat_exact_core as exact
 
 _TINY = 1e-300
 _RATIO_KINDS = frozenset({"OR", "AOR", "RR", "ARR", "HR", "AHR", "IRR"})
@@ -128,30 +131,40 @@ def _norm_kind(stat_kind):
     raise ValueError("stat_kind")
 
 
-def stat_pvalue(stat_kind, stat_value, df1=None, df2=None, *, two_tailed=True):
-    """Compute exact two-tailed (or one-tailed for z/t/1-df) p-value for z, t, chi2, F."""
+def _tail_pvalue(kind, val, p_two, two_tailed, tail):
+    """Pick the tail of a z/t statistic; chi2 and F are right-tail tests and are never halved."""
+    if kind not in ("z", "t") or (two_tailed and tail == "two"):
+        return p_two
+    if tail == "two":
+        return 0.5 * p_two
+    toward = val >= 0.0 if tail == "right" else val <= 0.0
+    return 0.5 * p_two if toward else 1.0 - 0.5 * p_two
+
+
+def stat_pvalue(stat_kind, stat_value, df1=None, df2=None, *, two_tailed=True, tail="two"):
+    """Compute the p-value for z, t, chi2, F.
+
+    tail "right"/"left" is the signed one-tailed p of z/t; two_tailed=False is the tail beyond |z| or |t|.
+    """
     kind = _norm_kind(stat_kind)
+    if tail not in ("two", "right", "left"):
+        raise ValueError("tail")
     if isinstance(stat_value, bool) or not isinstance(stat_value, (int, float)) or not math.isfinite(stat_value):
         raise ValueError("stat_value")
     val = float(stat_value)
+    if kind in ("chi2", "F") and val < 0.0:
+        raise ValueError("stat_value")
     if kind == "z":
         p_val = math.erfc(abs(val) / math.sqrt(2.0))
     elif kind == "t":
         d1 = _validate_positive(df1, "df1")
         p_val = betainc(d1 / 2.0, 0.5, d1 / (d1 + val * val))
     elif kind == "chi2":
-        d1 = _validate_positive(df1, "df1")
-        if val < 0.0:
-            raise ValueError("stat_value")
-        p_val = gammaincc(d1 / 2.0, val / 2.0)
+        p_val = gammaincc(_validate_positive(df1, "df1") / 2.0, val / 2.0)
     else:
         d1, d2 = _validate_positive(df1, "df1"), _validate_positive(df2, "df2")
-        if val < 0.0:
-            raise ValueError("stat_value")
         p_val = betainc(d2 / 2.0, d1 / 2.0, d2 / (d2 + d1 * val))
-    if not two_tailed and (kind in ("z", "t") or df1 == 1):
-        return 0.5 * p_val
-    return p_val
+    return _tail_pvalue(kind, val, p_val, two_tailed, tail)
 
 
 def count_decimals(token):
@@ -206,20 +219,19 @@ def _is_decision_inconsistent(p_min, p_max, operator, reported_p, alpha=0.05):
     return False
 
 
-def _stat_p_bounds(kind, stat_val, stat_dec, df1, df2):
+def _stat_p_bounds(kind, stat_val, stat_dec, df1, df2, tail="two"):
     s_eps = 0.5 * (10.0 ** (-stat_dec))
-    base = abs(stat_val) if kind in ("z", "t") else stat_val
+    signed = kind in ("z", "t") and tail != "two"
+    base = abs(stat_val) if kind in ("z", "t") and not signed else stat_val
     if kind in ("chi2", "F") and base < 0.0:
         raise ValueError("stat_value")
-    s_lo = max(0.0, base - s_eps)
-    s_hi = base + s_eps
-    p_exact = stat_pvalue(kind, stat_val, df1, df2)
-    p_min = stat_pvalue(kind, s_hi, df1, df2)
-    p_max = stat_pvalue(kind, s_lo, df1, df2)
-    return p_exact, p_min, p_max
+    s_lo = base - s_eps if signed else max(0.0, base - s_eps)
+    p_exact = stat_pvalue(kind, stat_val, df1, df2, tail=tail)
+    ends = (stat_pvalue(kind, s_lo, df1, df2, tail=tail), stat_pvalue(kind, base + s_eps, df1, df2, tail=tail))
+    return p_exact, min(ends), max(ends)
 
 
-def check_stat_pvalue(stat_kind, stat_value, df1, df2, operator, reported_p, decimals, *, stat_decimals=None):
+def check_stat_pvalue(stat_kind, stat_value, df1, df2, operator, reported_p, decimals, *, stat_decimals=None, tail="two"):
     """Check whether reported test statistic and p-value are consistent within rounding."""
     kind = _norm_kind(stat_kind)
     op = str(operator or "=").strip()
@@ -233,15 +245,15 @@ def check_stat_pvalue(stat_kind, stat_value, df1, df2, operator, reported_p, dec
     rep_p, _ = _to_float_and_decimals(reported_p, decimals)
     if not 0.0 <= rep_p <= 1.0:
         raise ValueError("reported_p")
-    p_exact, p_min, p_max = _stat_p_bounds(kind, s_val, s_dec, df1, df2)
+    p_exact, p_min, p_max = _stat_p_bounds(kind, s_val, s_dec, df1, df2, tail)
     consistent = _p_interval_consistent(p_min, p_max, op, rep_p, decimals)
     status = "consistent" if consistent else (
         "decision_inconsistent" if _is_decision_inconsistent(p_min, p_max, op, rep_p) else "inconsistent"
     )
-    can_one_tail = kind in ("z", "t") or df1 == 1
-    one_tailed_p = 0.5 * p_exact if can_one_tail else None
-    one_tailed_ok = bool(
-        not consistent and can_one_tail and _p_interval_consistent(0.5 * p_min, 0.5 * p_max, op, rep_p, decimals)
+    can_one_tail = kind in ("z", "t")
+    one_tailed_p = stat_pvalue(kind, s_val, df1, df2, two_tailed=False, tail=tail) if can_one_tail else None
+    one_tailed_ok = (
+        not consistent and can_one_tail and tail == "two" and _p_interval_consistent(0.5 * p_min, 0.5 * p_max, op, rep_p, decimals)
     )
     return {
         "status": status,
@@ -391,6 +403,16 @@ def _validate_nonneg_int_param(value, name):
     return value
 
 
+def _exact_value(value):
+    """The number as printed; a float counts as its shortest decimal form."""
+    return Fraction(str(value).strip().replace("−", "-").replace(",", ""))
+
+
+def _rounding_box(value, decimals):
+    half = Fraction(1, 2 * 10 ** decimals)
+    return exact.QInterval(_exact_value(value) - half, _exact_value(value) + half)
+
+
 def _sprite_validate_inputs(mean, sd, n, min_val, max_val, mean_decimals, sd_decimals):
     if isinstance(n, bool) or not isinstance(n, int) or n < 2:
         raise ValueError("n")
@@ -404,43 +426,7 @@ def _sprite_validate_inputs(mean, sd, n, min_val, max_val, mean_decimals, sd_dec
         raise ValueError("bounds")
     if sd_v < 0.0:
         raise ValueError("sd")
-    return mean_v, sd_v, min_f, max_f, m_dec, s_dec
-
-
-def _sprite_int_var_min(s_val, n):
-    k = s_val % n
-    return (k * (n - k)) / (n * (n - 1))
-
-
-def _sprite_int_var_max(s_val, n, a, b):
-    span = b - a
-    excess = s_val - n * a
-    nb, rem = divmod(excess, span)
-    if rem == 0:
-        sum_sq = nb * (b * b) + (n - nb) * (a * a)
-    else:
-        sum_sq = nb * (b * b) + (a + rem) * (a + rem) + (n - nb - 1) * (a * a)
-    return max(0.0, (sum_sq - (s_val * s_val) / n) / (n - 1))
-
-
-def _sprite_int_candidates(n, a, b, s_lo, s_hi):
-    if s_hi - s_lo <= 2000:
-        return range(s_lo, s_hi + 1)
-    s_mid = max(s_lo, min(s_hi, round(0.5 * n * (a + b))))
-    radius = min(b - a + 2, 200)
-    cands = set(range(s_lo, min(s_hi + 1, s_lo + 100)))
-    cands.update(range(max(s_lo, s_hi - 99), s_hi + 1))
-    cands.update(range(max(s_lo, s_mid - radius), min(s_hi + 1, s_mid + radius + 1)))
-    return cands
-
-
-def _sprite_int_sd_bounds(n, a, b, s_lo, s_hi):
-    if s_hi - s_lo >= n - 1 or (s_lo % n) == 0 or (s_lo // n) != (s_hi // n):
-        var_min = 0.0
-    else:
-        var_min = min(_sprite_int_var_min(s_lo, n), _sprite_int_var_min(s_hi, n))
-    var_max = max(_sprite_int_var_max(s, n, a, b) for s in _sprite_int_candidates(n, a, b, s_lo, s_hi))
-    return math.sqrt(var_min), math.sqrt(var_max)
+    return mean_v, sd_v, min_f, max_f
 
 
 def _sprite_cont_sd_bounds(n, min_f, max_f, mu_lo, mu_hi):
@@ -450,9 +436,39 @@ def _sprite_cont_sd_bounds(n, min_f, max_f, mu_lo, mu_hi):
     return 0.0, math.sqrt(max(0.0, var_max))
 
 
-def _sprite_result(consistent, reason, mean_v, sd_v, n, min_f, max_f, use_int, sd_bounds, rep_sd_range):
+def _sprite_integer(mean_box, sd_box, n, a, b):
+    """(reason, SD bounds, DP skipped) from the exact GRIM, SD-bound and GRIMMER checks."""
+    found = exact.verify_grim_grimmer(mean_box, sd_box, n, a, b)
+    bounds = [None, None] if found["variance"] is None else [math.sqrt(v) for v in found["variance"]]
+    skipped = found["status"] == exact.NOT_EVALUABLE
+    return ("ok" if skipped else found["reason"]), bounds, skipped
+
+
+def _sprite_continuous(mean_box, sd_range, n, min_f, max_f):
+    mu_lo, mu_hi = max(min_f, float(mean_box.lo)), min(max_f, float(mean_box.hi))
+    bounds = _sprite_cont_sd_bounds(n, min_f, max_f, mu_lo, mu_hi)
+    if sd_range[1] < bounds[0] - 1e-12:
+        return "sd_below_min", list(bounds), False
+    return ("sd_above_max" if sd_range[0] > bounds[1] + 1e-12 else "ok"), list(bounds), False
+
+
+def check_sprite(mean, sd, n, min_val, max_val, *, mean_decimals=2, sd_decimals=2, integer_scale=True):
+    """Check SPRITE/GRIMMER feasibility of (mean, SD, N) on bounded scale [min_val, max_val].
+
+    exactDpSkipped is True when the GRIMMER search exceeded its budget; the exact SD bounds were still checked.
+    """
+    mean_v, sd_v, min_f, max_f = _sprite_validate_inputs(mean, sd, n, min_val, max_val, mean_decimals, sd_decimals)
+    mean_box, sd_box = _rounding_box(mean, mean_decimals), _rounding_box(sd, sd_decimals)
+    sd_range = [max(0.0, float(sd_box.lo)), float(sd_box.hi)]
+    use_int = bool(integer_scale) and min_f.is_integer() and max_f.is_integer()
+    if mean_box.hi < _exact_value(min_f) or mean_box.lo > _exact_value(max_f):
+        reason, bounds, skipped = "mean_out_of_bounds", [None, None], False
+    elif use_int:
+        reason, bounds, skipped = _sprite_integer(mean_box, sd_box, n, int(min_f), int(max_f))
+    else:
+        reason, bounds, skipped = _sprite_continuous(mean_box, sd_range, n, min_f, max_f)
     return {
-        "consistent": consistent,
+        "consistent": reason == "ok",
         "reason": reason,
         "mean": mean_v,
         "sd": sd_v,
@@ -460,65 +476,28 @@ def _sprite_result(consistent, reason, mean_v, sd_v, n, min_f, max_f, use_int, s
         "minVal": min_f,
         "maxVal": max_f,
         "integerScale": use_int,
-        "sdBounds": sd_bounds,
-        "reportedSdRange": rep_sd_range,
+        "sdBounds": bounds,
+        "reportedSdRange": sd_range,
+        "exactDpSkipped": skipped,
     }
 
 
-def check_sprite(mean, sd, n, min_val, max_val, *, mean_decimals=2, sd_decimals=2, integer_scale=True):
-    """Check SPRITE mathematical feasibility of (mean, SD, N) on bounded scale [min_val, max_val]."""
-    mean_v, sd_v, min_f, max_f, m_dec, s_dec = _sprite_validate_inputs(
-        mean, sd, n, min_val, max_val, mean_decimals, sd_decimals
-    )
-    mean_eps = 0.5 * (10.0 ** (-m_dec))
-    sd_eps = 0.5 * (10.0 ** (-s_dec))
-    rep_mu_lo, rep_mu_hi = mean_v - mean_eps, mean_v + mean_eps
-    rep_sd_range = [max(0.0, sd_v - sd_eps), sd_v + sd_eps]
-    use_int = bool(integer_scale) and min_f.is_integer() and max_f.is_integer()
-    if rep_mu_hi < min_f - 1e-12 or rep_mu_lo > max_f + 1e-12:
-        return _sprite_result(False, "mean_out_of_bounds", mean_v, sd_v, n, min_f, max_f, use_int, [None, None], rep_sd_range)
-    mu_lo, mu_hi = max(min_f, rep_mu_lo), min(max_f, rep_mu_hi)
-    if use_int:
-        a, b = int(min_f), int(max_f)
-        s_lo = max(n * a, math.ceil(n * mu_lo - 1e-12))
-        s_hi = min(n * b, math.floor(n * mu_hi + 1e-12))
-        if s_lo > s_hi:
-            return _sprite_result(False, "grim_infeasible", mean_v, sd_v, n, min_f, max_f, use_int, [None, None], rep_sd_range)
-        sd_min, sd_max = _sprite_int_sd_bounds(n, a, b, s_lo, s_hi)
-    else:
-        sd_min, sd_max = _sprite_cont_sd_bounds(n, min_f, max_f, mu_lo, mu_hi)
-    if rep_sd_range[1] < sd_min - 1e-12:
-        return _sprite_result(False, "sd_below_min", mean_v, sd_v, n, min_f, max_f, use_int, [sd_min, sd_max], rep_sd_range)
-    if rep_sd_range[0] > sd_max + 1e-12:
-        return _sprite_result(False, "sd_above_max", mean_v, sd_v, n, min_f, max_f, use_int, [sd_min, sd_max], rep_sd_range)
-    return _sprite_result(True, "ok", mean_v, sd_v, n, min_f, max_f, use_int, [sd_min, sd_max], rep_sd_range)
-
-
-def _log_choose(n, k):
-    return math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
-
-
 def _fisher_exact_2x2(a, n1, c, n2):
-    m1, n_tot = a + c, n1 + n2
-    x_min, x_max = max(0, m1 - n2), min(n1, m1)
-    if x_max - x_min > 50000:
+    """(two-sided p, smaller one-sided p), or (None, None) beyond the exact state budget."""
+    try:
+        p_two, p_left, p_right = exact.fisher_exact_2x2_exact(a, n1, c, n2)
+    except exact.BudgetExceeded:
         return None, None
-    denom = _log_choose(n_tot, m1)
-    log_obs = _log_choose(n1, a) + _log_choose(n2, m1 - a) - denom
-    p_obs = math.exp(log_obs)
-    p_two = 0.0
-    p_left = 0.0
-    p_right = 0.0
-    for x in range(x_min, x_max + 1):
-        lp = _log_choose(n1, x) + _log_choose(n2, m1 - x) - denom
-        px = math.exp(lp)
-        if lp <= log_obs + 1e-9 or px <= p_obs + 1e-12:
-            p_two += px
-        if x <= a:
-            p_left += px
-        if x >= a:
-            p_right += px
-    return min(1.0, p_two), min(1.0, p_left, p_right)
+    return float(p_two), float(min(p_left, p_right))
+
+
+def _fisher_exact_2x2_directional(a, n1, c, n2):
+    """(left, right) one-sided p: at most, or at least, this many events in the first arm."""
+    try:
+        _, p_left, p_right = exact.fisher_exact_2x2_exact(a, n1, c, n2)
+    except exact.BudgetExceeded:
+        return None, None
+    return float(p_left), float(p_right)
 
 
 def _chi2_2x2(a, b, c, d):
@@ -534,27 +513,21 @@ def _chi2_2x2(a, b, c, d):
     return p_chi2, stat_pvalue("chi2", p_chi2, df1=1), y_chi2, stat_pvalue("chi2", y_chi2, df1=1)
 
 
-def _add_ratio_and_inv(cands, num, den):
-    if den > 0.0:
-        val = num / den
-        cands.append(val)
-        if val > 0.0:
-            cands.append(1.0 / val)
+def _zero_cell_rr(a, n1, c, n2):
+    return ((a + 0.5) / (n1 + 1.0)) / ((c + 0.5) / (n2 + 1.0))
 
 
-def _ratios_2x2(a, b, c, d):
+def _ratios_2x2(a, b, c, d, allow_reciprocal=True):
     has_zero = a == 0 or b == 0 or c == 0 or d == 0
     ah, bh, ch, dh = (a + 0.5, b + 0.5, c + 0.5, d + 0.5) if has_zero else (float(a), float(b), float(c), float(d))
     or_val = (ah * dh) / (bh * ch)
-    or_cands = [or_val, 1.0 / or_val]
-    _add_ratio_and_inv(or_cands, float(a * d), float(b * c))
+    or_cands = [or_val] + ([(a * d) / (b * c)] if b * c else [])
     n1, n2 = a + b, c + d
-    rr_val = ((a + 0.5) / (n1 + 1.0)) / ((c + 0.5) / (n2 + 1.0)) if (a == 0 or c == 0) else (a / n1) / (c / n2)
-    rr_cands = [rr_val, 1.0 / rr_val]
-    if a > 0 and c > 0:
-        _add_ratio_and_inv(rr_cands, a / n1, c / n2)
-    elif a == 0 and c > 0:
-        rr_cands.append(0.0)
+    rr_val = _zero_cell_rr(a, n1, c, n2) if (a == 0 or c == 0) else (a / n1) / (c / n2)
+    rr_cands = [rr_val] + ([0.0] if a == 0 and c > 0 else [])
+    if allow_reciprocal:
+        or_cands += [1.0 / v for v in or_cands if v > 0.0]
+        rr_cands += [1.0 / v for v in rr_cands if v > 0.0]
     return or_val, rr_val, or_cands, rr_cands
 
 
@@ -578,19 +551,34 @@ def _match_2x2_est(rep_est, est_decimals, cands):
 
 def _match_2x2_p_single(p_cand, op, rep_p, tol):
     if op == "=":
-        return abs(p_cand - rep_p) <= tol + 1e-12
+        return abs(p_cand - rep_p) <= tol
     if op == "<":
-        return p_cand < rep_p + 1e-12
+        return p_cand < rep_p
     if op == "<=":
-        return p_cand <= rep_p + 1e-12
+        return p_cand <= rep_p
     if op == ">":
-        return p_cand > rep_p - 1e-12
-    return p_cand >= rep_p - 1e-12
+        return p_cand > rep_p
+    return p_cand >= rep_p
 
 
 def _match_2x2_p(rep_p, op, p_decimals, candidates):
+    """True or False, or None when nothing matches but a candidate test was too large to compute."""
     tol = 0.01 if p_decimals <= 2 else 0.5 * (10.0 ** (-p_decimals))
-    return any(_match_2x2_p_single(c, op, rep_p, tol) for c in candidates if c is not None)
+    if any(_match_2x2_p_single(c, op, rep_p, tol) for c in candidates if c is not None):
+        return True
+    return None if None in candidates else False
+
+
+def _p_candidates_2x2(p_method, tail, one_tailed, fisher, directional, pearson_p, yates_p):
+    """p-values of the admissible tests. Only Fisher has a one-sided form here."""
+    if tail in ("left", "right"):
+        fisher_ps = [directional[tail == "right"]]
+    else:
+        fisher_ps = list(fisher) if one_tailed else [fisher[0]]
+    by_method = {"fisher": fisher_ps, "pearson": [pearson_p], "yates": [yates_p]}
+    if p_method is not None and p_method not in by_method:
+        raise ValueError("p_method")
+    return by_method[p_method] if p_method else [p for ps in by_method.values() for p in ps]
 
 
 def _validate_2x2_counts(events1, total1, events2, total2):
@@ -625,8 +613,14 @@ def check_two_by_two(
     p_op="=",
     p_decimals=3,
     one_tailed=False,
+    allow_reciprocal=True,
+    p_method=None,
+    tail=None,
 ):
-    """Verify 2x2 contingency table crude OR/RR and Fisher/Pearson/Yates p-values."""
+    """Verify 2x2 contingency table crude OR/RR and Fisher/Pearson/Yates p-values.
+
+    p_method limits the p check to one test; tail "left"/"right" is the direction of a one-sided Fisher test.
+    """
     _validate_2x2_counts(events1, total1, events2, total2)
     op = _normalize_2x2_op(p_op)
     e_dec = _validate_nonneg_int_param(est_decimals, "est_decimals")
@@ -634,7 +628,7 @@ def check_two_by_two(
     b, d = total1 - events1, total2 - events2
     fisher_p, fisher_one = _fisher_exact_2x2(events1, total1, events2, total2)
     p_chi2, pearson_p, y_chi2, yates_p = _chi2_2x2(events1, b, events2, d)
-    or_val, rr_val, or_cands, rr_cands = _ratios_2x2(events1, b, events2, d)
+    or_val, rr_val, or_cands, rr_cands = _ratios_2x2(events1, b, events2, d, allow_reciprocal)
     kind_norm, adjusted_exempt = _norm_2x2_kind(reported_kind)
     issues = []
     est_ok = None
@@ -648,11 +642,10 @@ def check_two_by_two(
         rep_p, _ = _to_float_and_decimals(reported_p, p_dec)
         if not 0.0 <= rep_p <= 1.0:
             raise ValueError("reported_p")
-        p_cands = [fisher_p, pearson_p, yates_p]
-        if one_tailed:
-            p_cands.extend([fisher_one, 0.5 * pearson_p, 0.5 * yates_p])
-        p_ok = _match_2x2_p(rep_p, op, p_dec, p_cands)
-        if not p_ok:
+        directional = _fisher_exact_2x2_directional(events1, total1, events2, total2)
+        p_ok = _match_2x2_p(rep_p, op, p_dec, _p_candidates_2x2(
+            p_method, tail, one_tailed, (fisher_p, fisher_one), directional, pearson_p, yates_p))
+        if p_ok is False:
             issues.append("p_mismatch")
     return {
         "consistent": not issues,

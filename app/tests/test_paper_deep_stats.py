@@ -50,7 +50,49 @@ class SpriteTests(unittest.TestCase):
         self.assertEqual(bad_cont["reason"], "sd_above_max")
 
 
+    def test_exact_grimmer_and_bounds(self):
+        parity = sm.check_sprite(1.00, 0.50, 3, 0, 2)
+        self.assertEqual((parity["consistent"], parity["reason"]), (False, "grimmer_infeasible"))
+        # The widest SD needs a sum between the sampled ones; the search itself is over budget.
+        wide = sm.check_sprite(500, 500.10, 2501, 0, 1000, mean_decimals=0, sd_decimals=2)
+        self.assertEqual((wide["consistent"], wide["exactDpSkipped"]), (True, True))
+        self.assertAlmostEqual(wide["sdBounds"][1], 500.09995, delta=1e-5)
+        self.assertFalse(sm.check_sprite(500, 500.12, 2501, 0, 1000, mean_decimals=0, sd_decimals=2)["consistent"])
+        single = sm.check_sprite(1.0, 4.583, 21, 0, 21, mean_decimals=1, sd_decimals=3)
+        self.assertEqual((single["consistent"], single["exactDpSkipped"]), (True, False))
+
+
 class TwoByTwoTests(unittest.TestCase):
+    def test_exact_fisher_and_budget(self):
+        self.assertTrue(sm.check_two_by_two(0, 10001, 1, 10000, reported_p="0.500", p_decimals=3)["consistent"])
+        two, one = sm._fisher_exact_2x2(8, 10, 2, 10)
+        left, right = sm._fisher_exact_2x2_directional(8, 10, 2, 10)
+        self.assertAlmostEqual(two, 1063 / 46189, delta=1e-15)
+        self.assertEqual(one, min(left, right))
+        big = (30000, 60000, 30000, 60000)
+        self.assertEqual(sm._fisher_exact_2x2(*big), (None, None))
+        res = sm.check_two_by_two(*big, reported_p="0.010", p_decimals=3)
+        self.assertEqual((res["consistent"], res["pConsistent"], res["issues"]), (True, None, []))
+        self.assertEqual(sm.check_two_by_two(*big, reported_p="0.010", p_method="pearson")["issues"], ["p_mismatch"])
+
+    def test_named_test_direction_and_reference_arm(self):
+        def p_ok(p, **kw):
+            return sm.check_two_by_two(24, 100, 10, 100, reported_p=p, p_decimals=4, **kw)["pConsistent"]
+        left, right = sm._fisher_exact_2x2_directional(24, 100, 10, 100)
+        pearson = sm.check_two_by_two(24, 100, 10, 100)["pearsonP"]
+        self.assertTrue(p_ok(f"{pearson:.4f}") and p_ok(f"{pearson:.4f}", p_method="pearson"))
+        self.assertFalse(p_ok(f"{pearson:.4f}", p_method="fisher"))
+        self.assertFalse(p_ok(f"{pearson / 2:.4f}", one_tailed=True, p_method="pearson"))
+        self.assertTrue(p_ok(f"{right:.4f}", p_method="fisher", tail="right"))
+        self.assertFalse(p_ok(f"{right:.4f}", p_method="fisher", tail="left"))
+        self.assertTrue(p_ok(f"{left:.4f}", tail="left"))
+        self.assertTrue(p_ok(f"{right:.4f}", one_tailed=True))
+        inverse = dict(reported_kind="OR", reported_est="0.35")
+        self.assertTrue(sm.check_two_by_two(24, 100, 10, 100, **inverse)["consistent"])
+        self.assertFalse(sm.check_two_by_two(24, 100, 10, 100, allow_reciprocal=False, **inverse)["consistent"])
+        with self.assertRaises(ValueError):
+            p_ok("0.01", p_method="barnard")
+
     def test_two_by_two_detects_fabricated_or_and_p(self):
         res = sm.check_two_by_two(
             24, 100, 10, 100,

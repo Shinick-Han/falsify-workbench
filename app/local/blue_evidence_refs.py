@@ -15,6 +15,13 @@ _ID_LIKE = re.compile(r'er[0-9]+\Z')
 _ID_WELL = re.compile(r'er[0-9]{4,}\Z')
 # Exact measurement runs, including internal spaces ("0.003   0.001"). Not a normalizer.
 _NUMERIC = re.compile(r'\d+(?:[.,]\d+)*(?:[ \t]+\d+(?:[.,]\d+)*)+|\d+[.,]\d+')
+# One whole number as printed: [relation] [sign] mantissa [exponent] [unit]. A dash after a digit is a range.
+NUMERIC_TOKEN = re.compile(
+    r'(?:(?P<relation><=|>=|[<≤≥≦≧≈~]|(?<![-=])>)\s*)?'
+    r'(?P<sign>(?<![\w)\]%.])(?:[-−+]|(?<!\d\s)–))?'
+    r'(?P<mantissa>(?<![\w.])(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?|\.\d+)(?!\d|\.\d))'
+    r'(?P<exponent>[eE][-−–+]?\d+|\s?[×xX]\s?10(?:\^\s?[-−–+]?|[-−–+])\d+|\s?[×xX]\s?10[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)?'
+    r'(?P<unit>\s?[%％‰])?')
 SLICE = 120
 _CONTEXT = 40
 _CONTEXTS = (40, 16, 0)
@@ -120,7 +127,26 @@ def _fit(cands, budget):
     return refs[:best], best < len(refs)
 
 
-def _preview_candidates(previews, max_span, add):
+def _whole_tokens(tokens, start, end):
+    """Widen [start, end) to the full numeric tokens that it cuts into."""
+    for a, b in tokens:
+        if a < end and start < b:
+            start, end = min(a, start), max(b, end)
+    return start, end
+
+
+def _numeric_spans(preview, off, tokens):
+    """Preview-relative numeric runs, each with its sign, exponent and unit; runs cut by the preview edge are left out."""
+    stop = off + len(preview)
+    near = [(a, b) for a, b in tokens if a < stop and off < b]
+    for match in _NUMERIC.finditer(preview):
+        start, end = _whole_tokens(near, off + match.start(), off + match.end())
+        if off <= start and end <= stop:
+            yield start - off, end - off
+
+
+def _preview_candidates(previews, source, max_span, add):
+    tokens = {sid: [m.span() for m in NUMERIC_TOKEN.finditer(source[sid])] for sid in {row[0] for row in previews}}
     for sid, off, preview in previews:
         for rel in range(0, len(preview), SLICE):
             piece = preview[rel:rel + SLICE]
@@ -128,12 +154,11 @@ def _preview_candidates(previews, max_span, add):
                 continue
             before, after = _context_in(preview, rel, len(piece), _CONTEXT)
             add(sid, off + rel, piece, before, after)
-        for match in _NUMERIC.finditer(preview):
-            piece = match.group(0)
-            if len(piece) > max_span:
+        for start, end in _numeric_spans(preview, off, tokens[sid]):
+            if end - start > max_span:
                 continue
-            before, after = _context_in(preview, match.start(), len(piece), _CONTEXT)
-            add(sid, off + match.start(), piece, before, after)
+            before, after = _context_in(preview, start, end - start, _CONTEXT)
+            add(sid, off + start, preview[start:end], before, after)
 
 
 def _locate_note(sid, quote, text, previews, spans):
@@ -199,7 +224,7 @@ def build_evidence_refs(segments, index_entries, note_quotes, budget, max_span=3
         cands.append({'order': order[sid], 'segmentId': sid, 'start': start, 'end': end, 'text': text,
                       'before': before, 'after': after})
 
-    _preview_candidates(previews, max_span, add)
+    _preview_candidates(previews, source, max_span, add)
     _note_candidates(note_quotes, source, previews, spans, max_note, add)
     deduped, seen = [], set()
     for c in cands:
