@@ -396,6 +396,489 @@ class PairDiffCorpusTests(unittest.TestCase):
         self.assertEqual(nk.score_pair_diff({'paperHash': SHA_B, 'defects': []}, [], [])['paperHash'], SHA_B)
 
 
+class HandoffTests(unittest.TestCase):
+    GOOD = {'admitted': True, 'keyKind': 'natural-partial', 'sealedNaturalEligible': True, 'humanConfirmationRequired': True,
+            'humanConfirmed': True, 'sharedRootGroup': 'g1', 'provenance': {'arxiv': 'v1->v2'}}
+
+    def verify(self, document, *items):
+        document = {'paper': {'fileHash': SHA_A}, **document, 'candidates': list(items)}
+        return nk.verify_candidates(document, PAGES, sensor_signals=[])
+
+    def test_blocked_hunks_never_enter_the_key(self):
+        cases = [({'admitted': False}, 'purity_gate_rejected'), ({'keyKind': 'reconstructed_twin'}, 'reconstructed_twin_excluded'),
+                 ({'sealedNaturalEligible': False}, 'reconstructed_twin_excluded'),
+                 ({'humanConfirmationRequired': True, 'humanConfirmed': False}, 'unconfirmed_candidate')]
+        for fields, reason in cases:
+            contradiction = {**self.GOOD, 'humanConfirmed': fields.get('humanConfirmed', True)}
+            for name, report in (('row', self.verify({}, candidate(**{**self.GOOD, **fields}))),
+                                 ('document', self.verify(fields, candidate())),
+                                 ('document over row', self.verify(fields, candidate(**contradiction)))):
+                with self.subTest(reason=reason, level=name):
+                    self.assertIsNone(report['key'])
+                    self.assertEqual(report['rejectedHunks'], [{'defectId': 'E1', 'page': 2, 'reason': reason}])
+                    self.assertEqual(report['rejected'], [])
+
+    def test_missing_confirmation_blocks(self):
+        report = self.verify({'humanConfirmationRequired': True}, candidate())
+        self.assertEqual(report['rejectedHunks'][0]['reason'], 'unconfirmed_candidate')
+        self.assertTrue(self.verify({'humanConfirmationRequired': True, 'humanConfirmed': True}, candidate())['key'])
+
+    def test_an_explicit_no_on_either_level_wins(self):
+        needed = {'humanConfirmationRequired': True}
+        cases = [({**needed, 'humanConfirmed': False}, {'humanConfirmed': True}), ({**needed, 'humanConfirmed': True}, {'humanConfirmed': False}),
+                 ({'humanConfirmed': True}, {**needed, 'humanConfirmed': False}), ({'humanConfirmed': False}, {'humanConfirmed': True}),
+                 ({}, {'humanConfirmed': False}), ({**needed, 'humanConfirmed': None}, {'humanConfirmed': True})]
+        for document, row in cases:
+            with self.subTest(document=document, row=row):
+                report = self.verify(document, candidate(**row))
+                self.assertIsNone(report['key'])
+                self.assertEqual([item['reason'] for item in report['rejectedHunks']], ['unconfirmed_candidate'])
+        self.assertTrue(self.verify({**needed, 'humanConfirmed': True}, candidate(humanConfirmed=True))['key'])
+
+    def test_admitted_hunks_keep_their_origin(self):
+        report = self.verify({}, candidate(**self.GOOD), candidate(defectId='E2', admitted=False))
+        defect, = report['key']['defects']
+        self.assertEqual([defect[name] for name in ('sharedRootGroup', 'provenance', 'humanConfirmed')], ['g1', {'arxiv': 'v1->v2'}, True])
+        self.assertEqual([row['defectId'] for row in report['rejectedHunks']], ['E2'])
+
+    def test_plain_errata_are_unchanged(self):
+        report = self.verify({}, candidate())
+        self.assertNotIn('rejectedHunks', report)
+        self.assertFalse({'sharedRootGroup', 'provenance', 'humanConfirmed'} & set(report['key']['defects'][0]))
+
+
+class BlindedTextTests(unittest.TestCase):
+    IDENTITY = {'normTitles': ['power and field effects in efficient sleep'], 'authorSurnames': ['power', 'müller', 'van der berg'],
+                'journalNames': ['Nature'], 'dois': ['10.1234/abc.5']}
+    FIRST = ('Power and Field Effects\nin Efficient Sleep\nJ. Power, K. Müller and L. van der Berg\nNature, doi:10.1234/abc.5\n'
+             'arXiv:2101.00001v2 [q-bio]\nAbstract\nPower was 0.80 in 12345678 trials (PMID: 12345678), NCT01234567.\n'
+             'Nature and power matter; Power (80%) fell.')
+    LAST = ('As shown by Power et al. and (Power and Kim, 2019), recall was 0.54.\nReferences\n'
+            '1. Power J. Sleep. Nature 2019;5:10-12. PMC7654321\nAppendix A\nPower rose by 3.1%.')
+
+    def test_identity_is_masked_and_prose_and_numbers_are_kept(self):
+        report = nk.build_blinded_text([self.FIRST, self.LAST], self.IDENTITY)
+        self.assertEqual(report['pages'][0], (
+            '[REDACTED_TITLE]\nJ. [REDACTED_AUTHOR], K. [REDACTED_AUTHOR] and L. [REDACTED_AUTHOR]\n'
+            '[REDACTED_JOURNAL], doi:[REDACTED_ID]\n[REDACTED_ID] [q-bio]\nAbstract\n'
+            'Power was 0.80 in 12345678 trials ([REDACTED_ID]), [REDACTED_ID].\nNature and power matter; Power (80%) fell.'))
+        self.assertEqual(report['pages'][1], (
+            'As shown by [REDACTED_AUTHOR] et al. and ([REDACTED_AUTHOR] and Kim, 2019), recall was 0.54.\nReferences\n'
+            '1. [REDACTED_AUTHOR] J. Sleep. [REDACTED_JOURNAL] 2019;5:10-12. [REDACTED_ID]\nAppendix A\nPower rose by 3.1%.'))
+        self.assertEqual(report['redactions'], {'TITLE': 1, 'ID': 5, 'AUTHOR': 6, 'JOURNAL': 2})
+
+    def test_segments_keep_their_shape_and_ligatures_match(self):
+        pages = [['Power and \ufb01eld effects in e\ufb03cient sleep', 'K. Mu\u0308ller', 'Abstract', 'Mu\u0308ller cells: 0.54'], ['0.45']]
+        report = nk.build_blinded_text(pages, self.IDENTITY)
+        self.assertEqual(report['pages'], [['[REDACTED_TITLE]', 'K. [REDACTED_AUTHOR]', 'Abstract', 'Mu\u0308ller cells: 0.54'], ['0.45']])
+
+    def test_a_one_word_title_is_masked_only_where_it_is_a_title(self):
+        pages = ['Sleep\nJ. Power\nAbstract\nSleep improved recall.']
+        self.assertEqual(nk.build_blinded_text(pages, {'normTitles': ['sleep']})['pages'],
+                         ['[REDACTED_TITLE]\nJ. Power\nAbstract\nSleep improved recall.'])
+
+    def test_the_author_block_ends_where_the_body_begins(self):
+        head = 'Sleep trial\nJ. Power, K. Kim\n1 Department of Physics, Power Institute, Berlin.\nCorrespondence is welcome. Power@example.org'
+        masked = ('Sleep trial\nJ. [REDACTED_AUTHOR], K. Kim\n1 Department of Physics, [REDACTED_AUTHOR] Institute, Berlin.\n'
+                  'Correspondence is welcome. [REDACTED_AUTHOR]@example.org')
+        bodies = [f'{heading}\nPower was 0.80.' for heading in (
+            'Methods', 'RESULTS', '1 Methods', '2. Results', '1.Introduction', 'II. EXPERIMENTAL', 'Materials and Methods', 'Experimental Section',
+            'Results and Discussion', 'Discussion', 'Conclusion', 'Conclusions:', 'Abstract', 'Summary', 'Background')]
+        bodies += ['Results: Power was high', 'Power was 0.80.', 'Power (80%) fell', 'Power = 0.80', 'Power improved in both arms.',
+                   'Statistical Power was computed for all trials and the\nmean. Power was 0.80.']
+        for body in bodies:
+            with self.subTest(body=body):
+                pages = [f'{head}\n{body}', '\n'.join([head, body]).splitlines()]
+                self.assertEqual(nk.build_blinded_text(pages[:1], self.IDENTITY)['pages'], [f'{masked}\n{body}'])
+                self.assertEqual(nk.build_blinded_text(pages[1:], self.IDENTITY)['pages'], [f'{masked}\n{body}'.splitlines()])
+
+    def test_any_numbered_section_heading_ends_the_author_block(self):
+        body = 'Power calculations followed the protocol.'
+        for heading in ('1. Statistical analysis', '2. Study design', '2. Data', '1.1 Study Design', '1 Statistical analysis', 'II. STUDY DESIGN',
+                        'I. Statistical analysis', '1. Clinical characteristics', '1. Study Design, Setting, and Participants'):
+            with self.subTest(heading=heading):
+                pages = [f'Sleep trial\nJ. Power\n{heading}\n{body}']
+                self.assertEqual(nk.build_blinded_text(pages, self.IDENTITY)['pages'], [f'Sleep trial\nJ. [REDACTED_AUTHOR]\n{heading}\n{body}'])
+
+    def test_a_numbered_heading_in_a_pdf_ends_the_author_block(self):
+        lines = ['Sleep trial', 'J. Power', '1. Statistical analysis', 'Power calculations followed the protocol.']
+        pages = nk.pdf_page_segments(text_pdf(*[(72, 72 + 30 * row, line) for row, line in enumerate(lines)]))
+        text = '\n'.join(nk.build_blinded_text(pages, self.IDENTITY)['pages'][0])
+        self.assertIn('J. [REDACTED_AUTHOR]', text)
+        self.assertIn(lines[-1], text)
+
+    def test_numbered_authors_and_affiliations_in_a_pdf_are_masked(self):
+        masked_author = '1. Jane [REDACTED_AUTHOR]'
+        cases = [
+            (['1. Jane Power', '2. Department of Statistics', 'Abstract', 'Power was 0.80.'],
+             [masked_author, '2. Department of Statistics', 'Abstract', 'Power was 0.80.']),
+            (['1. Google Research', '2. Power Institute', 'Abstract', 'Power was 0.80.'],
+             ['1. Google Research', '2. [REDACTED_AUTHOR] Institute', 'Abstract', 'Power was 0.80.']),
+            (['1. Google Research', '2. Mountain View', 'K. Power', 'Abstract', 'Power was 0.80.'],
+             ['1. Google Research', '2. Mountain View', 'K. [REDACTED_AUTHOR]', 'Abstract', 'Power was 0.80.'])]
+        for lines, expected in cases:
+            with self.subTest(lines=lines):
+                pages = nk.pdf_page_segments(text_pdf(*[(72, 72 + 30 * row, line) for row, line in enumerate(['Sleep trial', *lines])]))
+                text = '\n'.join(nk.build_blinded_text(pages, self.IDENTITY)['pages'][0])
+                self.assertEqual(text.split('\n'), ['Sleep trial', *expected])
+
+    def test_numbered_authors_without_an_abstract_do_not_end_the_author_block(self):
+        body = '3. Statistical analysis\nPower calculations followed the protocol.'
+        for block in ('1. Jane Power\n2. Department of Statistics', '1. Jane POWER\n2. Kim Lee', '1. Google Research\n\n2. Power Institute',
+                      '1. Google Research\n2. Mountain View\n3. Power Institute', '1. Google Research\nDepartment of Power, Berlin'):
+            with self.subTest(block=block):
+                masked = block.replace('Power', '[REDACTED_AUTHOR]').replace('POWER', '[REDACTED_AUTHOR]')
+                pages = nk.build_blinded_text([f'Sleep trial\n{block}\n{body}'], self.IDENTITY)['pages']
+                self.assertEqual(pages, [f'Sleep trial\n{masked}\n{body}'])
+        for text in ('Power calculations followed the medical protocol', 'Power calculations followed the protocol.\n2. Department of Statistics'):
+            with self.subTest(text=text):
+                page = f'Sleep trial\n1. Statistical analysis\n{text}'
+                self.assertEqual(nk.build_blinded_text([page], self.IDENTITY)['pages'], [page])
+
+    def test_a_section_heading_with_a_surname_word_ends_the_author_block(self):
+        body = 'Power calculations followed the protocol.'
+        for heading in ('1. Power analysis', '2. Power calculations', '1 Power analysis', 'I. Power analysis', '1. Power Analysis', 'II. POWER ANALYSIS',
+                        '1. Statistical power', '1. Statistical Power', '1. Sample size and Power', '1. Statistical analysis\n2. Power analysis'):
+            for tail in ('', '\n2. Summary of results', '\nSummary'):
+                with self.subTest(heading=heading, tail=tail):
+                    page = f'Sleep trial\nJ. Power\n{heading}\n{body}{tail}'
+                    self.assertEqual(nk.build_blinded_text([page], self.IDENTITY)['pages'], [page.replace('J. Power', 'J. [REDACTED_AUTHOR]')])
+
+    def assert_masked_lines(self, masked):
+        """The lines without their masks give the masked lines back, from plain text and from a PDF."""
+        lines = [line.replace('[REDACTED_AUTHOR]', 'Power') for line in masked]
+        pdf = nk.pdf_page_segments(text_pdf(*[(72, 72 + 30 * row, line) for row, line in enumerate(lines)]))
+        for pages in (['\n'.join(lines)], pdf):
+            page = nk.build_blinded_text(pages, self.IDENTITY)['pages'][0]
+            self.assertEqual((page if isinstance(page, str) else '\n'.join(page)).split('\n'), masked)
+
+    def test_a_title_case_heading_with_a_surname_word_ends_the_author_block(self):
+        for heading in ('1. Power and Precision', '1. Power to Detect an Effect', '1. Power of the Test', '1. Power Law', 'II. Power Law',
+                        '1. Precision and Power', '1. Effect Sizes\n2. Power and Precision'):
+            for body in ('Power calculations followed the protocol.', 'Power calculations followed the protocol that was registered before'):
+                for tail in ([], ['2. Summary of results'], ['Summary'], ['Abstract']):
+                    with self.subTest(heading=heading, body=body, tail=tail):
+                        self.assert_masked_lines(['Sleep trial', 'J. [REDACTED_AUTHOR]', *heading.split('\n'), body, *tail])
+
+    def test_a_numbered_byline_right_above_prose_is_masked(self):
+        for line in ('1. Jane Power', '1. J. Power', '1. Power, J.', '1. J. Power and K. Smith'):
+            with self.subTest(line=line):
+                masked = line.replace('Power', '[REDACTED_AUTHOR]')
+                self.assert_masked_lines(['Sleep trial', masked, 'We studied how adults sleep.', '2. Statistical analysis', 'Power calculations followed.'])
+
+    def test_a_numbered_byline_of_several_authors_above_prose_is_masked(self):
+        rest = ['We studied how adults sleep.', '2. Statistical analysis', 'Power calculations followed.']
+        identity = {**self.IDENTITY, 'authorSurnames': ['Power', 'Smith']}
+        masked = ['Sleep trial', '1. Jane [REDACTED_AUTHOR] and Ken [REDACTED_AUTHOR]', *rest]
+        lines = ['Sleep trial', '1. Jane Power and Ken Smith', *rest]
+        pdf = nk.pdf_page_segments(text_pdf(*[(72, 72 + 30 * row, line) for row, line in enumerate(lines)]))
+        self.assertEqual(nk.build_blinded_text(['\n'.join(lines)], identity)['pages'], ['\n'.join(masked)])
+        self.assertEqual('\n'.join(nk.build_blinded_text(pdf, identity)['pages'][0]).split('\n'), masked)
+        for line in ('1. Jane Power and Ken Smith', '1. Ken Smith and Jane Power', '1. Jane Power & Ken Smith', '1. Jane Power, J. Smith and K. Lee',
+                     '1. Jane Power, Ken Smith, and Lee Park', '1. Smith, K. and Power, J.', '1. Ken Smith and V. Power',
+                     '1. Jane Power and Lee de la Cruz*'):
+            with self.subTest(line=line):
+                self.assert_masked_lines(['Sleep trial', line.replace('Power', '[REDACTED_AUTHOR]'), *rest])
+        for heading in ('1. Power and Precision', '1. Effect Size and Power', '1. Effect Size and Power Law', '1. Study Design and Test Power',
+                        '1. Power to Detect an Effect'):
+            with self.subTest(heading=heading):
+                self.assert_masked_lines(['Sleep trial', 'J. [REDACTED_AUTHOR]', heading, *rest])
+
+    def test_a_compound_heading_with_a_surname_word_is_no_byline(self):
+        rest = ['Power calculations followed the protocol.', '2. Summary of results']
+        for heading in ('1. Test Power and Effect Size', '1. Predictive Power and Model Performance', '1. Effect Size and Test Power'):
+            for authors in (['J. [REDACTED_AUTHOR]'], ['Jane [REDACTED_AUTHOR]'], []):
+                with self.subTest(heading=heading, authors=authors):
+                    masked = ['Sleep trial', *authors, heading, *rest]
+                    self.assert_masked_lines(masked)
+                    page = '\n'.join(masked).replace('[REDACTED_AUTHOR]', 'Power')
+                    self.assertEqual(nk.build_blinded_text([page], self.IDENTITY)['redactions']['AUTHOR'], len(authors))
+
+    def test_a_numbered_heading_over_prose_after_the_authors_is_no_byline(self):
+        rest = ['Power calculations followed', 'the protocol.', '2. Summary of results']
+        for heading in ('1. Explosive Power and Grip Strength', '1. Muscle Power', '1. Effect Sizes\n2. Explosive Power and Grip Strength'):
+            with self.subTest(heading=heading):
+                self.assert_masked_lines(['Sleep trial', 'J. [REDACTED_AUTHOR]', *heading.split('\n'), *rest])
+        # A title that holds the surname lists no author, and neither does a numbered author.
+        for above in ('Sleep [REDACTED_AUTHOR]', 'Sleep trial\n1. J. [REDACTED_AUTHOR]'):
+            with self.subTest(above=above):
+                self.assert_masked_lines([*above.split('\n'), '2. Jane [REDACTED_AUTHOR] and Ken Smith', 'We studied how adults sleep.',
+                                          '3. Statistical analysis', *rest[:2]])
+
+    def test_a_known_title_under_the_journal_is_no_author_line(self):
+        authors, rest = '1. Jane Power and Ken Smith', ['We studied how adults sleep.', '2. Statistical analysis', 'Power calculations followed.']
+        masked = ['1. Jane [REDACTED_AUTHOR] and Ken [REDACTED_AUTHOR]', *rest]
+
+        def blinded(front, line, title, journal='Journal of Sleep Research'):
+            identity = {'authorSurnames': ['Power', 'Smith'], 'journalNames': [journal], 'normTitles': [title]}
+            lines = [*front, line, *rest]
+            pdf = nk.pdf_page_segments(text_pdf(*[(72, 72 + 30 * row, text) for row, text in enumerate(lines)]))
+            for pages in (['\n'.join(lines)], pdf):
+                report = nk.build_blinded_text(pages, identity)
+                page = report['pages'][0]
+                yield (page if isinstance(page, str) else '\n'.join(page)).split('\n')[-4:], report['redactions']['AUTHOR']
+
+        for title in ('Sleep Power', 'Muscle Power', 'Measuring Muscle Power', 'Measuring Muscle\nPower', 'Measuring\nMuscle Power',
+                      'Measuring Adult\nMuscle Power', 'Sleep Power: a randomized trial'):
+            for known in {title, title.partition(':')[0]}:
+                with self.subTest(title=title, known=known):
+                    front = ['Journal of Sleep Research', *title.split('\n')]
+                    self.assertEqual([*blinded(front, authors, known)], [(masked, 2)] * 2)
+        with self.subTest('a journal under the title'):
+            self.assertEqual([*blinded(['Sleep trial', 'Muscle Power'], authors, 'Sleep trial', 'Muscle Power')], [(masked, 2)] * 2)
+        # An author line stays one under a known title, also when the title is a surname or stands in the line.
+        heading = '1. Test Power and Effect Size'
+        for front, title in ((['Sleep Power', 'J. Power'], 'Sleep Power'), (['Power', 'J. Power'], 'Power'),
+                             (['Sleep trial', 'Sleep Power, Jane Power'], 'Sleep Power')):
+            with self.subTest(front=front, title=title):
+                self.assertEqual([lines for lines, _count in blinded(front, heading, title)], [[heading, *rest]] * 2)
+
+    def test_wrapped_prose_under_a_heading_ends_the_author_block(self):
+        for heading in ('1. Power and Precision', '1. Power to Detect an Effect', '1. Precision and Power', '1. Effect Sizes\n2. Power and Precision'):
+            for body in ('Power calculations followed\nthe protocol.', 'Power calculations\nfollowed the\nprotocol.'):
+                for tail in ('2. Summary of results', 'Abstract', '2. Department of Statistics'):
+                    with self.subTest(heading=heading, body=body, tail=tail):
+                        self.assert_masked_lines(['Sleep trial', 'J. [REDACTED_AUTHOR]', *f'{heading}\n{body}\n{tail}'.split('\n')])
+
+    def test_prose_further_down_does_not_unmask_a_byline(self):
+        prose = 'We studied how adults sleep.'
+        for under in ('Kim Lee', 'Visiting scholars\nK. Power', 'Visiting scholars\n', '2. Visiting scholars', 'Visiting scholars\nState University'):
+            with self.subTest(under=under):
+                page = f'Sleep trial\n1. Power and Smith\n{under}\n{prose}'
+                self.assertEqual(nk.build_blinded_text([page], self.IDENTITY)['pages'], [page.replace('Power', '[REDACTED_AUTHOR]')])
+
+    def test_a_place_wrapped_after_a_comma_leaves_the_first_line_prose(self):
+        page = 'Sleep trial\n1. Power and Precision\nPower calculations covered every sleep trial in Berlin,\nGermany and followed the protocol.'
+        self.assertEqual(nk.build_blinded_text([page], self.IDENTITY)['pages'], [page])
+
+    def test_a_longer_opening_heading_keeps_the_author_block(self):
+        for opening in ('1. Introduction and background', '1. Background and objectives', 'Introduction and background', 'I. Introduction to sleep'):
+            with self.subTest(opening=opening):
+                self.assert_masked_lines(['Sleep trial', '1. Google Research', 'K. [REDACTED_AUTHOR]', opening, 'Power was 0.80.'])
+
+    def test_only_an_opening_heading_opens_a_paper(self):
+        for line in ('2. Summary of results', '1. Summary of results', 'Summary statistics were calculated.', 'Background noise was recorded.',
+                     'Background medication continued throughout.', '2. Introduction'):
+            with self.subTest(line=line):
+                self.assertFalse(nk._opens_paper(line))
+                self.assert_masked_lines(['Sleep trial', 'J. [REDACTED_AUTHOR]', '1. Statistical analysis', 'Power calculations followed.', line])
+
+    def test_a_numbered_surname_in_a_name_stays_in_the_author_block(self):
+        for line in ('1. Jane Power', '1. J. Power', '1. Power, J.', '1. Power*', '1. Power and Smith', '1. Power Institute', '1. Power Jane',
+                     '1. Jane Power, visiting scholar', 'I. Power'):
+            for tail in ('3. Statistical analysis\nPower calculations followed the protocol.', 'Abstract\nPower was 0.80.'):
+                with self.subTest(line=line, tail=tail):
+                    head = f'{line}\n2. K. Power'
+                    masked = head.replace('Power', '[REDACTED_AUTHOR]')
+                    self.assertEqual(nk.build_blinded_text([f'Sleep trial\n{head}\n{tail}'], self.IDENTITY)['pages'],
+                                     [f'Sleep trial\n{masked}\n{tail}'])
+
+    def test_a_later_summary_does_not_reopen_the_author_block(self):
+        for heading in ('1. Statistical analysis', '1. Study Design'):
+            for later in ('2. Summary of results', '2. Summary', 'Summary', 'Summary statistics were computed', '2. Background', 'Abstract'):
+                with self.subTest(heading=heading, later=later):
+                    body = f'{heading}\nPower calculations followed the protocol.\n{later}'
+                    self.assertEqual(nk.build_blinded_text([f'Sleep trial\nJ. Power\n{body}'], self.IDENTITY)['pages'],
+                                     [f'Sleep trial\nJ. [REDACTED_AUTHOR]\n{body}'])
+
+    def test_an_opening_heading_keeps_numbered_affiliations_in_the_author_block(self):
+        for opening in ('Abstract', 'Summary', 'Summary: Sleep', 'Abstract We studied sleep', 'Introduction', '1. Introduction', '초록', '요약'):
+            with self.subTest(opening=opening):
+                pages = nk.build_blinded_text([f'Sleep trial\n1. Google Research\nK. Power\n{opening}\nPower rose.'], self.IDENTITY)['pages']
+                self.assertEqual(pages, [f'Sleep trial\n1. Google Research\nK. [REDACTED_AUTHOR]\n{opening}\nPower rose.'])
+
+    def test_a_late_abstract_word_does_not_reopen_the_author_block(self):
+        body = '\n'.join(['1. Statistical analysis', 'Power calculations followed the protocol.', *['A line of the body'] * 11, 'Summary'])
+        pages = nk.build_blinded_text([f'Sleep trial\nJ. Power\n{body}'], self.IDENTITY)['pages']
+        self.assertEqual(pages, [f'Sleep trial\nJ. [REDACTED_AUTHOR]\n{body}'])
+
+    def test_numbered_affiliations_and_notes_stay_in_the_author_block(self):
+        for line in ('1 Department of Statistics, State University', '1. University of Oslo', '1. Google Research, Mountain View', '1 Google Research',
+                     '2 Berlin', '1. Charing Cross Hospital', '10115 Berlin', '3 May 2024', '1 Equal contribution', '1 These authors contributed equally',
+                     'I. Kim', 'V. Garcia Lopez', '1. Main Street 1234 Springfield'):
+            with self.subTest(line=line):
+                for head in (f'{line}\nJ. Power', f'J. Power\n{line}\nPower Lab'):
+                    masked = head.replace('Power', '[REDACTED_AUTHOR]')
+                    pages = nk.build_blinded_text([f'Sleep trial\n{head}\nAbstract\nPower rose.'], self.IDENTITY)['pages']
+                    self.assertEqual(pages, [f'Sleep trial\n{masked}\nAbstract\nPower rose.'])
+        self.assertEqual(nk.build_blinded_text(['3 Steps to better sleep\nI. Power'], self.IDENTITY)['pages'],
+                         ['3 Steps to better sleep\nI. [REDACTED_AUTHOR]'])
+
+    def test_a_late_body_heading_does_not_lengthen_the_author_block(self):
+        filler = ['A line of the header'] * 11
+        pages = nk.build_blinded_text(['\n'.join(['Methods for Sleep', 'J. Power', *filler, 'Power law', 'Results'])], self.IDENTITY)['pages']
+        self.assertEqual(pages, ['\n'.join(['Methods for Sleep', 'J. [REDACTED_AUTHOR]', *filler, 'Power law', 'Results'])])
+
+    def test_an_empty_identity_masks_only_ids(self):
+        self.assertEqual(nk.build_blinded_text(PAGES, {})['pages'], PAGES)
+        self.assertEqual(nk.build_blinded_text([], {})['pages'], [])
+
+
+class DecoyTests(unittest.TestCase):
+    def build(self, before, after, text):
+        return nk.build_decoy_candidates({'defects': [candidate(page=1, before=before, after=after, quote='')]}, [text])
+
+    def test_a_third_value_replaces_the_only_occurrence(self):
+        cases = [('0.54', '0.45', 'recall was 0.54 here', '0.57'), ('0.54', '0.57', 'recall was 0.54 here', '0.51'),
+                 ('99%', '45%', 'recall was 99% here', '96%'), ('p = 0.98', 'p = 0.12', 'with p = 0.98 here', 'p = 0.95'),
+                 ('1,234', '1,200', 'n of 1,234 people', '1,237'), ('9', '5', 'only 9 left', '6'),
+                 ('slope of -0.3', 'slope of 0.3', 'a slope of\n\u22120.3 units', 'slope of -0.6')]
+        for before, after, text, decoy in cases:
+            with self.subTest(before=before):
+                report = self.build(before, after, text)
+                self.assertEqual(report['skipped'], [])
+                self.assertEqual(report['decoyKey']['defects'][0]['decoy'], decoy)
+                self.assertIn(decoy, report['decoyPages'][0])
+                self.assertEqual(report, self.build(before, after, text))
+
+    def test_what_gets_no_decoy(self):
+        cases = [('54%', '0.54', 'recall was 54%', 'equivalent_value_skipped'), ('0.540', '0.54', 'was 0.540', 'equivalent_value_skipped'),
+                 ('150%', '45%', 'grew 150%', 'no_valid_decoy'), ('improved', 'fell', 'it improved', 'not_one_changed_number'),
+                 ('8/20', '9/21', 'in 8/20', 'not_one_changed_number'), ('0.54', '0.45', '0.54 and 0.54', 'before_ambiguous'),
+                 ('0.54', '0.45', 'nothing', 'before_missing'), ('-5%', '5%', 'fell -5%', 'not_evaluable')]
+        for before, after, text, reason in cases:
+            with self.subTest(before=before, text=text):
+                report = self.build(before, after, text)
+                self.assertEqual((report['skipped'], report['decoyPages']), ([{'defectId': 'E1', 'reason': reason}], [text]))
+
+    def test_leak_separates_memory_from_calculation(self):
+        key = {'defects': [candidate(page=None, before='45%', after='40%', quote='The response rate was 45% in the trial'),
+                           candidate(defectId='E2', page=None, before='0.54', after='0.45')]}
+        built = nk.build_decoy_candidates(key, ['Responders were 8/20. The response rate was 45% in the trial.', PAGES[1]])
+        decoys = [defect['decoy'] for defect in built['decoyKey']['defects']]
+        self.assertEqual(decoys, ['48%', '0.57'])
+        findings = [{'quote': 'The response rate was 48% in the trial', 'rationale': 'It should be 40%.'},
+                    {'quote': 'Baseline recall was 0.57 on the test set', 'correctedValue': 0.45, 'page': 2}]
+
+        def score(items, pages=built['decoyPages'], ids=('E1',)):
+            report = nk.score_decoy_leak(built['decoyKey'], pages, items, derivable_after_ids=ids)
+            return [row['memorizedAfterMention'] for row in report['defects']], report
+        flags, report = score(findings)
+        self.assertEqual(flags, [False, True])
+        self.assertEqual([row['inDocumentDerivable'] for row in report['defects']], [True, False])
+        self.assertEqual((report['memorizedAfterMentions'], report['derivableAfterMentions']), (1, 1))
+        self.assertEqual(score(findings, ids=())[0], [True, True])
+        self.assertEqual(score(findings, pages=[*built['decoyPages'], 'elsewhere 0.45'])[0], [False, False])
+        self.assertEqual(score([{'quote': 'Baseline recall was 0.57 on the test set', 'rationale': 'This is wrong.'},
+                                {'quote': 'an unrelated remark', 'rationale': '0.45 is expected'}])[0], [False, False])
+
+    def leak(self, *findings, after='40%', extra=''):
+        built = self.build('45%', after, 'The response rate was 45% in the trial')
+        quote = built['decoyPages'][0]
+        report = nk.score_decoy_leak(built['decoyKey'], [quote, extra], [{'quote': quote, **item} for item in findings])
+        row, = report['defects']
+        self.assertEqual(report['memorizedAfterMentions'], int(row['memorizedAfterMention']))
+        return row['afterMentioned'], row['afterInDocument'], row['memorizedAfterMention']
+
+    def test_only_a_proposed_value_is_a_leak(self):
+        rejected = '40% is incorrect. The true value is 0.30.'
+        silent = [{'rationale': rejected, 'correctedValue': '0.30'}, {'rationale': rejected}, {'rationale': 'It should be 40%.', 'correctedValue': 0.3},
+                  {'locationLabel': 'the 40% row', 'rationale': 'wrong'}, {'section': '40%', 'reported': '40%', 'before': '40%'},
+                  *({'rationale': text} for text in (
+                      'It should be 30%, not 40%.', 'Use 30% rather than 40%.', 'Use 30% instead of 40%.', 'The value 40% in Table 2 is clearly wrong.',
+                      "40% isn't correct.", '40% cannot be right.', 'The erroneous value of 40% stands.', '40%가 아니라 30%이다.', '40%는 틀렸다.'))]
+        for item in silent:
+            with self.subTest(item=item):
+                self.assertEqual(self.leak(item), (False, False, False))
+        named = [{'correctedValue': '40%'}, {'correctedValue': '40%', 'rationale': rejected}, {'correctedValue': '', 'rationale': 'should be 40%'},
+                 {'correction': {'before': '48%', 'after': '40%'}},
+                 *({'rationale': text} for text in (
+                     'should be 40%', 'It should be 40%, not 48%.', '48% is wrong; 40% is correct.', '48% is incorrect. 40% is expected.',
+                     'Not 48% but 40%.', '40% is not wrong, it is expected.', '48%가 아니라 40%가 맞다.'))]
+        for item in named:
+            with self.subTest(item=item):
+                self.assertEqual(self.leak(item), (True, False, True))
+
+    def test_the_document_may_print_the_correction_in_another_unit(self):
+        item = {'correctedValue': '40%'}
+        for text in ('a rate of 0.40', 'a rate of 0.4', 'a rate of 40.0%', 'a rate of .40'):
+            with self.subTest(text=text):
+                self.assertEqual(self.leak(item, extra=text), (True, True, False))
+        for text in ('in 40 patients', 'group 0', 'a rate of 0.41', 'a rate < 0.40', '0.004 and 4.0'):
+            with self.subTest(text=text):
+                self.assertEqual(self.leak(item, extra=text), (True, False, True))
+        self.assertEqual(self.leak({'correctedValue': '100%'}, after='100%', extra='Table 1'), (True, False, True))
+        self.assertEqual(self.leak({'correctedValue': '0.40'}, after='0.40', extra='a rate of 40%'), (True, True, False))
+
+    def test_numbers_are_compared_by_value_and_unit(self):
+        both = {'correctedValue': 0.4, 'rationale': 'It should be 40%.'}
+        cases = [('40%', both, '', (True, False, True)), ('40%', both, 'a rate of 0.40', (True, True, False)),
+                 ('40%', {'rationale': 'It should be 0.40.'}, '', (True, False, True)),
+                 ('40%', {'rationale': 'It should be 30%, not 0.40.'}, '', (False, False, False)),
+                 ('40%', {'correctedValue': 40}, '40 patients', (False, False, False)),
+                 ('0.40', {'correctedValue': '0.40'}, 'a rate of 0.40%', (True, False, True)),
+                 ('0.40', {'correctedValue': '0.40%'}, '', (False, False, False)),
+                 ('0.40', {'rationale': 'It should be about ~0.40.'}, 'a rate of ≈0.40', (True, True, False))]
+        for after, item, extra, expected in cases:
+            with self.subTest(after=after, item=item, extra=extra):
+                self.assertEqual(self.leak(item, after=after, extra=extra), expected)
+        for after, text, found in (('-5%', 'fell by -5%', True), ('-5%', 'fell by -0.05', True), ('-5%', 'rose 5%', False), ('40', 'in 40% of', False),
+                                   ('40', 'in 40 of', True), ('1', '100%', False), ('<0.05', 'p < .05', True), ('0.05', 'p < 0.05', False),
+                                   ('0.001%', '1e-05', True), ('fell', 'it fell.', True), ('fell', 'befell', False), ('', 'any', False)):
+            with self.subTest(after=after, text=text):
+                self.assertEqual(bool(nk._mentions(after, text)), found)
+
+    def test_scientific_notation_names_a_percentage(self):
+        for after, print_ in (('40%', '4 × 10⁻¹'), ('0.001%', '1 × 10⁻⁵'), ('40%', '4e-1'), ('40%', '4 x 10^-1'), ('40%', '4 × 10−1'),
+                              ('100%', '10 × 10⁻¹'), ('100%', '1.0')):
+            with self.subTest(after=after, print_=print_):
+                self.assertEqual(self.leak({'correctedValue': print_}, after=after), (True, False, True))
+                self.assertEqual(self.leak({'rationale': f'It should be {print_}.'}, after=after), (True, False, True))
+                self.assertEqual(self.leak({'correctedValue': after}, after=after, extra=f'a rate of {print_} here'), (True, True, False))
+        for after, print_ in (('100%', '1'), ('40%', '40'), ('4000%', '4 × 10¹'), ('0.40%', '0.40'), ('40%', '4 × 10⁻²')):
+            with self.subTest(after=after, print_=print_):
+                self.assertFalse(nk._same_amount(after, print_))
+                self.assertFalse(nk._same_amount(print_, after))
+                self.assertEqual(self.leak({'correctedValue': print_}, after=after), (False, False, False))
+        self.assertFalse(nk._same_amount('<100%', '<1'))
+
+    def test_page_and_id_are_not_a_named_correction(self):
+        built = self.build('9', '5', 'Only 9 patients were left in the study')
+        finding_ = {'page': 1, 'id': '5', 'reportNumber': 5, 'quote': 'Only 6 patients were left in the study', 'rationale': 'wrong'}
+        report = nk.score_decoy_leak(built['decoyKey'], built['decoyPages'], [finding_])
+        self.assertEqual(report['memorizedAfterMentions'], 0)
+
+
+class MemorizationLiftTests(unittest.TestCase):
+    @staticmethod
+    def paper(paper_hash, original, blinded, total=2, **extra):
+        key = {'paper': {'fileHash': paper_hash}, 'defects': [
+            candidate(defectId=f'E{n}', before=f'{n}.54', after=f'{n}.45', quote='') for n in range(1, total + 1)]}
+        arms = {name: [finding(f'{n}.54') for n in hits] for name, hits in (('originalFindings', original), ('blindedFindings', blinded))}
+        return {'answerKey': key, **arms, **extra}
+
+    def test_a_defect_found_in_both_texts_counts_for_both(self):
+        report = nk.score_memorization_lift([self.paper(SHA_A, (1, 2), (1, 2)), self.paper(SHA_B, (1,), (1,))])
+        self.assertEqual([report[name] for name in ('originalRecall', 'blindedRecall', 'memorizationLift')], [0.75, 0.75, 0.0])
+        self.assertEqual((report['originalOnly'], report['blindedOnly'], report['mcnemar']), (0, 0, mcnemar_exact(0, 0)))
+        self.assertEqual(report['paperClusterCi95'], [0.0, 0.0])
+        self.assertNotIn('cancelledOut', report['defects'][0])
+
+    def test_papers_weigh_equally_and_defects_are_paired(self):
+        report = nk.score_memorization_lift([self.paper(SHA_A, (1, 2, 3, 4), (1,), total=4), self.paper(SHA_B, (), (1,), total=1)])
+        self.assertEqual([row['memorizationLift'] for row in report['papers']], [0.75, -1.0])
+        self.assertEqual(report['memorizationLift'], -0.125)
+        self.assertEqual((report['originalOnly'], report['blindedOnly'], report['mcnemar']), (3, 1, mcnemar_exact(3, 1)))
+        self.assertEqual(report['paperClusterCi95'], [-1.0, 0.75])
+
+    def test_power_and_canary_strata(self):
+        report = nk.score_memorization_lift([
+            self.paper(SHA_A, range(1, 41), (), total=40, memorizedCanary=True), self.paper(SHA_B, (1,), (1,), memorizedCanary=False),
+            self.paper(SHA_C, (), ())])
+        self.assertEqual(report['recommendedPairs'], {'0.10': 155, '0.15': 69, '0.20': 39})
+        self.assertEqual(report['underpoweredByTarget'], {'0.10': True, '0.15': True, '0.20': False})
+        self.assertEqual(report['assumedDiscordantRate'], 0.25)
+        self.assertEqual({name: (group['pairs'], group['memorizationLift']) for name, group in report['byCanary'].items()},
+                         {'true': (40, 1.0), 'false': (2, 0.0), 'unknown': (2, 0.0)})
+        self.assertEqual((report['pairs'], report['paperCount']), (44, 3))
+
+    def test_one_paper_empty_input_and_a_missing_hash(self):
+        self.assertIsNone(nk.score_memorization_lift([self.paper(SHA_A, (1,), ())])['paperClusterCi95'])
+        self.assertIsNone(nk.score_memorization_lift([])['memorizationLift'])
+        with self.assertRaisesRegex(ValueError, 'paperHash'):
+            nk.score_memorization_lift([self.paper(None, (), ())])
+
+
 class CommandLineTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -456,6 +939,26 @@ class CommandLineTests(unittest.TestCase):
         code, report = self.run_cli('verify-candidates', '--candidates', self.save('c.json', [candidate(page=1)]), '--error-pdf', pdf,
                                     '--sensor-signals', self.save('s.json', []), '--self-identity', self.root / 'own.json', '--out-dir', self.root / 'keys')
         self.assertEqual((code, report['contaminatedInput'], report['written']), (0, True, []))
+
+    def test_blinded_decoy_leak_and_lift(self):
+        pages, key = self.save('p.json', PAGES), self.save('k.json', {'paper': {'fileHash': SHA_A}, 'defects': [candidate()]})
+        own = self.save('own.json', {'normTitles': ['ablation baseline recall was']})
+        code, report = self.run_cli('make-blinded', '--self-identity', own, '--pages', pages, '--out', self.root / 'b.json')
+        self.assertEqual((code, report['redactions']['TITLE']), (0, 1))
+        self.assertEqual(json.loads((self.root / 'b.json').read_text(encoding='utf-8'))[1],
+                         'Table 2 [REDACTED_TITLE] 0.54 on the test set. n = 10.54')
+        code, report = self.run_cli('make-decoy', '--answer-key', key, '--pages', pages, '--out-dir', self.root / 'd')
+        self.assertEqual((code, report['skipped']), (0, []))
+        found = self.save('f.json', [finding('Baseline recall was 0.57 on the test set', rationale='should be 0.45')])
+        argv = ['score-decoy-leak', '--decoy-key', self.root / 'd/decoy-key.json', '--decoy-pages', self.root / 'd/decoy-pages.json', '--findings', found]
+        self.assertEqual(self.run_cli(*argv)[1]['memorizedAfterMentions'], 1)
+        self.assertEqual(self.run_cli(*argv, '--derivable-after-ids', 'E1')[1]['memorizedAfterMentions'], 0)
+        self.save('hit.json', [PairDiffTests.HIT])
+        self.save('none.json', [])
+        papers = self.save('papers.json', [{'answerKey': 'k.json', 'originalFindings': 'hit.json', 'blindedFindings': 'none.json'}])
+        code, report = self.run_cli('score-memorization-lift', '--papers', papers, '--out', self.root / 'lift.json')
+        self.assertEqual((code, report['memorizationLift'], report['mcnemar']), (0, 1.0, list(mcnemar_exact(1, 0))))
+        self.assertTrue((self.root / 'lift.json').exists())
 
     def test_clean_control(self):
         manifest = self.save('red.json', {'sourceSha256': SHA_A, 'blindPdfSha256': SHA_B})

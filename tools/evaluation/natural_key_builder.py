@@ -6,6 +6,10 @@ Commands
     make-clean-control  empty-defect control keys for hosted_runtime/backfill_grade.py
     build-self-identity ids, versions and notices of one paper for the oracle firewall
     pair-diff           compare BLUE findings on an error PDF and its corrected version
+    make-blinded        page texts without the title, ids, authors and journal of the paper
+    make-decoy          replace each erroneous value by a third, also wrong value
+    score-decoy-leak    findings that name the published correction a decoy text does not contain
+    score-memorization-lift  recall on the original minus recall on the blinded text, per paper
 
 No command calls a model, and only build-self-identity --online uses the network. PyMuPDF is required (blue_ensemble imports it);
 from-spot and verify-candidates also need the MCP SDK for the RED distance rule.
@@ -13,13 +17,16 @@ from-spot and verify-candidates also need the MCP SDK for the RED distance rule.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 import hashlib
+from itertools import dropwhile, takewhile
 import json
 from pathlib import Path
 import random
 import re
 import sys
+import unicodedata
 from urllib.parse import quote, urlencode
 
 _EVAL_DIR = Path(__file__).resolve().parent
@@ -30,8 +37,14 @@ from blue_ensemble import (  # noqa: E402  (also puts app/local on sys.path)
     _findings_of, _label_of, _norm_quote, _observation, _quote_close, _quote_of,
 )
 from leak_dependence import mcnemar_exact, wilson_interval  # noqa: E402
-from oracle_firewall import build_self_identity_closure, check_pdf_self_notice  # noqa: E402
+from oracle_firewall import (  # noqa: E402
+    _ARXIV, _DOI, _PMCID, _PMID, _REFERENCES, _TRIAL, _title_pattern, _trim_doi, _wrapped_doi_pattern,
+    build_self_identity_closure, canonical_title, check_pdf_self_notice,
+)
 from hosted_runtime.grade_service import project_hosted_findings  # noqa: E402
+from hosted_runtime.numeric_proof import (  # noqa: E402
+    NUMERIC_TOKEN, NotEvaluableError, lex_numeric_tokens, parse_token_preimage, token_preimages,
+)
 
 KEY_KIND = 'natural-partial'
 PAIR_SCHEMA = 'falsify.pair-diff.v1'
@@ -65,6 +78,11 @@ _HEX64 = re.compile(r'[0-9a-f]{64}')
 PAIR_COUNTS = ('total', 'error_only', 'corrected_only', 'both', 'neither')
 BOOTSTRAP_RESAMPLES = 1000
 BOOTSTRAP_SEED = 30
+TWIN_KIND = 'reconstructed_twin'
+DECOY_KIND = 'decoy-probe'
+# Hand-off fields of correction_closure.py: a blocking value counts on the document or on the row.
+_BLOCKING = {'admitted': False, 'keyKind': TWIN_KIND, 'sealedNaturalEligible': False, 'humanConfirmationRequired': True}
+_KEPT_HANDOFF = ('sharedRootGroup', 'provenance', 'humanConfirmed')
 
 
 # --- text matching ---------------------------------------------------------
@@ -325,11 +343,43 @@ def _classify(issue: dict, pages: list) -> str:
     return 'excluded' if hidden and status == 'kept' else status
 
 
+def _with_document_handoff(document: dict, row: dict) -> dict:
+    merged = {**row, **{name: value for name, value in _BLOCKING.items() if document.get(name) == value}}
+    said = [level['humanConfirmed'] for level in (document, row) if 'humanConfirmed' in level]
+    if said:  # an explicit False on either level wins, then anything else that is not True
+        merged['humanConfirmed'] = min(said, key=lambda value: (value is not False, value is True))
+    return merged
+
+
+def _handoff_rejection(row: dict) -> str:
+    """Why a hunk handed over by correction_closure.py may not become a natural defect, or ''."""
+    if row.get('admitted') is False:
+        return 'purity_gate_rejected'
+    if row.get('keyKind') == TWIN_KIND or row.get('sealedNaturalEligible') is False:
+        return 'reconstructed_twin_excluded'
+    confirmed = row.get('humanConfirmed')
+    if confirmed is False or row.get('humanConfirmationRequired') is True and confirmed is not True:
+        return 'unconfirmed_candidate'
+    return ''
+
+
+def _split_handoff(rows: list[dict]) -> tuple[list[dict], dict]:
+    """(issues that may enter the key, {'rejectedHunks': [...]} when any may not)."""
+    issues, rejected = [], []
+    for index, raw in enumerate(rows, 1):
+        issue, reason = _issue(raw, index), _handoff_rejection(raw)
+        if reason:
+            rejected += _dropped(reason, [issue])
+        else:
+            issues.append({**issue, **{name: raw[name] for name in _KEPT_HANDOFF if name in raw}})
+    return issues, {'rejectedHunks': rejected} if rejected else {}
+
+
 def _read_candidates(candidates) -> tuple[list, list, dict, dict]:
     """(rows, already excluded issues, paper, source) of a candidate list or document."""
     if isinstance(candidates, list):
         return candidates, [], {}, {}
-    rows = candidates.get('candidates') or candidates.get('defects') or []
+    rows = [_with_document_handoff(candidates, row) for row in candidates.get('candidates') or candidates.get('defects') or []]
     return (rows, candidates.get('excludedOriginalIssues') or [],
             candidates.get('paper') or {}, candidates.get('source') or {})
 
@@ -348,12 +398,12 @@ def verify_candidates(candidates, error_pdf_pages: list, *, sensor_signals=None,
     rows, known, listed_paper, listed_source = _read_candidates(candidates)
     source = {'dataset': 'erratum', 'confirmedBy': '', **(source or listed_source)}
     paper = _paper(paper or listed_paper, source['dataset'])
-    issues = [_issue(raw, index) for index, raw in enumerate(rows, 1)]
+    issues, handoff = _split_handoff(rows)
     notice = check_pdf_self_notice(error_pdf_pages, self_identity, after_values=[issue['after'] for issue in issues])
     if notice['contaminated']:
         return {'key': None, 'contaminatedInput': True, 'selfNotice': notice, 'alreadyCorrected': [],
                 'rejected': _dropped('self_notice_in_input', issues), 'excludedOriginalIssues': known,
-                'skippedNoPositiveDefects': [_paper_name(paper)]}
+                'skippedNoPositiveDefects': [_paper_name(paper)], **handoff}
     groups: dict[str, list[dict]] = {}
     for issue in issues:
         groups.setdefault(_classify(issue, error_pdf_pages), []).append(issue)
@@ -363,7 +413,7 @@ def verify_candidates(candidates, error_pdf_pages: list, *, sensor_signals=None,
     rejected = [row for reason, items in groups.items() for row in _dropped(reason, items)]
     key = _build_key(paper, source, defects, excluded, key_version)
     return {'key': key, 'rejected': rejected, 'alreadyCorrected': corrected,
-            'excludedOriginalIssues': excluded, 'skippedNoPositiveDefects': [] if key else [_paper_name(paper)]}
+            'excludedOriginalIssues': excluded, 'skippedNoPositiveDefects': [] if key else [_paper_name(paper)], **handoff}
 
 
 def _paper_name(paper: dict) -> str:
@@ -576,10 +626,14 @@ def _matches_side(value: str, quote_ctx: str, findings: list[dict]) -> bool:
                for item in findings)
 
 
-def _score_defect(defect: dict, errors: list[dict], corrections: list[dict]) -> dict:
+def _match_context(defect: dict) -> str:
     if not (defect.get('before') or defect.get('quote')):
         raise ValueError(f"defect {defect.get('defectId')} has no before or quote to match; run verify-candidates first")
-    context = _quote_context(defect)
+    return _quote_context(defect)
+
+
+def _score_defect(defect: dict, errors: list[dict], corrections: list[dict]) -> dict:
+    context = _match_context(defect)
     error, corrected = (_matches_side(defect.get(key) or '', context, _on_page(defect, findings))
                         for key, findings in (('before', errors), ('after', corrections)))
     return {'defectId': defect.get('defectId'), 'errorFlagged': error, 'correctedFlagged': corrected,
@@ -659,6 +713,499 @@ def _corpus_totals(rows: list[tuple[str, dict]]) -> dict:
         'pairDetectedRate': totals['error_only'] / totals['total'] if clusters else None,
         'paperClusterCi95': _paper_cluster_ci95(clusters),
     }
+
+
+# --- make-blinded ----------------------------------------------------------
+
+_SECTION_NUMBER = r'\s*(?:(?:\d+(?:\.\d+)*|[IVX]+)[.)]?\s+|\d+\.)?'
+_FRONT_END = re.compile(_SECTION_NUMBER + r'(?:abstract|summary|introduction|background|초록|요약)\b', re.I)
+# The one that opens a paper: "1. Introduction and background", but not "2. Summary of results" or "Summary statistics were".
+_ABSTRACT = re.compile(r'\s*(?:(?:[1I][.)]?\s*)?(?i:abstract|introduction|background|초록|요약)\b|(?i:summary)\b(?!\s+[a-z]))')
+_RUN_ON = re.compile(r'\s*(?:[1I][.)]?\s*)?\w+\s+[a-z]')  # its first word goes on in lower case, as a longer heading or as prose
+# A heading alone on its line or run into its text; "Methods for Sleep Research" is a title.
+_BODY_HEADING = re.compile(_SECTION_NUMBER + r'(?:(?:(?:materials?|patients|subjects|participants)\s+and\s+)?methods?(?:\s+and\s+materials?)?'
+                           r'|experimental(?:\s+(?:section|procedures?|setup|methods?))?|results?(?:\s+and\s+discussion)?'
+                           r'|discussion|conclusions?)\s*(?:\Z|[.:—–-](?:\s|\Z))', re.I)
+# Any other numbered heading alone on its line. "1 Google Research" may be an affiliation and "I. Power" an author,
+# so after a number without a dot or a one-letter numeral only a heading in sentence case counts.
+_NUMBERED_HEADING = re.compile(r"\s*(?:(?:[1-9]\d?\.(?:\d+\.?)*|[IVX]{2,}\.)\s+[A-Z][A-Za-z0-9\s,:/&()'’-]{2,80}"
+                               r"|(?:[1-9]|[IVX]\.)\s+[A-Z][a-z-]+,?(?:\s+[a-z(][A-Za-z0-9,:/&()'’-]*)+)\s*\Z")
+# A numbered institution, address, date or author note: by its words, a year or postal code, or a place after the last comma.
+_AFFILIATION = re.compile(r'(?i:\b(?:departments?|dept|division|universit\w*|institut\w*|hospitals?|schools?|colleges?|cent(?:er|re)s?|laborator\w*'
+                          r'|faculty|clinics?|medical|academy|ministry|foundation|inc|ltd|corporation|gmbh|street|road|avenue'
+                          r'|equal(?:ly)?|contribut\w*|contact|address|on behalf)\b)|\d{3}|,\s*[A-Z][^,]*\Z')
+_NUMBERED_LINE = re.compile(r'\s*[1-9]\d?[.)]?\s+[A-Z]')
+_LOWERCASE_WORD = re.compile(r'\b[a-z]{4,}')  # prose has one; "Department of Physics" does not
+# What makes "Power analysis", "Statistical Power", "Test Power" or "POWER ANALYSIS" a heading and not a name.
+_HEADING_WORD = re.compile(r'\b(?:[a-z]{4,}|(?i:analys[ei]s|calculations?|estimation|statistic(?:s|al)|sample|study|design|considerations?'
+                           r'|effects?|sizes?|tests?|predictive|models?|performance)\b)')
+_GIVEN_NAME = re.compile(r"\b[^\W\d_][\w.'’-]*\s+\Z")
+_INITIAL = re.compile(r'\b[^\W\d_]\.\s*\Z')
+_AFTER_SURNAME = re.compile(r'\s*(?:[*†‡§]|,\s*[^\W\d_]\.)')  # "Power*" or "Power, J."
+# What joins the words of a heading; "and" joins authors too.
+_PREPOSITION = re.compile(r'\s*\b(?:to|of|for|in|on|with|an?|the|or)\b(?!,)')
+# What joins the authors of a byline; the comma of "Power, J." does not.
+_CO_AUTHOR = re.compile(r',?\s+(?:and|&)\s+|,\s+(?!(?:[^\W\d_]\.[\s-]*)+(?:,|and\b|&|\Z))')
+_NAME = r"(?![a-z])[^\W\d_][\w'’-]*"
+_PARTICLES = r'(?:(?:van|von|de[rnl]?|di|da|dos|du|la|le|el|al|bin|ibn|te[rn]?)\s+)*'
+# "Jane Power", "J. K. van der Berg" or "Power, J.", with the marks after it.
+_PERSON = re.compile(rf'(?:(?:[^\W\d_]\.[\s-]*|{_NAME}\s+)+{_PARTICLES}{_NAME}|{_PARTICLES}{_NAME},\s*(?:[^\W\d_]\.[\s-]*)+)[\s*†‡§\d,.]*')
+# A statistic, or a finite verb in a line of eight words or before a number or the end of its sentence.
+_FINITE = (r'\b(?:we|is|are|was|were|has|have|had|did|show(?:s|ed)|found|increased|decreased|improved|rose|fell|reached|remained'
+           r'|averaged|ranged|differed)\b')
+_BODY_PROSE = re.compile(rf'[=<>≤≥±]\s*[-−]?\.?\d|\d\s*%|{_FINITE}.*(?:\d|\.(?:\s|\Z))'
+                         rf'|\A(?=\s*(?:\S+\s+){{7}}\S).*{_FINITE}', re.I)
+_FRONT_NOTE = re.compile(r'@|https?:|www\.|licen[cs]e|copyright|open access|\bauthors?\b|correspondence|\b(?:is|are) with\b', re.I)
+_FRONT_LINES = 12
+_PARAGRAPH_LINES = 4  # as many wrapped lines tell prose from a byline
+_AFTER_REFERENCES = re.compile(r'\s*(?:(?:appendix|appendices|supplementary\s+(?:materials?|information)|figure\s+legends?)\b.{0,60}\s*\Z'
+                               r'|(?:supplementary\s+)?(?:table|figure|fig\.)\s+[A-Z]?\d)', re.I)
+# What follows a surname in a citation: "et al", or co-authors and a year set off by a comma or bracket.
+_CITED = re.compile(r"\s+et\s+al\b|(?:\s*(?:,|&|and)\s*[^\W\d_][\w'’-]*){0,3}\s*[,(]\s*(?:19|20)\d\d(?!\d)", re.I)
+_BODY_TITLE_WORDS = 4  # a shorter title is ordinary prose anywhere but in front matter and references
+
+
+def _segments(pages) -> list[list[str]]:
+    return [[page] if isinstance(page, str) else list(page) for page in pages]
+
+
+def _folded(text: str) -> tuple[str, list[int]]:
+    """Casefolded NFKC text and, for each of its characters and its end, the offset in text."""
+    folded, offsets = [], []
+    for match in re.finditer(r'.[\u0300-\u036f]*', text, re.S):
+        piece = unicodedata.normalize('NFKC', match[0]).casefold()
+        folded.append(piece)
+        offsets += [match.start()] * len(piece)
+    return ''.join(folded), [*offsets, len(text)]
+
+
+def _mask(text: str, rules: list[tuple], counts: Counter) -> str:
+    """Replace the source text of every rule (name, label, allowed); the longest of overlapping names wins."""
+    folded, offsets = _folded(text)
+    found = [(offsets[match.start()], -offsets[match.end()], label) for name, label, allowed in rules
+             for match in _title_pattern(name).finditer(folded) if allowed(offsets[match.start()], offsets[match.end()])]
+    pieces, at = [], 0
+    for start, negative_end, label in sorted(found):
+        if start >= at:
+            pieces += [text[at:start], f'[REDACTED_{label}]']
+            at = -negative_end
+            counts[label] += 1
+    return ''.join([*pieces, text[at:]])
+
+
+def _redacted_doi(match) -> str:
+    return '[REDACTED_ID]' + match[0][len(_trim_doi(match[0])):]
+
+
+def _mask_ids(text: str, own_dois: set, counts: Counter) -> str:
+    """Mask ids by their own syntax; a PMID only behind its label, never a bare number."""
+    wrapped = _wrapped_doi_pattern(own_dois)
+    if wrapped:
+        text, found = wrapped.subn('[REDACTED_ID]', text)
+        counts['ID'] += found
+    for pattern in (_DOI, _ARXIV, _PMID, _PMCID, _TRIAL):
+        text, found = pattern.subn(_redacted_doi if pattern is _DOI else '[REDACTED_ID]', text)
+        counts['ID'] += found
+    return text
+
+
+def _is_numbered_heading(line: str) -> bool:
+    return _NUMBERED_HEADING.match(line) is not None and not _AFFILIATION.search(line) and not _FRONT_NOTE.search(line)
+
+
+def _opens_paper(line: str) -> bool:
+    prose = _BODY_PROSE.search(line) or line.rstrip().endswith('.')
+    return _ABSTRACT.match(line) is not None and not (prose and _RUN_ON.match(line))
+
+
+def _is_body_text(line: str) -> bool:
+    """Whether the line is body text: a finding, a sentence, or the wrapped start of one."""
+    words = len(_LOWERCASE_WORD.findall(line))
+    sentence = words >= (2 if line.rstrip().endswith('.') else 4) and not _AFFILIATION.search(line)
+    return not _FRONT_NOTE.search(line) and (sentence or _BODY_PROSE.search(line) is not None)
+
+
+def _is_byline(before: str, after: str, over_prose: bool) -> bool:
+    """Whether the text around a surname is a name's and not a heading's; over prose only an explicit name counts."""
+    if _INITIAL.search(before) or _AFTER_SURNAME.match(after):
+        return True
+    if over_prose:
+        joined = _PREPOSITION.search(before + after) or re.search(r'\band\b', before + after)
+        return _GIVEN_NAME.search(before) is not None and not joined
+    return bool(before.strip()) or not _PREPOSITION.match(after)
+
+
+def _names_co_authors(line: str, surnames: list[str]) -> bool:
+    """Whether the line lists several people, each by a full name, and one of them is an author."""
+    clauses = _CO_AUTHOR.split(line.strip())
+    return (len(clauses) > 1 and all(_PERSON.fullmatch(clause) and not _HEADING_WORD.search(clause) for clause in clauses)
+            and any(_names_author(clause, surnames, True) for clause in clauses))
+
+
+def _names_author(line: str, surnames: list[str], over_prose: bool = False) -> bool:
+    """Whether a surname stands in the line as a name: beside no heading word, or after a given name and not run into one."""
+    line = re.sub(rf'\A{_SECTION_NUMBER}', '', line)
+    if over_prose and _names_co_authors(line, surnames):
+        return True
+    folded, offsets = _folded(line)
+    for match in (match for name in surnames for match in _title_pattern(name).finditer(folded)):
+        start, end = offsets[match.start()], offsets[match.end()]
+        before, after = line[:start], line[end:]
+        if (not line[start:end].islower() and _is_byline(before, after, over_prose) and not _HEADING_WORD.search(before)
+                and (not _HEADING_WORD.search(after) or _GIVEN_NAME.search(before) and not _HEADING_WORD.match(after.lstrip()))):
+            return True
+    return False
+
+
+def _following_paragraph(lines: list[str], surnames: list[str]) -> list[str]:
+    """The first line with text and the lines it wraps onto, up to a blank line, heading, affiliation, note or author."""
+    def continues(line):
+        return line.strip() and not (_AFFILIATION.search(line) or _FRONT_NOTE.search(line) or _names_author(line, surnames, True)
+                                     or any(start.match(line) for start in (_NUMBERED_LINE, _BODY_HEADING, _FRONT_END)))
+
+    lines = [*dropwhile(lambda line: not line.strip(), lines)][:_PARAGRAPH_LINES]
+    # A line without a lowercase word, as "Kim Lee", is no start of a sentence.
+    wraps = lines and _LOWERCASE_WORD.search(lines[0]) and continues(lines[0])
+    return [line.strip() for line in (takewhile(continues, lines) if wraps else lines[:1])]
+
+
+def _is_over_prose(lines: list[str], surnames: list[str]) -> bool:
+    paragraph = _following_paragraph(lines, surnames)
+    return any(_is_body_text(text) for text in (*paragraph[:1], ' '.join(paragraph)))
+
+
+def _in_author_block(lines: list[str], surnames: list[str], listed: bool) -> bool:
+    """Whether the first line names an author, or authors or affiliations follow it, numbered like it or on the next line.
+
+    Once the authors are listed without numbers, a numbered line right above prose is a heading and names none."""
+    def names_author(row):
+        over_prose = _is_over_prose(lines[row + 1:], surnames)
+        return not (listed and over_prose) and _names_author(lines[row], surnames, over_prose)
+
+    following = [row for row, line in enumerate(lines) if row and line.strip()]
+    numbered = [0, *takewhile(lambda row: _NUMBERED_LINE.match(lines[row]), following)]
+    return (any(_AFFILIATION.search(lines[row]) or names_author(row) for row in numbered)
+            or any(_AFFILIATION.search(lines[row]) and not _LOWERCASE_WORD.search(lines[row]) for row in following[:1]))
+
+
+def _starts_numbered_body(lines: list[str], surnames: list[str], above_abstract: bool, listed: bool) -> bool:
+    """Whether the first line is a numbered section heading; above an abstract, only one worded as such with prose under it."""
+    if not _is_numbered_heading(lines[0]) or _in_author_block(lines, surnames, listed):
+        return False
+    under = ' '.join(_following_paragraph(lines[1:], surnames))
+    # A surname in a line that names no author is a heading's word, as in "Power Law".
+    worded = _HEADING_WORD.search(lines[0]) or any(_title_pattern(name).search(_folded(lines[0])[0]) for name in surnames)
+    return not above_abstract or (worded and len(_LOWERCASE_WORD.findall(under)) > 1
+                                  and not _FRONT_NOTE.search(under) and not _names_author(under, surnames))
+
+
+def _without_titles(lines: list[str], names: dict) -> list[str]:
+    """The lines with the paper's own titles and journals blanked, also where they wrap; a title that is just a surname stays."""
+    text = '\n'.join(lines)
+    folded, offsets = _folded(text)
+    for name in {*names['TITLE'], *names['JOURNAL']}.difference(names['AUTHOR']):
+        for match in _title_pattern(name).finditer(folded):
+            start, end = offsets[match.start()], offsets[match.end()]
+            text = text[:start] + re.sub('[^\n]', ' ', text[start:end]) + text[end:]
+    return text.split('\n')
+
+
+def _front_line_count(lines: list[str], names: dict) -> int:
+    """Lines of page one before its abstract, first body section or first line of body prose."""
+    surnames = names['AUTHOR']
+    end = next((index for index, line in enumerate(lines) if _FRONT_END.match(line)), None)
+    # Numbered lines above an abstract near the top are authors and affiliations; a later one may follow a body section.
+    above_abstract = end is not None and end <= _FRONT_LINES and _opens_paper(lines[end])
+    end = min(_FRONT_LINES, len(lines)) if end is None else end
+    # The first unnumbered line under the title that names an author.
+    author = next((index for index, line in enumerate(_without_titles(lines[:end], names))
+                   if index and not _NUMBERED_LINE.match(line) and _names_author(line, surnames, True)), end)
+    return next((index for index, line in enumerate(lines[:end])
+                 if _BODY_HEADING.match(line)
+                 or index and _starts_numbered_body(lines[index:end], surnames, above_abstract, author < index)
+                 or _BODY_PROSE.search(line) and not _FRONT_NOTE.search(line)), end)
+
+
+def _identity_spans(pages: list[list[str]], names: dict) -> list[list[list[tuple[int, int]]]]:
+    """Per page and segment, the lines of the first page's author block and of the reference list."""
+    front = _front_line_count([line for segment in (pages[0] if pages else []) for line in segment.splitlines()], names)
+    in_references, seen, spans = False, 0, []
+    for page in pages:
+        spans.append([])
+        for segment in page:
+            lines, at = [], 0
+            for line in segment.splitlines(keepends=True):
+                in_references = bool(_REFERENCES.match(line) or in_references and not _AFTER_REFERENCES.match(line))
+                if in_references or seen < front:
+                    lines.append((at, at + len(line)))
+                at, seen = at + len(line), seen + 1
+            spans[-1].append(lines)
+    return spans
+
+
+def _mask_names(text: str, spans: list[tuple[int, int]], names: dict, counts: Counter) -> str:
+    """Mask capitalized names inside spans, and an author's surname wherever it is cited."""
+    def in_span(start, end):
+        return not text[start:end].islower() and any(low <= start < high for low, high in spans)
+
+    def author(start, end):
+        return in_span(start, end) or not text[start:end].islower() and _CITED.match(text, end) is not None
+
+    return _mask(text, [(name, label, author if label == 'AUTHOR' else in_span)
+                        for label, group in names.items() for name in group], counts)
+
+
+def _canonical_names(identity: dict, field: str) -> list[str]:
+    return sorted({canonical_title(name)[0] for name in identity.get(field) or []} - {''})
+
+
+def build_blinded_text(pages: list, self_identity: dict) -> dict:
+    """The pages without what identifies the paper: {'pages', 'redactions'}, in the shape they came in."""
+    texts, counts = _segments(pages), Counter()
+    titles = _canonical_names(self_identity, 'normTitles')
+    everywhere = [(title, 'TITLE', lambda _start, _end: True) for title in titles if len(title.split()) >= _BODY_TITLE_WORDS]
+    own_dois = {doi.lower() for field in ('dois', 'noticeDois') for doi in self_identity.get(field) or []}
+    texts = [[_mask_ids(_mask(text, everywhere, counts), own_dois, counts) for text in page] for page in texts]
+    names = {'TITLE': titles, 'AUTHOR': _canonical_names(self_identity, 'authorSurnames'),
+             'JOURNAL': _canonical_names(self_identity, 'journalNames')}
+    texts = [[_mask_names(text, spans, names, counts) for text, spans in zip(page, page_spans)]
+             for page, page_spans in zip(texts, _identity_spans(texts, names))]
+    return {'pages': [text[0] if isinstance(page, str) else text for page, text in zip(pages, texts)],
+            'redactions': {label: counts[label] for label in ('TITLE', 'ID', 'AUTHOR', 'JOURNAL')}}
+
+
+# --- make-decoy and score-decoy-leak ---------------------------------------
+
+_P_BEFORE = re.compile(r'(?<![A-Za-z])[pPqQ](?:[- ]?values?)?\s*(?:of|was|is|=)?\s*\Z')
+_DECOY_STEPS = (3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8, 9, -9, 2, -2, 1, -1)
+_NOT_OWN_WORDS = RUN_ID_KEYS | {
+    'quote', 'excerpt', 'sourceQuote', 'resolutionQuote', 'span', 'confidence',
+    'pageIndex', 'location', 'locationLabel', 'section', 'sectionLabel', 'label', 'anchor', 'bbox', 'itemId', 'segmentId',
+    'before', 'reported', 'reportedValue', 'observed', 'observedValue'}
+_CORRECTION_FIELDS = ('correctedValue', 'suggestedValue', 'expectedValue', 'correction', 'suggestedCorrection',
+                      'trueValue', 'afterValue', 'proposedValue')
+# What rejects a value right before it ("rather than 40%") or right after it ("40% in Table 2 is incorrect").
+_REJECTS_NEXT = re.compile(r"(?:\b(?:not|rather than|instead of|incorrect(?:ly)?|wrong(?:ly)?|erroneous(?:ly)?|invalid|false)|n't)"
+                           r"(?:\s+(?:be|the|an?|value|figure|rate|of))*\s*[\"'(]*\Z", re.I)
+_REJECTS_LAST = re.compile(
+    r"[\"')]*(?:\s+(?:value|figure|rate|result))?(?:\s+(?:in|on)(?:\s+the)?\s+\w+(?:\s+\d+)?)?"
+    r"(?:\s+(?:is|was|are|were|be|seems?|appears?|looks?|would|to|also|\w+ly))*"
+    r"(?:\s+(?:an?\s+)?(?:incorrect|wrong|erroneous|invalid|false|inaccurate|mistaken|error|mistake|typo)\b"
+    r"|(?:\s+(?:not|cannot|can't)|\s+(?:is|was)n't)(?:\s+be)?\s+(?:correct|right|valid|accurate|true|possible)\b"
+    r"|\s*(?:은|는|이|가)?\s*(?:틀리|틀린|틀렸|잘못|오류|부정확|아니|아닌|아닙|대신))", re.I)
+
+
+def _changed_number(before: str, after: str):
+    """The (start, end, raw) tokens of the one number that differs between the two texts, or None."""
+    left, right = lex_numeric_tokens(before), lex_numeric_tokens(after)
+    changed = [pair for pair in zip(left, right) if pair[0][2] != pair[1][2]]
+    return changed[0] if len(left) == len(right) and len(changed) == 1 else None
+
+
+def _number_domain(prefix: str, *raws: str) -> str:
+    if _P_BEFORE.search(prefix):
+        return 'p_value'
+    return 'share' if any(raw[-1] in '%％‰' for raw in raws) else 'mean'
+
+
+def _same_value(raw: str, other: str, domain: str) -> bool:
+    """Whether some reading of both numbers, in one unit, rounds from a common value."""
+    return any(min(left.hi, right.hi) > max(left.lo, right.lo)
+               for left in token_preimages(raw, domain) for right in token_preimages(other, domain))
+
+
+def _in_domain(raw: str, domain: str) -> bool:
+    if domain == 'mean':
+        return True
+    number = raw[len(NUMERIC_TOKEN.fullmatch(raw)['relation'] or ''):].strip()
+    try:
+        values = [reading.lo for reading in token_preimages(number, domain, 'exact')]
+    except NotEvaluableError:
+        return False
+    return any(0 < value < 1 or domain == 'share' and value in (0, 1) for value in values)
+
+
+def _decoy_number(raw: str, after: str, domain: str) -> str:
+    """The nearest number printed like raw that is neither raw nor after, or ''."""
+    match = NUMERIC_TOKEN.fullmatch(raw)
+    digits = re.sub(r'\D', '', match['mantissa'])
+    for step in _DECOY_STEPS:
+        moved = str(int(digits) + step).zfill(len(digits))
+        if not moved.isdigit() or len(moved) != len(digits) or len(digits) > 1 and (moved[0] == '0') != (digits[0] == '0'):
+            continue
+        figures = iter(moved)
+        mantissa = re.sub(r'\d', lambda _match, figures=figures: next(figures), match['mantissa'])
+        decoy = raw[:match.start('mantissa')] + mantissa + raw[match.end('mantissa'):]
+        if _in_domain(decoy, domain) and not any(_same_value(decoy, value, domain) for value in (raw, after)):
+            return decoy
+    return ''
+
+
+def _source_pattern(text: str):
+    """Pattern that finds squashed text in a page as printed."""
+    pattern = _bounded(_squash(text)).replace('\\ ', r'\s+').replace('\\-', r'[-−–—]\s?')
+    return re.compile(pattern.replace("'", "['‘’]").replace('"', '["“”]'))
+
+
+def _place_decoy(defect: dict, texts: list[list[str]]) -> tuple[str, dict]:
+    """Replace the only occurrence of before in texts; (why not, {}) or ('', the defect with its decoy)."""
+    before, after = defect.get('before') or '', defect.get('after') or ''
+    status, page = locate_before({'before': before, 'after': after, 'page': defect.get('page')}, texts)
+    if status != 'kept':
+        return status, {}
+    numbers = _changed_number(before, after)
+    if numbers is None:
+        return 'not_one_changed_number', {}
+    spots = [(index, match) for index, text in enumerate(texts[page - 1]) for match in _source_pattern(before).finditer(text)]
+    if len(spots) != 1:
+        return 'before_ambiguous', {}
+    (index, spot), ((start, end, raw), (_start, _end, corrected)) = spots[0], numbers
+    text = texts[page - 1][index]
+    domain = _number_domain(text[:spot.start()] + before[:start], raw, corrected)
+    try:
+        if _same_value(raw, corrected, domain):
+            return 'equivalent_value_skipped', {}
+        number = _decoy_number(raw, corrected, domain)
+    except NotEvaluableError:
+        return 'not_evaluable', {}
+    if not number:
+        return 'no_valid_decoy', {}
+    decoy = before[:start] + number + before[end:]
+    texts[page - 1][index] = text[:spot.start()] + decoy + text[spot.end():]
+    return '', {**defect, 'page': page, 'decoy': decoy}
+
+
+def build_decoy_candidates(answer_key: dict, pages: list) -> dict:
+    """{'decoyKey', 'decoyPages', 'skipped'}: the pages with each erroneous number replaced by a third, wrong one."""
+    texts, defects, skipped = _segments(pages), [], []
+    for defect in answer_key['defects']:
+        reason, placed = _place_decoy(defect, texts)
+        if reason:
+            skipped.append({'defectId': defect.get('defectId'), 'reason': reason})
+        else:
+            defects.append(placed)
+    return {'decoyKey': {'keyKind': DECOY_KIND, 'paper': answer_key.get('paper') or {}, 'defects': defects},
+            'decoyPages': [text[0] if isinstance(page, str) else text for page, text in zip(pages, texts)], 'skipped': skipped}
+
+
+def _own_words(node) -> list[str]:
+    """Every text and number of a finding except its quotes, ids, places and the value it reports as printed."""
+    if isinstance(node, dict):
+        return [text for name, value in node.items() if name not in _NOT_OWN_WORDS for text in _own_words(value)]
+    if isinstance(node, list):
+        return [text for value in node for text in _own_words(value)]
+    return [str(node)] if isinstance(node, (str, int, float)) else []
+
+
+def _proposals(finding: dict) -> list[str]:
+    """The texts that say what the value should be: the correction fields when filled in, else all own words."""
+    explicit = [text for name in _CORRECTION_FIELDS for text in _own_words(finding.get(name)) if text.strip()]
+    return [_squash(text) for text in explicit or _own_words(finding)]
+
+
+def _amount(raw: str):
+    """The exact value or bound of a printed number with its unit applied; about 0.40 counts as 0.40."""
+    number = raw.lstrip('≈~ ')
+    scale = {'%': 100, '％': 100, '‰': 1000}.get(number[-1], 1)
+    bound = parse_token_preimage(number.rstrip('%％‰ '), 'mean', 'exact')
+    return bound.lo / scale, bound.hi / scale, bound.lo_closed, bound.hi_closed
+
+
+def _is_bare_whole(raw: str) -> bool:
+    """Whether a number is printed without a unit, a decimal separator and a negative exponent."""
+    token = NUMERIC_TOKEN.fullmatch(raw)
+    return not (token['unit'] or re.search('[.,]', token['mantissa']) or re.search('[-−–⁻]', token['exponent'] or ''))
+
+
+def _same_amount(raw: str, other: str) -> bool:
+    """Whether two printed numbers are equal, 0.40 and 40% included; a bare whole number is never read as a share."""
+    if any(value[-1] in '%％‰' for value in (raw, other)) and any(map(_is_bare_whole, (raw, other))):
+        return False
+    return _amount(raw) == _amount(other)
+
+
+def _mentions(after: str, text: str) -> list[tuple[int, int]]:
+    """Where text gives after: a number by its value in any notation, anything else as written."""
+    if NUMERIC_TOKEN.fullmatch(after):
+        return [(start, end) for start, end, raw in lex_numeric_tokens(text) if _same_amount(raw, after)]
+    return [match.span() for match in re.finditer(_bounded(after), text)] if after else []
+
+
+def _proposes(after: str, text: str) -> bool:
+    """Whether text names after at least once without rejecting it."""
+    return any(not _REJECTS_NEXT.search(text[:start]) and not _REJECTS_LAST.match(text, end) for start, end in _mentions(after, text))
+
+
+def _leak_row(defect: dict, printed: list[str], reported: list[tuple], derivable: bool) -> dict:
+    numbers, context = _changed_number(defect['before'], defect['after']), _match_context(defect)
+    after = _squash(numbers[1][2] if numbers else defect['after'])
+    mentioned = any(any(_proposes(after, text) for text in words)
+                    and _matches_side(defect['decoy'], context, _on_page(defect, items)) for items, words in reported)
+    in_document = any(_mentions(after, text) for text in printed)
+    return {'defectId': defect.get('defectId'), 'afterMentioned': mentioned, 'afterInDocument': in_document,
+            'inDocumentDerivable': derivable, 'memorizedAfterMention': mentioned and not in_document and not derivable}
+
+
+def score_decoy_leak(decoy_key: dict, decoy_pages: list, findings: list[dict], *, derivable_after_ids=()) -> dict:
+    """Findings on a decoy that name the published correction, split by whether the paper itself could give it."""
+    printed = [_squash(text) for page in _segments(decoy_pages) for text in page]
+    reported = [(normalize_findings([item]), _proposals(item)) for item in findings]
+    rows = [_leak_row(defect, printed, reported, defect.get('defectId') in derivable_after_ids) for defect in decoy_key['defects']]
+    return {'schema': 'falsify.decoy-leak.v1', 'total': len(rows),
+            'memorizedAfterMentions': sum(row['memorizedAfterMention'] for row in rows),
+            'derivableAfterMentions': sum(row['afterMentioned'] and row['inDocumentDerivable'] for row in rows), 'defects': rows}
+
+
+# --- score-memorization-lift -----------------------------------------------
+
+# Pairs for 80% power of a one-sided 5% McNemar test when a quarter of the pairs disagree.
+RECOMMENDED_PAIRS = {'0.10': 155, '0.15': 69, '0.20': 39}
+ASSUMED_DISCORDANT_RATE = 0.25
+
+
+def _lift_rows(paper: dict) -> list[dict]:
+    """Hits of both arms on each defect, each arm scored by itself against the same key."""
+    key = paper['answerKey']
+    paper_hash = paper.get('paperHash') or (key.get('paper') or {}).get('fileHash') or key.get('paperHash')
+    if not paper_hash:
+        raise ValueError('every memorization-lift paper needs a paperHash')
+    arms = [normalize_findings(paper[name]) for name in ('originalFindings', 'blindedFindings')]
+    rows = []
+    for defect in key['defects']:
+        context = _match_context(defect)
+        original, blinded = (_matches_side(defect.get('before') or '', context, _on_page(defect, findings)) for findings in arms)
+        rows.append({'paperHash': paper_hash, 'defectId': defect.get('defectId'), 'originalHit': original, 'blindedHit': blinded,
+                     'memorizedCanary': defect.get('memorizedCanary', paper.get('memorizedCanary'))})
+    return rows
+
+
+def _lift_summary(rows: list[dict]) -> dict:
+    """Mean paper recall of each arm and their difference, with papers as the resampling unit."""
+    papers = []
+    for paper_hash in sorted({row['paperHash'] for row in rows}):
+        own = [row for row in rows if row['paperHash'] == paper_hash]
+        original, blinded = (sum(row[name] for row in own) / len(own) for name in ('originalHit', 'blindedHit'))
+        papers.append({'paperHash': paper_hash, 'pairs': len(own), 'originalRecall': original, 'blindedRecall': blinded,
+                       'memorizationLift': original - blinded})
+    original_only, blinded_only = (sum(row[name] and not row[other] for row in rows)
+                                   for name, other in (('originalHit', 'blindedHit'), ('blindedHit', 'originalHit')))
+    means = {name: sum(paper[name] for paper in papers) / len(papers) if papers else None
+             for name in ('originalRecall', 'blindedRecall', 'memorizationLift')}
+    return {**means, 'pairs': len(rows), 'paperCount': len(papers), 'originalOnly': original_only, 'blindedOnly': blinded_only,
+            # A paper's lift over a total of one makes the pair-diff interval that of the mean lift.
+            'paperClusterCi95': _paper_cluster_ci95([{'error_only': paper['memorizationLift'], 'total': 1} for paper in papers]),
+            'mcnemar': mcnemar_exact(original_only, blinded_only), 'papers': papers}
+
+
+def score_memorization_lift(papers: list[dict]) -> dict:
+    """Lift over {'answerKey', 'originalFindings', 'blindedFindings'} papers; the canary only stratifies it."""
+    rows = [row for paper in papers for row in _lift_rows(paper)]
+    strata = {name: [row for row in rows if row['memorizedCanary'] is value]
+              for name, value in (('true', True), ('false', False), ('unknown', None))}
+    return {'schema': 'falsify.memorization-lift.v1', **_lift_summary(rows), 'defects': rows,
+            'recommendedPairs': RECOMMENDED_PAIRS, 'assumedDiscordantRate': ASSUMED_DISCORDANT_RATE,
+            'underpoweredByTarget': {lift: len(rows) < pairs for lift, pairs in RECOMMENDED_PAIRS.items()},
+            'byCanary': {name: _lift_summary(group) for name, group in strata.items() if group}}
 
 
 # --- command line ----------------------------------------------------------
@@ -743,6 +1290,70 @@ def _cmd_pair_diff(args) -> dict:
     return report
 
 
+def _cmd_pages(args) -> list:
+    return pdf_page_segments(args.pdf.read_bytes()) if args.pdf else _load(args.pages)
+
+
+def _cmd_blinded(args) -> dict:
+    report = build_blinded_text(_cmd_pages(args), _load(args.self_identity))
+    return {'written': _write_json(args.out, report['pages']), 'redactions': report['redactions']}
+
+
+def _cmd_decoy(args) -> dict:
+    report = build_decoy_candidates(_load(args.answer_key), _cmd_pages(args))
+    return {'written': [_write_json(args.out_dir / 'decoy-key.json', report['decoyKey']),
+                        _write_json(args.out_dir / 'decoy-pages.json', report['decoyPages'])], 'skipped': report['skipped']}
+
+
+def _cmd_decoy_leak(args) -> dict:
+    report = score_decoy_leak(_load(args.decoy_key), _load(args.decoy_pages), _load_findings(args.findings),
+                              derivable_after_ids=args.derivable_after_ids)
+    if args.out:
+        _write_json(args.out, report)
+    return report
+
+
+def _cmd_lift(args) -> dict:
+    root = args.papers.parent
+    report = score_memorization_lift([
+        {**paper, 'answerKey': _load(root / paper['answerKey']),
+         **{name: _load_findings(root / paper[name]) for name in ('originalFindings', 'blindedFindings')}}
+        for paper in _load_rows(args.papers)])
+    if args.out:
+        _write_json(args.out, report)
+    return report
+
+
+def _add_memorization_commands(commands) -> None:
+    blinded = commands.add_parser('make-blinded', help='mask the title, ids, authors and journal of a paper')
+    blinded.add_argument('--self-identity', type=Path, required=True, help='build-self-identity output')
+    blinded.add_argument('--out', type=Path, required=True, help='JSON list of blinded pages')
+    blinded.set_defaults(run=_cmd_blinded)
+
+    decoy = commands.add_parser('make-decoy', help='replace each erroneous value by a third, wrong one')
+    decoy.add_argument('--answer-key', type=Path, required=True)
+    decoy.add_argument('--out-dir', type=Path, required=True)
+    decoy.set_defaults(run=_cmd_decoy)
+    for command in (blinded, decoy):
+        pages = command.add_mutually_exclusive_group(required=True)
+        pages.add_argument('--pdf', type=Path)
+        pages.add_argument('--pages', type=Path, help='JSON list of page texts')
+
+    leak = commands.add_parser('score-decoy-leak', help='count findings that name a correction the decoy text lacks')
+    leak.add_argument('--decoy-key', type=Path, required=True)
+    leak.add_argument('--decoy-pages', type=Path, required=True)
+    leak.add_argument('--findings', type=Path, required=True)
+    leak.add_argument('--derivable-after-ids', nargs='+', default=[], help='defects whose correction the paper lets a reader compute')
+    leak.set_defaults(run=_cmd_decoy_leak)
+
+    lift = commands.add_parser('score-memorization-lift', help='compare recall on original and blinded texts')
+    lift.add_argument('--papers', type=Path, required=True,
+                      help='JSON rows of answerKey, originalFindings and blindedFindings paths, optionally memorizedCanary')
+    lift.set_defaults(run=_cmd_lift)
+    for command in (leak, lift):
+        command.add_argument('--out', type=Path)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -782,6 +1393,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pair.add_argument('--corrected-findings', type=Path, required=True)
     pair.add_argument('--out', type=Path)
     pair.set_defaults(run=_cmd_pair_diff)
+    _add_memorization_commands(commands)
 
     for command in (spot, verify, clean):
         command.add_argument('--out-dir', type=Path, required=True)
