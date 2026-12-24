@@ -28,7 +28,8 @@ if str(_EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(_EVAL_DIR))
 
 import adjudication_swap as swap  # noqa: E402
-import blue_ensemble  # noqa: E402
+import blue_ensemble  # noqa: E402  (also puts app/local on sys.path)
+from hosted_runtime.config import provider_for_model  # noqa: E402
 
 CLUSTERS_SCHEMA = 'falsify.adjudication-clusters.v1'
 META_SCHEMA = 'falsify.adjudication-sampling-meta.v1'
@@ -48,6 +49,11 @@ ANCHOR_KAPPA = 8.0
 _MIN_PATTERN = 5
 JEFFREYS_DRAWS = 4000
 _Z95 = 1.959964
+_FAMILY_ALIASES = {
+    'openai': 'gpt', 'gpt': 'gpt',
+    'anthropic': 'claude', 'claude': 'claude',
+    'agy-cli': 'gemini', 'gemini': 'gemini', 'google': 'gemini',
+}
 
 
 # --- claim signature -------------------------------------------------------
@@ -120,9 +126,23 @@ def _page_index(finding: dict):
     return None
 
 
+def _canonical_family(raw) -> str:
+    """One label per vendor, whether the run recorded a family, a provider or a model id."""
+    text = str(raw).strip().lower()
+    provider = provider_for_model(text)
+    if provider is not None:
+        return _FAMILY_ALIASES.get(provider, provider)
+    if text in _FAMILY_ALIASES:
+        return _FAMILY_ALIASES[text]
+    if text.startswith('gemini-'):
+        return 'gemini'
+    return text
+
+
 def _family(run: dict, run_id: str, finding: dict) -> str:
-    name = finding.get('modelFamily') or run.get('modelFamily') or run.get('model') or run_id
-    return str(name).strip().lower()
+    name = finding.get('modelFamily') or run.get('modelFamily') or run.get('model')
+    # A run id is not a model name: an unnamed run called "o1" is not an OpenAI run.
+    return _canonical_family(name) if name else str(run_id).strip().lower()
 
 
 def _member(run: dict, run_id: str, finding: dict) -> dict:
@@ -302,7 +322,7 @@ def _build_cluster(paper_hash: str, ranked: list[dict], run_count: int, family_t
         'totalFamilyCount': family_total,
         # Most supporting runs that any single family contributed.
         'withinFamilyReplication': max(runs_by_family.values()),
-        'singleFamilyOnly': run_count > 1 and family_total == 1,
+        'singleFamilyOnly': family_total == 1,
         'runCount': run_count,
         'supportingRunCount': len({item['rater'] for item in ranked}),
         'championPresent': any(member['isChampion'] for member in members),

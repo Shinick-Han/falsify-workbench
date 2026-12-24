@@ -206,6 +206,45 @@ class ClusterTests(unittest.TestCase):
         (cluster,) = mod.cluster_paper_findings(PAPER, [*same, _run('r9', model='claude')])
         self.assertEqual((cluster['agreementRatio'], cluster['supportingRunCount']), (0.5, 3))
 
+    def test_labels_providers_and_model_ids_of_one_vendor_are_one_family(self):
+        finding = _finding('F-1', 'the mean age was 41.2 years')
+        cases = {
+            'claude': [{'model': 'claude-opus-5-5'}, {'model': 'claude-fable-5-2'}, {'model': 'claude'},
+                       {'modelFamily': 'anthropic'}],
+            'gpt': [{'modelFamily': 'GPT'}, {'model': 'o3-mini'}, {'model': 'gpt-6.3-astra'}, {'modelFamily': 'openai'}],
+            'gemini': [{'model': 'gemini-4-neon'}, {'model': 'gemini-2.5-pro'}, {'modelFamily': 'agy-cli'},
+                       {'modelFamily': 'google'}],
+        }
+        for family, names in cases.items():
+            runs = [_run(f'r{i}', finding, **name) for i, name in enumerate(names)]
+            (cluster,) = mod.cluster_paper_findings(PAPER, runs)
+            self.assertEqual((cluster['families'], cluster['totalFamilyCount']), ([family], 1))
+            self.assertEqual(mod._stratum_of(cluster), 'contested')
+
+    def test_three_families_in_four_runs_agree_unanimously(self):
+        finding = _finding('F-1', 'the mean age was 41.2 years')
+        models = ['claude-opus-5-5', 'claude-fable-5-2', 'gpt-6.3-astra', 'gemini-4-neon']
+        runs = [_run(f'r{i}', finding, model=model) for i, model in enumerate(models)]
+        (cluster,) = mod.cluster_paper_findings(PAPER, runs)
+        self.assertEqual((cluster['totalFamilyCount'], cluster['agreementRatio']), (3, 1.0))
+        self.assertEqual(mod._stratum_of(cluster), 'high_consensus')
+        # One silent Claude run does not cost Claude its vote.
+        (cluster,) = mod.cluster_paper_findings(PAPER, [_run('r0', model=models[0]), *runs[1:]])
+        self.assertEqual((cluster['agreementRatio'], mod._stratum_of(cluster)), (1.0, 'high_consensus'))
+
+    def test_unnamed_run_keeps_its_run_id_as_family(self):
+        finding = _finding('F-1', 'the mean age was 41.2 years')
+        (cluster,) = mod.cluster_paper_findings(PAPER, [_run('o1', finding), _run('r2', finding, model='gpt-6.3-astra')])
+        self.assertEqual((cluster['families'], cluster['totalFamilyCount']), (['gpt', 'o1'], 2))
+
+    def test_a_single_run_is_never_high_consensus(self):
+        finding = _finding('F-1', 'the mean age was 41.2 years')
+        for flags, stratum in (({}, 'contested'), ({'isChampion': True}, 'rank_decider')):
+            (cluster,) = mod.cluster_paper_findings(PAPER, [_run('r1', finding, model='claude-opus-5-5', **flags)])
+            self.assertEqual((cluster['runCount'], cluster['totalFamilyCount']), (1, 1))
+            self.assertTrue(cluster['singleFamilyOnly'] and cluster['contested'])
+            self.assertEqual(mod._stratum_of(cluster), stratum)
+
     def test_auto_refuted_goes_to_contested_before_rank_decider(self):
         refutation = {'status': 'auto_refuted_candidate', 'reason': 'x'}
         live = _finding('F-1', 'the mean age was 41.2 years', refutation=refutation)
