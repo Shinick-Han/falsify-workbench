@@ -79,14 +79,14 @@ class SingleCode(unittest.TestCase):
     def test_code_priority_isolation_and_round_trip(self):
         for budget, two_pass, calls in [(1, True, 1), (2, True, 2), (3, False, 2), (3, True, 3)]:
             data = request(paper(chars=1500), max_calls=budget)
-            factory, observed = Mock(), []
+            factory, observed, progress = Mock(), [], []
             opts = dict(two_pass=two_pass, code_verify=True)
             self.assertEqual(blue.validate_request(data, **opts)[1], calls)
             def response(*args):
                 return reply(dict(ITEM), dict(ITEM, id='f2', findingType='D3'))
             engine = factory.return_value
             engine.infer.side_effect = engine.infer_visual.side_effect = response
-            result = blue.run_review(data, Mock(), threading.Event(), hosted_factory=factory, **opts, **VISUAL,
+            result = blue.run_review(data, progress.append, threading.Event(), hosted_factory=factory, **opts, **VISUAL,
                                      sensor_advisory='HINT', code_verifier=code_check, on_model_result=observed.append)
             cov = result['coverage']
             self.assertEqual((cov['calls'], cov['requiredCalls'], len(observed)), (calls,) * 3)
@@ -100,6 +100,12 @@ class SingleCode(unittest.TestCase):
             self.assertEqual(engine.infer_visual.call_count, calls - 1)
             self.assertEqual(result['findings'][0]['codeVerification'], META)
             self.assertNotIn('codeVerification', result['findings'][1])
+            if budget == 2:
+                self.assertEqual(cov['verifyPass']['skippedReason'], 'budget_exhausted')
+            elif two_pass:
+                self.assertTrue(cov['verifyPass']['applied'])
+                phases = [p['phase'] for p in progress]
+                self.assertLess(phases.index('verifying'), phases.index('code_verifying'))
 
     @patch.dict(os.environ, {'HOSTED_AI_PROMPT_CHARS': '145000'})
     def test_after_hosted_batches_and_structured_reread(self):
@@ -112,12 +118,14 @@ class SingleCode(unittest.TestCase):
             calls = len(first) + 2
             data = request(segments, evidence=structured, max_calls=calls)
             factory = Mock()
-            factory.return_value.infer.side_effect = first + [reply(), reply(dict(ITEM))]
+            factory.return_value.infer.side_effect = first + [reply(dict(ITEM, rationale='Revised Pass-2 rationale.')), reply()]
             with patch('paper_evidence_blue.context_for_review', return_value=STRUCTURED):
                 result = blue.run_review(data, Mock(), threading.Event(), hosted_factory=factory,
                                          two_pass=True, code_verify=True, code_verifier=code_check)
             self.assertEqual(result['coverage']['calls'], calls)
-            self.assertEqual(result['findings'][0]['codeVerification'], META)
+            active = result['findings'][0]
+            self.assertEqual((active['rationale'], active['verdictLabel']), ('Revised Pass-2 rationale.', '아님'))
+            self.assertEqual(active['codeVerification'], META)
             self.assertTrue(result['coverage']['verifyPass']['applied'])
             self.assertEqual('reread' in result['coverage'], structured)
 
@@ -143,7 +151,7 @@ class TeamRun(unittest.TestCase):
         return team.run_team_review(self.data, self.progress.append, self.cancelled, available_models=MODELS,
                                     efforts=('high',), **options)
 
-    def test_parallel_then_code_then_adjudication(self):
+    def test_parallel_then_adjudication_then_code(self):
         barrier = threading.Barrier(3, timeout=5)
         seen = {}
         def respond(prompt, schema, images=()):
@@ -161,7 +169,7 @@ class TeamRun(unittest.TestCase):
                 self.assertNotIn('HINT-', prompt)
                 self.assertIn('Adversarial verification', prompt)
                 self.assertEqual(images, VISUAL['visual_images'])
-                result = reply(dict(ITEM, id='t1'))
+                result = reply(dict(ITEM, id='t1', rationale='Team verifier reworded rationale.'))
             return dict(result, request_id=role, usage={'inputTokens' if images else 'input_tokens': 2})
         self.engine.infer.side_effect = self.engine.infer_visual.side_effect = respond
         original = copy.deepcopy(self.data)
@@ -174,6 +182,7 @@ class TeamRun(unittest.TestCase):
         info = cov['teamUp']
         self.assertEqual((info['rawUnionCount'], info['clusteredCount'], info['finalCount']), (3, 1, 1))
         self.assertTrue(info['heterogeneous'] and can_score_result(result))
+        self.assertEqual(result['findings'][0]['rationale'], 'Team verifier reworded rationale.')
         self.assertEqual(result['findings'][0]['codeVerification'], META)
         self.assertEqual(result['usage'], {'inputTokens': 10})
         self.assertEqual(result['provider']['requestId'], 'tail')
@@ -185,6 +194,21 @@ class TeamRun(unittest.TestCase):
         completed = [p['completedCalls'] for p in self.progress]
         self.assertEqual(completed, sorted(completed))
         self.assertEqual((completed[-1], cov['calls'], cov['requiredCalls']), (5, 5, 5))
+        phases = [p['phase'] for p in self.progress]
+        self.assertLess(phases.index('verifying'), phases.index('code_verifying'))
+
+    def test_team_verifier_observed_not_overwritten_by_code_verify(self):
+        def build(*args, model, **kwargs):
+            def infer(prompt, schema):
+                return dict(reply() if prompt == 'CHECK' else reply(dict(ITEM, id='t1')), provider_model=model)
+            return Mock(infer=Mock(side_effect=infer))
+        self.factory.side_effect = build
+        with patch('cli_broker.CliBrokerBackend', self.factory):
+            result = self.review(cli_socket='mock', code_verify=True, code_verifier=code_check)
+        verify = result['coverage']['verifyPass']
+        self.assertEqual(self.factory.call_args.kwargs['model'], GPT)
+        self.assertEqual((verify['verifierModelRequested'], verify['verifierModelObserved']), (CLAUDE, CLAUDE))
+        self.assertEqual(result['findings'][0]['codeVerification'], META)
 
     def test_refutation_is_a_preserved_proposal_only_when_applied(self):
         # The team verifier receives the whole paper when it fits.

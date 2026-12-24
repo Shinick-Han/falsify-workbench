@@ -2,6 +2,7 @@
 import json
 import hashlib
 import re
+from functools import partial
 from harness_adapter import cli_failure
 from harness import resolve, guidance, backend, model_label, builtin, record, selection
 from red_service import (CodexBackend, ClaudeBackend, strict_object, STRING, EVIDENCE, SCAN,
@@ -1203,7 +1204,7 @@ def _skipped_code(reason):
                 confirmed=0, consistent=0, conditional=0, not_evaluable=0, skipped=0, errors=0)
 
 
-def _verify_code(findings, segments, invoke, room, verifier, reason, cancelled, check_cancelled):
+def _verify_code(findings, segments, invoke, room, verifier, reason, cancelled, check_cancelled, *, refuted_out=None):
     if reason:
         return _skipped_code(reason)
     if verifier is None:
@@ -1213,11 +1214,12 @@ def _verify_code(findings, segments, invoke, room, verifier, reason, cancelled, 
     finally:
         check_cancelled()
     findings[:] = checked
+    if refuted_out:
+        meta = {f['id']: f['codeVerification'] for f in findings if isinstance(f.get('codeVerification'), dict)}
+        for f in refuted_out:
+            if f['id'] in meta:
+                f['codeVerification'] = meta[f['id']]
     return coverage
-
-
-def _claim_key(f):
-    return tuple(_norm_ws(f.get(k) or '') for k in ('findingType', 'quote', 'rationale'))
 
 
 def _adjudicate(parts, segments, allow_occ, limits, prompt, schema, invoke, room, coverage, *, refuted_out=None,
@@ -1225,15 +1227,8 @@ def _adjudicate(parts, segments, allow_occ, limits, prompt, schema, invoke, room
     from hosted_runtime.blue_verifier import verify_findings
     def partition(reply, delivered):
         return _final_partition(reply, segments, delivered, allow_occ, limits)
-    def key(f):
-        return f['id'], f['segmentId'], tuple(f.get('span') or ()), _claim_key(f)
-    meta = {key(f): f['codeVerification'] for f in parts[0] if isinstance(f.get('codeVerification'), dict)}
-    result = verify_findings(parts, partition, prompt, schema, invoke, room, coverage, segments=segments,
-                             refuted_out=refuted_out, **options)
-    for f in result[0]:
-        if key(f) in meta:
-            f['codeVerification'] = meta[key(f)]
-    return result
+    return verify_findings(parts, partition, prompt, schema, invoke, room, coverage, segments=segments,
+                           refuted_out=refuted_out, **options)
 
 
 def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_factory=ClaudeBackend,
@@ -1257,7 +1252,7 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
     calls = 0
     usage_totals = {}
     provider_state = {'request_id': None, 'models': set(), 'verified_citations': verified_citations}
-    def accumulate(result):
+    def accumulate(result, *, verifying=False):
         if on_model_result is not None:
             on_model_result(result)
         for key, value in (result.get('usage') or {}).items():
@@ -1267,7 +1262,7 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
             provider_state['request_id'] = result['request_id']
         if isinstance(result.get('provider_model'), str):
             provider_state['models'].add(result['provider_model'])
-            if verify_pass.get('attempted'):
+            if verifying:
                 verify_pass['verifierModelObserved'] = result['provider_model']
     policy, external = _blue_policy(harness, structured)
     final = _blue_final_instruction(limits)
@@ -1314,7 +1309,7 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         calls += 1
         try:
             return _invoke_blue_call(engine_override or engine, prompt, call_schema, call_images, call_refs,
-                                     cancelled, limits, on_result=accumulate)
+                                     cancelled, limits, on_result=partial(accumulate, verifying=phase == 'verifying'))
         except ReviewCancelled as error:
             accumulate(dict(usage=error.usage, request_id=error.request_id))
             provider_state['models'].update(error.models)
@@ -1330,24 +1325,33 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         def verify_call(*args, **kwargs):
             override = _build_verifier_engine() if verifier_selection else None
             return invoke(*args, **kwargs, engine_override=override)
-        if code_verify:
-            reason = _skip_reason(status, parts[0], calls >= budget)
-            code_cov.update(_verify_code(parts[0], data['segments'], code_invoke, max_prompt, code_verifier,
-                                         reason, cancelled, check_cancelled))
-        result = parts
-        if two_pass:
+        def run_code(findings):
+            reason = _skip_reason(status, findings, calls >= budget)
+            code_cov.update(_verify_code(findings, data['segments'], code_invoke, max_prompt, code_verifier,
+                                         reason, cancelled, check_cancelled, refuted_out=refuted))
+        def run_verify(current):
             single = mode == 'legacy' and len(chunks) == 1
-            verify_pass.update(attempted=False, applied=False, pass1Count=len(parts[0]), pass2Count=0)
-            reason = _skip_reason(status, parts[0], calls >= budget)
+            verify_pass.update(attempted=False, applied=False, pass1Count=len(current[0]), pass2Count=0)
+            reason = _skip_reason(status, current[0], calls >= budget)
             if reason:
                 verify_pass['skippedReason'] = 'budget_1' if single and budget == 1 else reason
-            else:
-                result = _adjudicate(parts, data['segments'], allow_occ, limits, first[0] if single else None,
-                                     schema, verify_call, max_prompt - (label_chars if single else 0), verify_pass,
-                                     refuted_out=refuted, policy=policy, final=final,
-                                     cross_family=bool(verifier_selection),
-                                     verified_citations=provider_state['verified_citations'],
-                                     requested=(verifier_selection or selection(harness))['model'])
+                return current
+            return _adjudicate(current, data['segments'], allow_occ, limits, first[0] if single else None,
+                               schema, verify_call, max_prompt - (label_chars if single else 0), verify_pass,
+                               refuted_out=refuted, policy=policy, final=final,
+                               cross_family=bool(verifier_selection),
+                               verified_citations=provider_state['verified_citations'],
+                               requested=(verifier_selection or selection(harness))['model'])
+        result = parts
+        # Code checks the claims Pass-2 settled on; with one spare call, code goes first.
+        if two_pass and code_verify and budget - calls >= 2:
+            result = run_verify(result)
+            run_code(result[0])
+        else:
+            if code_verify:
+                run_code(result[0])
+            if two_pass:
+                result = run_verify(result)
         required = calls
         progress({'completedCalls': calls, 'requiredCalls': required, 'phase': 'finalizing'})
         return result

@@ -19,6 +19,7 @@ import paper_external_grounding as grounding
 import schema_wire
 from paper_evidence import EvidenceStore
 from hosted_runtime import blue_sensor_bridge as bridge
+from hosted_runtime.blue_code_verify import NUMERIC_CHECK_SCHEMA, _PROMPT
 from hosted_runtime.blue_verifier import _verify_schema
 
 
@@ -233,18 +234,50 @@ class VerificationTests(unittest.TestCase):
         self.assertIn('only when the delivered paper explicitly states an adjustment', prompt)
         self.assertIn('never assume an unstated adjustment', prompt)
 
-    def test_code_verification_reattaches_only_to_the_same_claim(self):
-        def check(findings, segments, invoke, **kwargs):
-            findings[0]['codeVerification'] = dict(status='confirmed')
-            return findings, dict(attempted=True, applied=True)
-        first = dict(finding(findingType='D1'), rationale='The p value 0.04 is wrong.')
-        for changes, kept in [({}, True), (dict(rationale='The  p value\n0.04 is wrong.'), True),
-                              (dict(rationale='The N value 0.04 is wrong.'), False), (dict(findingType='D3'), False)]:
+    def test_code_verification_runs_after_pass2_on_revised_claims(self):
+        first = finding(findingType='D1', verdictLabel='아님')
+        first['rationale'] = 'The p value 0.04 is wrong.'
+        check = dict.fromkeys(NUMERIC_CHECK_SCHEMA['properties']['checks']['items']['properties'])
+        check.update(findingId='f1', op='sum', values=[0.4, 0.5], reported=0.3, reportedDecimals=1)
+        code = dict(reply(), response=dict(checks=[check]))
+        def code_prompt():
+            return json.loads(self.engine.infer.call_args.args[0].removeprefix(_PROMPT))
+        for changes, verified in [({}, True), (dict(rationale='The  p value\n0.04 is wrong.'), True),
+                                  (dict(rationale='The table total disagrees with the stated accuracy.'), True),
+                                  (dict(rationale='The N value 0.04 is wrong.'), True), (dict(findingType='D3'), False)]:
             with self.subTest(changes=changes):
+                self.engine.infer.reset_mock()
                 result = self.review(reply(copy.deepcopy(first)), reply(dict(copy.deepcopy(first), **changes)),
-                                     code_verify=True, code_verifier=check)
-                self.assertTrue(result['coverage']['verifyPass']['applied'])
-                self.assertEqual('codeVerification' in result['findings'][0], kept)
+                                     copy.deepcopy(code), code_verify=True)
+                active, = result['findings']
+                coverage = result['coverage']
+                self.assertTrue(coverage['verifyPass']['applied'])
+                self.assertEqual('codeVerification' in active, verified)
+                self.assertEqual(self.engine.infer.call_count, 2 + verified)
+                if verified:
+                    self.assertEqual(active['codeVerification']['status'], 'confirmed')
+                    self.assertEqual(coverage['codeVerify']['confirmed'], 1)
+                    candidate, = code_prompt()['candidates']
+                    self.assertEqual(candidate['rationale'], changes.get('rationale', first['rationale']))
+                    self.assertEqual(active['rationale'], candidate['rationale'])
+                else:
+                    self.assertEqual(coverage['codeVerify']['skippedReason'], 'no_numeric_candidates')
+        with self.subTest('the code model is not reported as the verifier'), \
+                patch.dict(os.environ, {'HOSTED_AI_MODELS': 'claude-sonnet-5-5,gpt-5'}):
+            result = self.review(reply(copy.deepcopy(first)), dict(reply(copy.deepcopy(first)), provider_model='v1'),
+                                 copy.deepcopy(code), code_verify=True, openai_factory=self.factory,
+                                 verifier_selection=dict(model='gpt-5', effort='high'))
+            self.assertEqual(result['provider']['models'], ['m1', 'v1'])
+            self.assertEqual(result['findings'][0]['codeVerification']['status'], 'confirmed')
+            self.assertEqual(result['coverage']['verifyPass']['verifierModelObserved'], 'v1')
+        with self.subTest('a refuted candidate carries the same check'):
+            self.data = request(with_methods(self.data['segments']))
+            result = self.review(reply(copy.deepcopy(first)), refuting(), copy.deepcopy(code), code_verify=True)
+            active, = result['findings']
+            self.assertEqual(active['refutation']['status'], 'auto_refuted_candidate')
+            self.assertEqual(active['codeVerification']['status'], 'confirmed')
+            self.assertEqual(result['refutedCandidates'][0]['codeVerification'], active['codeVerification'])
+            self.assertEqual(result['refutedCandidates'], [dict(active, verdictLabel='아님')])
 
     def test_blind_projection_dynamic_cap_keep_beats_refutation_and_omission_restores(self):
         items = [dict(finding(), id=str(i), verdictLabel='아님', severity='불일치', findingType='D1',

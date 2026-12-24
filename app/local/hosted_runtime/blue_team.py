@@ -193,7 +193,7 @@ def _tail(data, parts, picks, selection, acc, budget, factories, visual, coverag
         acc.tail_calls += 1
         def observe(result):
             acc.add_result(result)
-            if segment_ids:
+            if phase == 'verifying':
                 verify['verifierModelObserved'] = result.get('provider_model')
         try:
             return blue._invoke_blue_call(engine, prompt, call_schema, images, None, acc.cancelled, limits, observe)
@@ -203,28 +203,36 @@ def _tail(data, parts, picks, selection, acc, budget, factories, visual, coverag
             acc.check(str(error))
         finally:
             acc.check()
-    def skip():
-        return blue._skip_reason('ok', parts[0], acc.calls >= budget)
-    if code_verify:
+    def run_code(findings):
         numeric = picks['numeric_math']
         code_call = partial(invoke, numeric['model'], numeric['effort'])
-        coverage['codeVerify'] = blue._verify_code(parts[0], segments, code_call, room, code_verifier,
-                                                   skip(), acc.cancelled, acc.check)
-    if reason := skip():
-        verify['skippedReason'] = reason
-        return parts
-    majority = Counter(provider_for_model(p['model']) for p in picks.values()).most_common(1)[0][0]
-    model, effort, cross = select_team_verifier(**selection, majority_family=majority)
-    occ = data.get('allowOccurrenceTargeting') is True
-    policy, _ = blue._blue_policy(data['harness'], blue.paper_context(data))
-    schema, final = blue.result_schema(limits, occ), blue._blue_final_instruction(limits)
-    # The whole paper when it fits; otherwise None lets the verifier pick the candidates' neighbourhood.
-    prompt = policy + final + json.dumps({'segments': segments}, ensure_ascii=False)
-    if len(prompt) + len(_verification_suffix(schema, parts[0])) > room:
-        prompt = None
-    return blue._adjudicate(parts, segments, occ, limits, prompt, schema, partial(invoke, model, effort), room, verify,
-                            policy=policy, final=final, requested=model, cross_family=cross, refuted_out=refuted_out,
-                            verified_citations=verified_citations)
+        reason = blue._skip_reason('ok', findings, acc.calls >= budget)
+        coverage['codeVerify'] = blue._verify_code(findings, segments, code_call, room, code_verifier,
+                                                   reason, acc.cancelled, acc.check, refuted_out=refuted_out)
+    def run_verify(current):
+        if reason := blue._skip_reason('ok', current[0], acc.calls >= budget):
+            verify['skippedReason'] = reason
+            return current
+        majority = Counter(provider_for_model(p['model']) for p in picks.values()).most_common(1)[0][0]
+        model, effort, cross = select_team_verifier(**selection, majority_family=majority)
+        occ = data.get('allowOccurrenceTargeting') is True
+        policy, _ = blue._blue_policy(data['harness'], blue.paper_context(data))
+        schema, final = blue.result_schema(limits, occ), blue._blue_final_instruction(limits)
+        # The whole paper when it fits; otherwise None lets the verifier pick the candidates' neighbourhood.
+        prompt = policy + final + json.dumps({'segments': segments}, ensure_ascii=False)
+        if len(prompt) + len(_verification_suffix(schema, current[0])) > room:
+            prompt = None
+        return blue._adjudicate(current, segments, occ, limits, prompt, schema, partial(invoke, model, effort), room,
+                                verify, policy=policy, final=final, requested=model, cross_family=cross,
+                                refuted_out=refuted_out, verified_citations=verified_citations)
+    # Same order as the single review: code checks the final claims unless only one call is spare.
+    if code_verify and budget - acc.calls >= 2:
+        result = run_verify(parts)
+        run_code(result[0])
+        return result
+    if code_verify:
+        run_code(parts[0])
+    return run_verify(parts)
 
 
 def _combine(data, results, picks, acc, tail):
