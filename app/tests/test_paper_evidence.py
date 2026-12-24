@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
 import paper_evidence as pe
 import paper_evidence_http as http
+import paper_evidence_text as pet
 import pymupdf
 
 sha = lambda data: hashlib.sha256(data).hexdigest()
@@ -461,6 +462,114 @@ class EvidenceStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 self.store.prepare(raw, sha(raw))
             self.assertEqual(caught.exception.args[0], 'over_budget')
+
+
+LEFT, RIGHT = 50, 320
+
+
+def text_pdf(*pages):
+    """One PDF page per list of (x, baseline y, text) lines."""
+    doc = pymupdf.open()
+    for lines in pages:
+        page = doc.new_page(width=595, height=842)
+        for x, y, text in lines:
+            page.insert_text((x, y), text, fontsize=9)
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def ref_lines_of(*texts):
+    return [(0, [50.0, 10.0 * n, 200.0, 10.0 * n + 9], text, 'left') for n, text in enumerate(texts)]
+
+
+class ReferenceLayoutTests(unittest.TestCase):
+    def setUp(self):
+        self.store = pe.EvidenceStore()
+
+    def prepared(self, *pages):
+        data = text_pdf(*pages)
+        return self.store.prepare(data, sha(data))['paperId']
+
+    def refs(self, *pages):
+        listed = pet.list_references(self.prepared(*pages), limit=200, store=self.store)
+        return {ref['index']: ref for ref in listed['references']}
+
+    def left_refs(self):
+        return [(LEFT, 100, 'Body text of the left column.'), (LEFT, 400, 'References'),
+                (LEFT, 425, '1. Alpha A. First study. 2001.'), (LEFT, 450, '2. Beta B. Second study. 2002.'),
+                (LEFT, 475, '3. Gamma G. Third study. 2003.')]
+
+    def test_horizontal_split_skips_the_upper_right_section(self):
+        # Heading top is 400 - 9.675; the first lower-right line sits 4.1 pt above it.
+        refs = self.refs(self.left_refs() + [
+            (RIGHT, 100, 'Author Contributions'), (RIGHT, 125, '1. Analysis workflow.'),
+            (RIGHT, 150, 'Author, A. wrote the paper.'),
+            (RIGHT, 395.9, '4. Delta D. Fourth study. 2004.'), (RIGHT, 425, '5. Epsilon E. Fifth study. 2005.'),
+            (RIGHT, 450, '6. Zeta Z. Sixth study. 2006.')])
+        self.assertEqual(list(refs), [1, 2, 3, 4, 5, 6])
+        self.assertEqual(refs[3]['rawText'], 'Gamma G. Third study. 2003.')
+        self.assertEqual(refs[4]['rawText'], 'Delta D. Fourth study. 2004.')
+
+    def test_continuous_flow_keeps_the_doi_and_stops_at_the_appendix(self):
+        refs = self.refs(self.left_refs() + [
+            (RIGHT, 100, 'doi:10.1000/third.3'), (RIGHT, 125, 'Appendix'), (RIGHT, 150, '1. Collect data'),
+            (RIGHT, 175, '2. Clean data'), (RIGHT, 200, '3. Model data'), (RIGHT, 225, '4. Analyze data')])
+        self.assertEqual(list(refs), [1, 2, 3])
+        self.assertEqual(refs[3]['doi'], '10.1000/third.3')
+
+    def test_appendix_list_without_a_wrapped_doi_is_not_a_reference(self):
+        refs = self.refs(self.left_refs() + [
+            (RIGHT, 100, 'Appendix'), (RIGHT, 125, '1. Collect data'), (RIGHT, 150, '4. Analyze data')])
+        self.assertEqual(list(refs), [1, 2, 3])
+
+    def test_continuous_flow_without_heading_keeps_the_doi(self):
+        refs = self.refs(self.left_refs() + [
+            (RIGHT, 100, 'doi:10.1000/third.3'), (RIGHT, 425, '4. Delta D. Fourth study. 2004.')])
+        self.assertEqual(list(refs), [1, 2, 3, 4])
+        self.assertEqual(refs[3]['doi'], '10.1000/third.3')
+
+    def test_page_number_footers_go_and_hanging_indent_markers_stay(self):
+        for footer in ([], [(LEFT + 60, 815, 'Journal of Examples')]):
+            # The number is drawn last so that it stays a text block of its own.
+            pages = [footer + [(LEFT, 100, f'Body of page {n}.'), (LEFT, 815, f'{n}.')] for n in (1, 2)]
+            pages.append(footer + [(LEFT, 100, 'References'), (LEFT, 125, '1. Alpha A. First study. 2001.'),
+                                   (LEFT, 815, '2.')])
+            pid = self.prepared(*pages)
+            for index in range(3):
+                text = pet.read_page_text(pid, index, section_only=True, store=self.store)['text']
+                self.assertNotRegex(text, r'(?m)^\d+\.$|Journal of Examples')
+            listed = pet.list_references(pid, store=self.store)['references']
+            self.assertEqual([(r['index'], r['rawText']) for r in listed], [(1, 'Alpha A. First study. 2001.')])
+            with pymupdf.open(stream=text_pdf(*pages), filetype='pdf') as doc:
+                self.assertEqual([ln[2] for ln in pet._collect_ref_lines(doc)[0]], ['1. Alpha A. First study. 2001.'])
+        body = [(LEFT, 60 + 40 * n, f'{n}. Author {n}. Study. 2001.') for n in range(1, 17)]
+        refs = self.refs([(LEFT, 100, 'Body.'), (LEFT, 790, '1.')], [(LEFT, 100, 'Body.'), (LEFT, 790, '2.')],
+                         [(LEFT + 20, 790, 'Rho R. Seventeenth study. 2017.'), (LEFT, 60, 'References')] + body
+                         + [(LEFT, 790, '17.')])
+        self.assertEqual(list(refs), list(range(1, 18)))
+        self.assertEqual(refs[17]['rawText'], 'Rho R. Seventeenth study. 2017.')
+
+    def test_volume_number_line_does_not_skip_a_reference(self):
+        entries = pet._parse_numbered_refs(
+            ref_lines_of('1. Book vol.', '3.', '2. Real B', '3. Real C', '4. Real D'))
+        self.assertEqual([e['index'] for e in entries], [1, 2, 3, 4])
+        self.assertEqual(entries[0]['parts'], ['Book vol.', '3.'])
+
+    def test_one_missing_number_does_not_swallow_the_rest(self):
+        for missing in (4, 101):
+            lines = [(0, [60.0 - 5 * len(str(n)), 10.0 * n, 200.0, 10.0 * n + 9], f'{n}. Study {n}', 'left')
+                     for n in range(1, 106) if n != missing]
+            entries = pet._parse_numbered_refs(lines)
+            self.assertEqual([e['index'] for e in entries], [n for n in range(1, 106) if n != missing])
+            self.assertTrue(all(e['parts'] == [f"Study {e['index']}"] for e in entries))
+
+    def test_bracket_range_and_number_only_lines(self):
+        entries = pet._parse_numbered_refs(ref_lines_of('[0] Zero', '[501] Large'))
+        self.assertEqual([(e['index'], e['parts']) for e in entries], [(0, ['Zero']), (501, ['Large'])])
+        entries = pet._parse_numbered_refs(ref_lines_of('1.', 'Body on the next line', '2.', '3. Next'))
+        self.assertEqual([(e['index'], e['parts']) for e in entries],
+                         [(1, ['Body on the next line']), (2, []), (3, ['Next'])])
 
 
 if __name__ == '__main__':

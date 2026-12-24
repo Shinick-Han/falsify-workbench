@@ -1,6 +1,7 @@
 """Read-only native PDF text, search, and bibliography extraction backed by EvidenceStore."""
 import re
 import statistics
+from itertools import takewhile
 
 import pymupdf
 
@@ -25,6 +26,7 @@ _POST_REF_HEADING = re.compile(
     r')\s*:?\s*$|^\s*publisher[\u2019\']s\s+note\b',
     re.IGNORECASE,
 )
+_APPENDIX_HEADING = re.compile(r'^\s*(?:[A-Z0-9]+(?:\.\d+)*\.?\s+)?(appendix(?:\s+[A-Z0-9]+)?|부록)\s*:?\s*$', re.IGNORECASE)
 _SECTION_HINT = re.compile(
     r'^\s*(?:\d+(?:\.\d+)*\.?\s+)?(abstract|introduction|background|methods?|materials?\s+and\s+methods?|results?|discussion|conclusions?|references|bibliography|acknowledgements?|appendix|서론|방법|결과|고찰|결론|참고\s*문헌)\b',
     re.IGNORECASE,
@@ -327,24 +329,84 @@ def search_text(paper_id, query, limit=20, case_sensitive=False, store=None):
     }
 
 
+def _is_paired_ref_marker(blk, kept_blocks):
+    """True for a lone hanging-indent number such as "17." with surviving text to its right."""
+    txt, bbox = blk['text'].strip(), blk['bbox']
+    m = None if _PAGE_NUMBER.match(txt) else _BRACKET_REF.match(txt) or _DOT_REF.match(txt)
+    if m is None or (m.group(2) or '').strip():
+        return False
+    return any(o['bbox'][1] < bbox[3] and bbox[1] < o['bbox'][3] and o['bbox'][0] > bbox[2] for o in kept_blocks)
+
+
+def _strip_ref_furniture(blocks, page_height, repeated_keys):
+    kept = _strip_furniture(blocks, page_height, repeated_keys)
+    kept_ids = {id(blk) for blk in kept}
+    return [blk for blk in blocks if id(blk) in kept_ids or _is_paired_ref_marker(blk, kept)]
+
+
+def _ref_marker_num(txt):
+    m = _BRACKET_REF.match(txt) or _DOT_REF.match(txt)
+    num = int(m.group(1)) if m else 0
+    return num if 1 <= num <= 500 else None
+
+
+def _upper_right_continues_refs(upper, ref_y):
+    """True when right-column text before the next number still belongs to the bibliography flow."""
+    first_post = next((i for i, (_, t) in enumerate(upper) if _POST_REF_HEADING.match(t)), None)
+    if any(_DOI.search(t) or 'http' in t.lower() for _, t in upper[:first_post]):
+        return True
+    if first_post is None:
+        return False
+    bbox, heading = upper[first_post]
+    if bbox[3] >= ref_y:
+        return True
+    return bool(_APPENDIX_HEADING.match(heading)) and any(_ref_marker_num(t) == 1 for _, t in upper[first_post + 1:])
+
+
+def _right_col_start_index(right_lines, ref_y, left_last_num):
+    """Index of the first right-column (bbox, text) line that continues refs begun at ref_y on the left."""
+    if left_last_num is None or not right_lines or right_lines[0][0][3] >= ref_y:
+        return 0
+    k = next((i for i, (_, t) in enumerate(right_lines) if _ref_marker_num(t) == left_last_num + 1), None)
+    if not k or _upper_right_continues_refs(right_lines[:k], ref_y):
+        return 0
+    upper_has_heading = any(
+        (_POST_REF_HEADING.match(t) or _SECTION_HINT.match(t)) and b[3] < ref_y for b, t in right_lines[:k])
+    return k if upper_has_heading or right_lines[k][0][3] >= ref_y else 0
+
+
+def _lines_after_ref_heading(lines, head):
+    """Page lines after the heading, minus right-column text above a mid-page left-column start."""
+    _page, ref_bbox, _txt, column = lines[head]
+    rest = lines[head + 1:]
+    if column != 'left':
+        return rest
+    left = list(takewhile(lambda ln: not _POST_REF_HEADING.match(ln[2]), (ln for ln in rest if ln[3] == 'left')))
+    entries = iter_numbered_ref_entries(left, bracket_min=1, bracket_max=500)
+    right = [ln for ln in rest if ln[3] == 'right']
+    start = _right_col_start_index([(ln[1], ln[2]) for ln in right], ref_bbox[1], entries[-1][0] if entries else None)
+    skipped = {id(ln) for ln in right[:start]}
+    return [ln for ln in rest if id(ln) not in skipped]
+
+
 def _collect_ref_lines(doc):
     repeated = _repeated_furniture_keys(doc)
     ref_lines, capturing = [], False
     for idx in range(doc.page_count):
         raw_blocks, width, height = _extract_raw_blocks(doc[idx])
-        ordered = _order_blocks(_strip_furniture(raw_blocks, height, repeated), width)
-        for blk in ordered:
-            for ln in blk['lines']:
-                txt = ln['text'].strip()
-                if not txt:
-                    continue
-                if not capturing:
-                    if _REF_HEADING.match(txt):
-                        capturing = True
-                    continue
-                if _POST_REF_HEADING.match(txt):
-                    return ref_lines, True
-                ref_lines.append((idx, ln['bbox'], txt, blk['column']))
+        ordered = _order_blocks(_strip_ref_furniture(raw_blocks, height, repeated), width)
+        lines = [(idx, ln['bbox'], txt, blk['column'])
+                 for blk in ordered for ln in blk['lines'] if (txt := ln['text'].strip())]
+        if not capturing:
+            head = next((i for i, ln in enumerate(lines) if _REF_HEADING.match(ln[2])), None)
+            if head is None:
+                continue
+            capturing = True
+            lines = _lines_after_ref_heading(lines, head)
+        for ln in lines:
+            if _POST_REF_HEADING.match(ln[2]):
+                return ref_lines, True
+            ref_lines.append(ln)
     return ref_lines, capturing
 
 
@@ -356,29 +418,49 @@ def _extract_doi_year(text):
     return doi, year
 
 
-def _parse_numbered_refs(ref_lines):
-    entries, current, expected = [], None, None
-    for page_idx, _bbox, txt, _col in ref_lines:
-        bm = _BRACKET_REF.match(txt)
-        dm = None if bm else _DOT_REF.match(txt)
-        if bm:
-            num, body = int(bm.group(1)), bm.group(2).strip()
-        elif dm:
-            num, body = int(dm.group(1)), (dm.group(2) or '').strip()
-            if not (1 <= num <= 500 and (expected is None and num == 1 or num == expected)):
-                num = None
-        else:
-            num = None
-        if num is not None:
-            if current is not None:
-                entries.append(current)
-            current = {'index': num, 'pageIndex': page_idx, 'parts': [body] if body else []}
-            expected = num + 1
-        elif current is not None:
-            current['parts'].append(txt)
-    if current is not None:
-        entries.append(current)
+def _ref_candidates(ref_lines, bracket_min, bracket_max):
+    cands = []
+    for line_idx, (_page, _bbox, txt, _col) in enumerate(ref_lines):
+        bracket = _BRACKET_REF.match(txt)
+        m = bracket or _DOT_REF.match(txt)
+        if m is None:
+            continue
+        num = int(m.group(1))
+        low, high = (bracket_min, bracket_max) if bracket else (1, 500)
+        if num >= low and (high is None or num <= high):
+            cands.append((line_idx, bool(bracket), num, (m.group(2) or '').strip()))
+    return cands
+
+
+def _should_resync_dot(cands, pos, expected):
+    """Skip one missing number only when the sequence goes on past it before it ever shows up."""
+    num = cands[pos][2]
+    if expected is None or num != expected + 1:
+        return False
+    return next((c[2] for c in cands[pos + 1:] if c[2] in (expected, num + 1)), None) == num + 1
+
+
+def iter_numbered_ref_entries(ref_lines, *, bracket_min=0, bracket_max=None):
+    """Split reference lines into (index, pageIndex, [(page_idx, bbox, text), ...]) entries."""
+    cands = _ref_candidates(ref_lines, bracket_min, bracket_max)
+    entries, expected, pos = [], None, 0
+    for line_idx, (page_idx, bbox, txt, _col) in enumerate(ref_lines):
+        if pos < len(cands) and cands[pos][0] == line_idx:
+            _line, is_bracket, num, body = cands[pos]
+            accepted = is_bracket or num == (expected or 1) or _should_resync_dot(cands, pos, expected)
+            pos += 1
+            if accepted:
+                entries.append((num, page_idx, [(page_idx, bbox, body)] if body else []))
+                expected = num + 1
+                continue
+        if entries:
+            entries[-1][2].append((page_idx, bbox, txt))
     return entries
+
+
+def _parse_numbered_refs(ref_lines):
+    return [{'index': num, 'pageIndex': page_idx, 'parts': [text for _page, _bbox, text in items]}
+            for num, page_idx, items in iter_numbered_ref_entries(ref_lines, bracket_min=0, bracket_max=None)]
 
 
 def _looks_like_new_author_ref(current, bbox, txt, col_left):
