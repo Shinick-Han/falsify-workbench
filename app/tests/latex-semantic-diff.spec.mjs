@@ -5,7 +5,7 @@ import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {diffLatexProjects, expandLatexProject} from '../src/latex-semantic-diff.mjs';
+import {diffLatexProjects, expandLatexProject, printed} from '../src/latex-semantic-diff.mjs';
 
 const project = (main, others = {}, extra = {}) => ({mainPath: 'main.tex', ...extra,
   files: Object.entries({'main.tex': main, ...others}).map(([path, text]) => ({path, text}))});
@@ -145,6 +145,63 @@ test('before and after read as printed and keep their LaTeX', () => {
   assert.deepEqual(sides('\\ref{a}', '$x_{10}$'), [['\\ref{a}', undefined, 'x_{10}', '$x_{10}$']]);
   const [macro] = diff('\\newcommand{\\r}{40\\%}\\r', '\\newcommand{\\r}{45\\%}\\r').hunks;
   assert.deepEqual([macro.before, macro.beforeLatex, macro.beforeExpanded], ['40%', '40\\%', '40\\%']);
+});
+
+test('inline style is no part of a changed number and no change of its own', () => {
+  const raw = String.raw, share = [['text', '40%', '45%']];
+  for (const styled of [raw`{\bfseries 40\%}`, raw`{\bf 40\%}`, raw`{\color{red} 40\%}`, raw`{\color[rgb]{1,0,0}\itshape 40\%}`, raw`\textbf{rate 40\%}`,
+    raw`\textbf{40\% of X}`, raw`\textcolor{red}{40\%}`, raw`\textcolor[rgb]{1,0,0}{\textbf{\emph{40\%} x}}`, raw`$\mathbf{40\%}$`, raw`\num{40}\%`]) {
+    assert.deepEqual(changes(`a ${styled} b`, `a ${styled.replace('40', '45')} b`), share, styled);
+  }
+  for (const [before, after] of [[raw`\textbf{40\%}`, raw`{\bf 40\%}`], [raw`\textcolor{red}{\emph{a} b}`, 'a b'], [raw`$\mathbf{40}$`, '$40$'],
+    [raw`\begin{center}{\bf a}\end{center}`, raw`\begin{center}a\end{center}`], [raw`\textbf{\frac{1}{2}}`, raw`\frac{1}{2}`]]) {
+    assert.deepEqual(changes(before, after), [], before);
+  }
+  const {hunks: [{v1}]} = diff(raw`a {\bfseries 40\%} b`, 'a 45 b');
+  assert.deepEqual([v1.start, v1.end], [13, 17]);
+});
+
+test('style around arguments and scripts leaves their braces', () => {
+  const raw = String.raw;
+  for (const command of ['frac{1}', 'sqrt', 'cite', 'ref', 'label', 'footnote']) {
+    assert.deepEqual(changes(`\\${command}{40}`, '40').length, 1, command);
+    assert.deepEqual(printed(`\\${command}{\\textbf{40}}`), `\\${command}{40}`);
+    assert.deepEqual(printed(`\\${command}{\\bf 40}`), `\\${command}{40}`);
+  }
+  assert.deepEqual(changes(raw`\footnote{\bf 40}`, raw`\footnote{40}`), []);
+  assert.deepEqual(changes(raw`$x_{\bf 10}$`, '$x_{10}$'), []);
+  assert.deepEqual(changes(raw`$x^\mathrm{10}$`, '$x^{10}$'), []);
+  assert.deepEqual(changes(raw`$x^\mathrm{10}$`, '$x^10$'), [['text', 'x^{10}', 'x^10']]);
+  assert.equal(expand(raw`\textbf{a} {\bf b}`), raw`\textbf{a} {\bf b}`);
+});
+
+test('a changed macro after or inside style keeps its offset and text', () => {
+  const v1 = String.raw`\newcommand{\r}{40}\newcommand{\s}{\textbf{\r}} \textbf{a} {\bf b \r} \textcolor{red}{\s} \r`;
+  const {hunks} = diff(v1, v1.replace('{40}', '{45}'));
+  assert.deepEqual(hunks.map((h) => [h.kind, h.macroName, h.before, h.after]), Array(3).fill(['macro', 'r', '40', '45']));
+  assert.deepEqual(hunks.map((h) => h.useOffset), [v1.indexOf('b \\r') + 2, v1.lastIndexOf('\\s'), v1.lastIndexOf('\\r')]);
+  const styled = String.raw`\newcommand{\s}[1]{\textbf{#1}} \s{40}`;
+  assert.deepEqual(changes(styled, styled.replace('textbf', 'emph')), []);
+});
+
+test('money keeps its spaces in a diff, but not in the expanded text; a formula is never money', () => {
+  assert.deepEqual(changes('cost $40 to $50 now', 'cost $45 to $50 now'), [['text', '$40', '$45']]);
+  assert.deepEqual(changes('cost $40 to $50 now', 'cost $40 to $55 now'), [['text', '$50', '$55']]);
+  assert.deepEqual(changes('$1,000 and $2,000', '$1,500 and $2,000'), [['text', '$1,000', '$1,500']]);
+  assert.deepEqual(changes('$40 - $50', '$45 - $50'), [['text', '$40', '$45']]);
+  assert.deepEqual(changes('\\$40 to \\$50', '\\$45 to \\$50'), [['text', '$40', '$45']]);
+  assert.equal(expand('$40 to $50'), '$40to$50');
+  for (const formula of ['$x = 1$2', '\\(x = 1\\)2', '\\(40 to \\)50', '$40 + $50', '$40 to \\alpha $50', '$40 to $x']) {
+    assert.equal(changes(formula, 'gone')[0][1], printed(expand(formula)), formula);
+  }
+});
+
+test('printed drops style, paired math and escapes only', () => {
+  const raw = String.raw;
+  for (const [latex, text] of [[raw`{\bfseries 40\%}`, '40%'], [raw`$\mathbf{40\%}$`, '40%'], ['$40 to $50', '$40 to $50'], [raw`\$40 to \$50`, '$40 to $50'],
+    [raw`\item\textbf{A}\emph{b}`, raw`\item Ab`], [raw`{\bf a {\it b}}`, 'a b'], [raw`\\\textbf{4}`, raw`\\4`], [raw`\{\bf 4\}`, raw`\{\bf 4\}`]]) {
+    assert.equal(printed(latex), text);
+  }
 });
 
 test('a passage too different to line up is reported as coarse', () => {

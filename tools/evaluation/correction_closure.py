@@ -55,13 +55,41 @@ _HELD = r'(?:[^{}\\]|\\.)*'
 _GROUPING = re.compile(rf'(\\[A-Za-z@]+\*?(?:\[[^\]]*\])*(?:\{{{_HELD}\}})+|[\^_]\{{{_HELD}\}}|\\.)|\{{({_HELD})\}}', re.S)
 # $40 to $50 is money: a closing $ follows its formula directly and has no digit after it.
 _MATH = re.compile(r'(?<!\\)(\${1,2})(?=\S)((?:[^$\\]|\\.)+)(?<=\S)\1(?!\d)', re.S)
+# Commands that only change how their argument, or the rest of their group, looks.
+_STYLES = ('textbf|textit|emph|textrm|textsf|texttt|textnormal|textmd|textup|textsl|textsc|text|mbox|hbox|'
+           'mathrm|mathbf|mathit|mathsf|mathtt|mathcal|mathbb|boldsymbol|bm|underline|num')
+_SWITCHES = 'bf|bfseries|it|itshape|em|rm|sf|tt|sc|sl|normalfont'
+_NESTED = _HELD
+for _ in range(4):
+    _NESTED = rf'(?:[^{{}}\\]|\\.|\{{{_NESTED}\}})*'
+_COLOR = r'\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}'
+# {\bf x} after the command or script whose argument it is (first group), \textbf{x} after a command or script (third), or an escape.
+_STYLE = re.compile(
+    rf'(\\(?!(?:begin|end)\{{)[A-Za-z@]+\*?(?:\[[^\]]*\])*(?:\{{{_NESTED}\}})*|[\^_]\s*)?'
+    rf'\{{\s*(?:\\(?:(?:{_SWITCHES})(?![A-Za-z@])|color{_COLOR})\s*)+({_NESTED})\}}'
+    rf'|(\\[A-Za-z@]+|[\^_]\s*)?\\(?:{_STYLES}|textcolor{_COLOR})\s*\{{({_NESTED})\}}'
+    r'|\\[^A-Za-z@]', re.S)
+
+
+def _unstyle(match: re.Match) -> str:
+    """The styled text alone; an argument or script keeps its braces, and \\item\\textbf{A} reads \\item A."""
+    owner, switched, before, styled = match.groups()
+    if switched is not None:
+        return f'{owner}{{{switched}}}' if owner else switched
+    if styled is None:
+        return match[0]
+    if before and before[0] in '^_':
+        return f'{before}{{{styled}}}'
+    return (before or '') + (' ' if before and re.match('[A-Za-z]', styled) else '') + styled
 
 
 def _printed(latex: str) -> str:
-    """What the PDF prints: no text escapes, math delimiters or grouping braces; twin of printed in latex-semantic-diff.mjs."""
+    """What the PDF prints: no style, text escapes, math delimiters or grouping braces; twin of printed in latex-semantic-diff.mjs."""
     text, previous = latex, None
     while text != previous:
-        previous, text = text, _GROUPING.sub(lambda m: m[1] or m[2], text)
+        previous, text = text, _STYLE.sub(_unstyle, text)
+        if text == previous:
+            text = _GROUPING.sub(lambda m: m[1] or m[2], text)
     return re.sub(r'(\\\\)|\\([%&_#$])', lambda m: m[1] or m[2], _MATH.sub(r'\2', text))
 
 
@@ -229,7 +257,7 @@ class _Number:
     cues: set          # relations that the words beside it name
     changed: bool = False
     twin_start: int | None = None   # where an edit reprints the same value
-    twin_raw: str | None = None     # and how, as in 45.0% for 45%
+    twin_raw: str | None = None     # what an edit prints here, as 45.0% or 40% for 45%
     denominators: tuple = ()
     sample: bool = False   # a denominator, or printed as n = 20 or Of 20 patients
 
@@ -287,7 +315,7 @@ def _mark_edits(numbers: list[_Number], twin_segments: list[dict], edits: dict) 
                 if token and _same_numeric_value(number.raw, token[2]):
                     number.twin_start, number.twin_raw, number.new = token[0], token[2], _reprinted(number, token[2])
                 else:
-                    number.changed, number.new = True, _values(token[2])[2] if token else []
+                    number.changed, number.twin_raw, number.new = True, token and token[2], _values(token[2])[2] if token else []
 
 
 def _reprinted(number: _Number, raw: str) -> list:
@@ -392,12 +420,22 @@ def _fractions(t, x, row):
 
 
 def _cells(t, x, row):
-    """x/N in a table row without slashes: two counts to the left of t, right beside it if t is whole itself."""
-    left = row[max(0, t.index - 2) if t.whole else 0:t.index]
-    for y in left if x in left and x.whole and not x.denominators else ():
-        if y.whole and y is not x:
-            yield from _shares(t, x, y)
-            yield from _shares(t, y, x)
+    """x/N in a table row without slashes: two counts right beside t, or anywhere to its left if t is not whole itself."""
+    for side in (row[max(0, t.index - 2) if t.whole else 0:t.index], row[t.index + 1:t.index + 3]):
+        for y in side if x in side and x.whole and not x.denominators else ():
+            if y.whole and y is not x and not _other_share_holds(t, x, y):
+                yield from _shares(t, x, y)
+                yield from _shares(t, y, x)
+
+
+def _other_share_holds(t, a, b) -> bool:
+    """Is t a count of the row 60 | 27 | 45, so that 27 of 60 is 45% before and after the edit, and not itself 27 of 45?"""
+    return t.whole and any(
+        _agrees(share, 'x/N', function, [op.old for op in operands])
+        and (share.twin_raw or not share.changed)
+        and _agrees(_in_twin(share), 'x/N', function, [op.new for op in operands])
+        for share, other in ((a, b), (b, a)) for pair in ((other, t), (t, other))
+        for _, operands, function in _shares(share, *pair))
 
 
 def _shares(t, count, total):
@@ -443,19 +481,41 @@ def _distance(t: _Number, others) -> float:
     return min((max(n.start - t.end, t.start - n.end) for n in others if n.segment == t.segment), default=math.inf)
 
 
-def _own_fraction(t: _Number, row: list[_Number]) -> float:
+def _in_twin(number: _Number) -> _Number:
+    return replace(number, raw=number.twin_raw or number.raw, old=number.new)
+
+
+def _gives(t: _Number, count: _Number, total: _Number) -> bool:
+    """Do two untouched numbers give the share t prints?"""
+    return not (count.changed or total.changed) and any(
+        _agrees(t, name, function, [op.old for op in operands]) for name, operands, function in _shares(t, count, total))
+
+
+def _explicit_own_fraction(t: _Number, row: list[_Number]) -> float:
     """Distance to the nearest untouched count and denominator that already give the share t prints, as in 18/40 (45%)."""
-    pairs = [(n, d) for n in row for d in n.denominators if t not in (n, d) and not (n.changed or d.changed)]
-    return min((_distance(t, pair) for pair in pairs
-                if any(_agrees(t, name, function, [op.old for op in operands]) for name, operands, function in _shares(t, *pair))),
-               default=math.inf)
+    pairs = [(n, d) for n in row for d in n.denominators if t not in (n, d)]
+    return min((_distance(t, pair) for pair in pairs if _gives(t, *pair)), default=math.inf)
+
+
+def _table_row_own_fraction(t: _Number, row: list[_Number]) -> bool:
+    """Do two untouched counts right beside t in its table row already give the share t prints, as in 18 | 40 | 45%?"""
+    sides = (row[max(0, t.index - 2):t.index], row[t.index + 1:t.index + 3]) if t.table is not None else ()
+    return any(_gives(t, *pair) for side in sides if len(side) == 2 and all(n.whole for n in side) for pair in (side, side[::-1]))
+
+
+def _is_explained(t: _Number, name: str, operands, own: float, own_row: bool) -> bool:
+    """Does t follow from its own fraction rather than from these operands? A row speaks only against other rows."""
+    if own < _distance(t, operands) and not (name == 'diff' and name in t.cues):
+        return True
+    return own_row and name in ('identity', 'x/N', 'N-x') and all(op.unit_id != t.unit_id for op in operands)
 
 
 def _stale(t: _Number, layout: _Layout, wave: list[_Number]):
     """The first relation that gives t from the replaced values but not from the new ones."""
-    own, twin = _own_fraction(t, layout.rows[t.unit_id]), replace(t, raw=t.twin_raw or t.raw, old=t.new)
+    row, twin = layout.rows[t.unit_id], _in_twin(t)
+    own, own_row = _explicit_own_fraction(t, row), _table_row_own_fraction(t, row)
     for name, operands, function in (r for x in wave for r in layout.relations(t, x)):
-        if own < _distance(t, operands) and not (name == 'diff' and name in t.cues):
+        if _is_explained(t, name, operands, own, own_row):
             continue
         new = [op.new for op in operands]
         if _agrees(t, name, function, [op.old for op in operands]) and not _agrees(twin, name, function, new):

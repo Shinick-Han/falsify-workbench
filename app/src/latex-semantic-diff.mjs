@@ -68,11 +68,11 @@ const rawToken = (token) => (token.type === 'macro' ? token.escape : '') + token
 
 function flatten(nodes, base, out = [], math = false) {
   let previous = null;
-  for (const node of nodes) {
+  for (const [i, node] of nodes.entries()) {
     const start = node.position?.start.offset ?? base.start, end = node.position?.end.offset ?? base.end;
     const put = (type, value, from = start, to = end) => out.push({...base, type, value, start: from, end: to, escape: node.escapeToken ?? '\\'});
     const visit = FLATTEN[node.type] ?? verbatim;
-    visit(node, {put, start, end, out, math, base: {...base, start, end}, previous});
+    visit(node, {put, start, end, out, math, base: {...base, start, end}, previous, next: nodes[i + 1]});
     previous = node;
   }
   return out;
@@ -81,10 +81,17 @@ function flatten(nodes, base, out = [], math = false) {
 const space = (node, {put, math}) => { if (!math) put('space', ' '); };
 const verbatim = (node, {put, start, end}) => { if (node.env !== 'comment') putLines(put, node.content, start, end); };
 
-function mathNode(node, {put, start, end, out, base}) {
+// In "$40 to $50" the parser takes "40 to " for a formula: an amount and prose up to the $ of the next amount.
+const CURRENCY = /^\$\d+(?:[.,]\d+)*\s+(?:(?:to|and|or|from|vs|versus|per|for|in|than|but|through|until)\b[^=+\\^_{}$]*|[-\u2013\u2014]{1,3}\s*)\$$/;
+
+/** base.currencySource is the file's text when currency is to keep its spaces. */
+const isCurrency = (node, {currencySource, start, end}, next) => node.type === 'inlinemath' && next?.type === 'string'
+  && /^\d/.test(next.content) && CURRENCY.test(currencySource?.slice(start, end) ?? '');
+
+function mathNode(node, {put, start, end, out, base, next}) {
   const fence = node.type === 'inlinemath' ? '$' : '$$';
   put('text', fence, start, start + 1);
-  flatten(node.content, base, out, true);
+  flatten(node.content, base, out, !isCurrency(node, base, next));
   put('text', fence, end - 1, end);
 }
 
@@ -124,8 +131,8 @@ function putLines(put, content, start, end) {
 // substituted unexpanded and keep their own origin.
 
 class Expander {
-  constructor(files, mainPath) {
-    Object.assign(this, {files, mainPath, pending: [], atoms: [], calls: [], floats: [], openFloats: []});
+  constructor(files, mainPath, preserveCurrencySpace) {
+    Object.assign(this, {files, mainPath, preserveCurrencySpace, pending: [], atoms: [], calls: [], floats: [], openFloats: []});
     this.scopes = [new Map()];
     this.diagnostics = new Map();
     this.spent = 0;
@@ -150,7 +157,7 @@ class Expander {
     this.sourceLength += text.length;
     let tokens;
     try {
-      tokens = flatten(parseMinimal(text).content, base);
+      tokens = flatten(parseMinimal(text).content, this.preserveCurrencySpace ? {...base, currencySource: text} : base);
     } catch (error) {
       this.report('PARSE_ERROR', base, {message: error.message});
       tokens = [];
@@ -168,7 +175,7 @@ class Expander {
     const control = token.type === 'macro' && /^[A-Za-z@]+$/.test(token.value);
     const space = token.type === 'space' || isText(token, '~') || rawToken(token) === '\\ ';
     if (token.call) token.call.to = this.atoms.length + 1;
-    this.atoms.push({text: space ? ' ' : rawToken(token), space, control, path: token.path, start: token.start,
+    this.atoms.push({type: token.type, text: space ? ' ' : rawToken(token), space, control, path: token.path, start: token.start,
       end: token.end, ...extra});
   }
 
@@ -482,15 +489,90 @@ const rawText = (tokens) => textOf(tokens.map((t) => ({text: rawToken(t), contro
 const HELD = String.raw`(?:[^{}\\]|\\.)*`;
 const GROUPING = new RegExp(String.raw`(\\[A-Za-z@]+\*?(?:\[[^\]]*\])*(?:\{${HELD}\})+|[\^_]\{${HELD}\}|\\.)|\{(${HELD})\}`, 'gs');
 
-/** What the PDF prints: no text escapes, math delimiters or grouping braces. _printed in correction_closure.py is its twin. */
-function printed(latex) {
+// $40 to $50 is money: a closing $ follows its formula directly and has no digit after it.
+const MATH = /(?<!\\)(\${1,2})(?=\S)((?:[^$\\]|\\.)+)(?<=\S)\1(?!\d)/gs;
+
+// Commands that only change how their argument, or the rest of their group, looks.
+const STYLES = 'textbf|textit|emph|textrm|textsf|texttt|textnormal|textmd|textup|textsl|textsc|text|mbox|hbox|'
+  + 'mathrm|mathbf|mathit|mathsf|mathtt|mathcal|mathbb|boldsymbol|bm|underline|num';
+const SWITCHES = 'bf|bfseries|it|itshape|em|rm|sf|tt|sc|sl|normalfont';
+const NESTED = [1, 2, 3, 4].reduce((held) => String.raw`(?:[^{}\\]|\\.|\{${held}\})*`, HELD);
+const COLOR = String.raw`\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}`;
+// {\bf x} after the command or script whose argument it is (first group), \textbf{x} after a command or script (third), or an escape.
+const STYLE = new RegExp([
+  String.raw`(\\(?!(?:begin|end)\{)[A-Za-z@]+\*?(?:\[[^\]]*\])*(?:\{${NESTED}\})*|[\^_]\s*)?`
+    + String.raw`\{\s*(?:\\(?:(?:${SWITCHES})(?![A-Za-z@])|color${COLOR})\s*)+(${NESTED})\}`,
+  String.raw`(\\[A-Za-z@]+|[\^_]\s*)?\\(?:${STYLES}|textcolor${COLOR})\s*\{(${NESTED})\}`,
+  String.raw`\\[^A-Za-z@]`].join('|'), 'gs');
+
+/** The styled text alone; an argument or script keeps its braces, and \item\textbf{A} reads \item A. */
+function unstyle(all, owner, switched, before = '', styled) {
+  if (switched !== undefined) return owner ? `${owner}{${switched}}` : switched;
+  if (styled === undefined) return all;
+  if (/^[\^_]/.test(before)) return `${before}{${styled}}`;
+  return before + (before && /^[A-Za-z]/.test(styled) ? ' ' : '') + styled;
+}
+
+/** What the PDF prints: no style, text escapes, math delimiters or grouping braces. _printed in correction_closure.py is its twin. */
+export function printed(latex) {
   let text = latex, previous;
   do {
     previous = text;
-    text = text.replace(GROUPING, (_, kept, held) => kept ?? held);
+    text = text.replace(STYLE, unstyle);
+    if (text === previous) text = text.replace(GROUPING, (_, kept, held) => kept ?? held);
   } while (text !== previous);
-  return text.replace(/(\\\\)|\\([%&_#$])|\$/g, (_, lineBreak, escaped) => lineBreak ?? escaped ?? '');
+  return text.replace(MATH, '$2').replace(/(\\\\)|\\([%&_#$])/g, (_, lineBreak, escaped) => lineBreak ?? escaped);
 }
+
+function matchBraces(atoms) {
+  const closes = new Map(), open = [];
+  atoms.forEach(({type}, i) => {
+    if (type === 'open') open.push(i);
+    if (type === 'close' && open.length) closes.set(open.pop(), i);
+  });
+  return closes;
+}
+
+const STYLE_NAMES = new Set(STYLES.split('|')), SWITCH_NAMES = new Set(SWITCHES.split('|'));
+
+/** Indices of the atoms that only style what they wrap: what printed removes by STYLE. The atoms stay, as calls index them. */
+function styleAtomMask(atoms) {
+  const skipped = new Set(), braced = new Set(), closes = matchBraces(atoms); // braced: starts of arguments and scripts
+  const nameAt = (i) => (atoms[i]?.control ? atoms[i].text.slice(1) : '');
+  const skip = (from, to) => { for (let i = from; i < to; i++) skipped.add(i); };
+  const pastSpace = (i) => { while (atoms[i]?.space) i++; return i; };
+  const pastOption = (i) => {
+    if (atoms[i]?.text === '[') do i++; while (atoms[i] && atoms[i - 1].text !== ']');
+    return i;
+  };
+  const pastColor = (i) => closes.get(pastSpace(pastOption(pastSpace(i)))) + 1; // NaN, which is no place, without {color}
+  const pastSwitches = (i) => {
+    const at = pastSpace(i), name = nameAt(at), next = name === 'color' ? pastColor(at + 1) : SWITCH_NAMES.has(name) && at + 1;
+    return next ? pastSwitches(pastSpace(next)) : i;
+  };
+  const braceArguments = (i) => {
+    if (atoms[i]?.text === '*') i++;
+    while (atoms[i]?.text === '[') i = pastOption(i);
+    for (; closes.has(i); i = closes.get(i) + 1) braced.add(i);
+  };
+  const openOf = (i, name) => {
+    if (STYLE_NAMES.has(name)) return pastSpace(i + 1);
+    return name === 'textcolor' ? pastSpace(pastColor(i + 1)) : i;
+  };
+  for (let i = 0; i < atoms.length; i++) {
+    const name = nameAt(i), open = openOf(i, name);
+    if (/(?:^|[^\\])[\^_]$/.test(atoms[i].text)) braced.add(pastSpace(i + 1));
+    if (name && name !== 'begin' && name !== 'end') braceArguments(i + 1);
+    if (!closes.has(open)) continue;
+    const isGroup = open === i, body = isGroup ? pastSwitches(i + 1) : open + 1;
+    if (body === i + 1) continue;
+    if (braced.has(i)) skip(isGroup ? i + 1 : i, isGroup ? body : open);
+    else skip(i, body), skipped.add(closes.get(open));
+  }
+  return skipped;
+}
+
+const visibleAtoms = (doc, from, to) => doc.atoms.slice(from, to).filter((_, i) => !doc.skipped.has(from + i));
 
 /** Macros used in both versions whose definitions in use differ. */
 function changedMacros(...docs) {
@@ -508,6 +590,7 @@ function changedMacros(...docs) {
 /** Expanded words; a call of a changed macro is one word whose key is the macro, so that its uses line up. */
 function wordsOf(doc, changed) {
   const words = [], top = [];
+  doc.skipped = styleAtomMask(doc.atoms);
   for (const call of doc.calls) {
     call.owner = call.parent && (changed.has(call.parent.name) ? call.parent : call.parent.owner);
     if (!changed.has(call.name)) continue;
@@ -529,7 +612,7 @@ function wordsOf(doc, changed) {
     kind = null;
   };
   for (const call of [...top, null]) {
-    doc.atoms.slice(at, call?.from).forEach(add);
+    visibleAtoms(doc, at, call?.from).forEach(add);
     flush();
     if (call) words.push(callWord(doc, call));
     at = call?.to;
@@ -539,7 +622,7 @@ function wordsOf(doc, changed) {
 
 function callWord(doc, call) {
   const {name, path, start, end} = call;
-  return {key: `\u0001${name}`, text: textOf(doc.atoms.slice(call.from, call.to)), kind: 'text', path, start, end, call};
+  return {key: `\u0001${name}`, text: textOf(visibleAtoms(doc, call.from, call.to)), kind: 'text', path, start, end, call};
 }
 
 /** Pairs of equal keys in order: common ends, then keys unique to both sides, then a shortest edit script for what remains. */
@@ -707,13 +790,14 @@ function attachBoxes(hunks, boxes, projects, docs) {
   return diagnostics;
 }
 
-function expandProject(project) {
+function expandProject(project, {preserveCurrencySpace = false} = {}) {
   const files = new Map(project.files.map((file) => [normalizePath(file.path), file]));
-  return new Expander(files, findMain(project, files)).run();
+  return new Expander(files, findMain(project, files), preserveCurrencySpace).run();
 }
 
 export function diffLatexProjects(v1Project, v2Project, {boxes = []} = {}) {
-  const projects = {v1: v1Project, v2: v2Project}, docs = {v1: expandProject(v1Project), v2: expandProject(v2Project)};
+  const projects = {v1: v1Project, v2: v2Project}, options = {preserveCurrencySpace: true};
+  const docs = {v1: expandProject(v1Project, options), v2: expandProject(v2Project, options)};
   const diagnostics = Object.entries(docs).flatMap(([version, doc]) => [...doc.diagnostics.values()].map((d) => ({version, ...d})));
   const hunks = [...hunksOf([docs.v1, docs.v2], diagnostics)].map((hunk, i) => ({hunkId: `h${i + 1}`, ...hunk}));
   diagnostics.push(...missingFloats(docs.v1, docs.v2), ...attachBoxes(hunks, boxes, projects, docs));

@@ -185,6 +185,28 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual([d['before'] for d in verify({'before': '$40\\%$', 'after': '$45\\%$', 'authorStatedCorrection': True,
                                                        'humanConfirmed': True})['key']['defects']], ['40%'])
 
+    def test_styled_latex_reaches_the_natural_key(self):
+        for styled in ('{\\bfseries 40\\%}', '\\textbf{40\\%}', '\\textcolor{red}{\\emph{40\\%}}', '$\\mathbf{40\\%}$', '\\num{40}\\%'):
+            source = f'We found 9/20 ({styled}) patients.'
+            with self.subTest(styled):
+                hunk, = latex_hunks(source, source.replace('40', '45'))
+                for row in (hunk, {'before': f'({styled})', 'after': '(45%)'}):
+                    result = verify(row | {'authorStatedCorrection': True, 'humanConfirmed': True})
+                    self.assertEqual([d['before'] for d in result['key']['defects']], ['(40%)'])
+
+    def test_both_languages_print_alike(self):
+        expected = {
+            '{\\bfseries 40\\%}': '40%', '{\\bf\\it 40}': '40', '{\\color[rgb]{1,0,0} 40}': '40', '\\textbf{rate 40\\%}': 'rate 40%',
+            '\\textcolor[rgb]{1,0,0}{\\textbf{40\\%} of X}': '40% of X', '$\\mathbf{40\\%}$': '40%', '\\num{40}\\%': '40%',
+            '$40 to $50': '$40 to $50', '\\$40 to \\$50': '$40 to $50', '$x = 1$2': '$x = 1$2', '$$1{,}234$$': '1,234', '$': '$',
+            '\\frac{\\bf 1}{\\textbf{2}}': '\\frac{1}{2}', '\\textbf{\\sqrt{x^{2}}}': '\\sqrt{x^{2}}', 'x_\\mathrm{10}': 'x_{10}',
+            '\\footnote{\\bf a}\\cite{b}\\ref{c}\\label{d}': '\\footnote{a}\\cite{b}\\ref{c}\\label{d}', '\\item\\textbf{A}': '\\item A',
+            '\\begin{center}{\\bf a}': '\\begin{center}a', '{\\bf a {\\em b}}': 'a b', '\\\\\\textbf{4}': '\\\\4', '\\bfoo{4}': '\\bfoo{4}'}
+        script = f'import {{printed}} from {json.dumps(LATEX_DIFF.as_uri())}; console.log(JSON.stringify(JSON.parse(process.argv[1]).map(printed)))'
+        run = subprocess.run(['node', '--input-type=module', '-e', script, json.dumps(list(expected))], capture_output=True, text=True, check=True)
+        self.assertEqual(dict(zip(expected, json.loads(run.stdout))), expected)
+        self.assertEqual({latex: closure._printed(latex) for latex in expected}, expected)
+
     def test_an_explicit_ineligible_mark_survives(self):
         hunk = {'before': '40%', 'after': '45%', 'authorStatedCorrection': True, 'humanConfirmed': True}
         self.assertIsNotNone(verify(hunk)['key'])
@@ -347,6 +369,45 @@ class CascadeTests(unittest.TestCase):
         rows = segments_of('A | 10 | 1', 'B | 12 | 2', 'C | 9 | 4', 'All | 31 | 7', table='T')
         self.assert_stale(reverse(rows, ('s2', '8', '9')), ('s3', '31', 'sum'))
         self.assert_stale(reverse(segments_of('10 | 12 | 9 | 31', table='T'), ('s0', '8', '9')), ('s0', '31', 'sum'))
+
+    def reprint(self, rows, twin_rows):
+        """The twin of a table whose changed cells are each one hunk."""
+        segments, hunks = segments_of(*rows, table='T'), []
+        for segment, twin in zip(segments, twin_rows):
+            start = 0
+            for after, before in zip(segment['text'].split(' | '), twin.split(' | ')):
+                if after != before:
+                    hunks.append({'segmentId': segment['id'], 'start': start, 'end': start + len(after), 'before': before, 'after': after})
+                start += len(after) + len(' | ')
+        return closure.validate_reconstructed_twin({'segments': segments, 'noticeHunks': hunks})
+
+    def test_counts_on_either_side_of_a_share_are_scanned(self):
+        for row, twin, *expected in (
+                ('45 | 9 | 20', '45 | 9 | 25', '45'), ('45 | 9 | 20', '45 | 8 | 20', '45', '20'), ('45% | 9 | 20', '45% | 8 | 20', '45%'),
+                ('9 | 20 | 45', '8 | 20 | 45', '45'), ('45 | 9 | 20', '40 | 8 | 20'), ('45% | 9 | 20', '40% | 8 | 20')):
+            with self.subTest(row=row, twin=twin):
+                self.assert_stale(self.reprint([row], [twin]), *(('s0', raw, 'x/N') for raw in expected))
+
+    def test_another_share_that_still_holds_explains_a_count(self):
+        # 27 of 60 is 45% and 23 of 60 prints as 38%, so the 60 is a total and not 27 of 45.
+        self.assert_stale(self.reprint(['60 | 27 | 45'], ['60 | 23 | 38']))
+        self.assert_stale(self.reprint(['45 | 27 | 60'], ['38 | 23 | 60']))
+        for twin in ('60 | 23 | 45', '60 | 23 | 39'):
+            with self.subTest(twin):
+                result = self.reprint(['60 | 27 | 45'], [twin])
+                self.assertFalse(result['accepted'])
+                self.assertEqual('45' in [raw for _, raw, _ in stale(result)], twin.endswith('45'))
+
+    def test_a_table_row_that_gives_its_own_share_is_not_stale(self):
+        for rows, first in ((('9 | 20 | 45%', '18 | 40 | 45%'), '8 | 20 | 40%'), (('45% | 9 | 20', '45% | 18 | 40'), '40% | 8 | 20'),
+                            (('9 | 20 | 45', '18 | 40 | 45'), '8 | 20 | 40'), (('9 | 20 | 45%', '22 | 40 | 55%'), '8 | 20 | 40%')):
+            with self.subTest(rows):
+                self.assert_stale(self.reprint(rows, (first, rows[1])))
+        self.assert_stale(self.reprint(('9 | 20 | 45%', '45%'), ('8 | 20 | 40%', '45%')), ('s1', '45%', 'identity'))
+        # Its own row does not explain a column total away, nor a share whose own count changed.
+        rows = ('7 | 15 | 21', '11 | 25 | 24', '18 | 40 | 45')
+        self.assert_stale(self.reprint(rows, ('7 | 15 | 20', *rows[1:])), ('s2', '45', 'sum'))
+        self.assert_stale(self.reprint(('9 | 20 | 45%', '18 | 40 | 45%'), ('8 | 20 | 40%', '17 | 40 | 45%')), ('s1', '45%', 'identity'))
 
     def test_a_complete_or_unrelated_document_is_clean(self):
         self.assert_stale(reverse(segments_of('Response was 9/20 (45%), 3 sites, see Table 9 and [9].'), ('s0', '8/20 (40%)', '9/20 (45%)')))
