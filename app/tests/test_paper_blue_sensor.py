@@ -837,5 +837,52 @@ class ArgumentOutlineSensorTests(unittest.TestCase):
         self.assertEqual([r["index"] for r in ordered], [2, 3, 1])
 
 
+class TwoColumnBibliographyTests(unittest.TestCase):
+    def setUp(self):
+        self.store = pe.EvidenceStore()
+
+    def scan(self, body, right):
+        """Out-of-range citations, entries and ref_keys for refs 1..3 starting mid-page on the left."""
+        left = [(50, 100, body), (50, 400, "References"), (50, 425, "1. Alpha A. First study. 2001."),
+                (50, 450, "2. Beta B. Second study. 2002."), (50, 475, "3. Gamma G. Third study. 2003.")]
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=595, height=842)
+            for x, y, text in left + [(320, y, text) for y, text in right]:
+                page.insert_text((x, y), text, fontsize=9)
+            raw = doc.tobytes()
+            entries, ref_keys, _status = sensor._extract_bib_entries(doc, 1)
+        summary = self.store.prepare(raw, sha(raw))
+        res = sensor.run_blue_sensor(summary["paperId"], summary["fileHash"], store=self.store)
+        cited = [s["reported"]["citedIndex"] for s in res["signals"] if s["kind"] == "citation_index_out_of_range"]
+        return cited, entries, {text for _page, _bbox, text in ref_keys}
+
+    def test_horizontal_split_has_no_false_out_of_range_citation(self):
+        right = [(100, "Author Contributions"), (125, "1. Analysis workflow."), (150, "Author, A. wrote the paper."),
+                 (395.9, "4. Delta D. Fourth study. 2004."), (425, "5. Epsilon E. Fifth study. 2005."),
+                 (450, "6. Zeta Z. Sixth study. 2006.")]
+        cited, entries, keys = self.scan("Prior work [1] [2] [3] [4] [5] [6].", right)
+        self.assertEqual(cited, [])
+        self.assertEqual([e["index"] for e in entries], [1, 2, 3, 4, 5, 6])
+        self.assertTrue(keys.isdisjoint(text for _y, text in right[:3]))
+        self.assertIn("4. Delta D. Fourth study. 2004.", keys)
+        self.assertEqual(self.scan("Prior work [1] [6] and [99].", right)[0], [99])
+
+    def test_appendix_after_a_wrapped_doi_stays_body_text(self):
+        cited, entries, keys = self.scan("Prior work [1] [2] [3].", [
+            (100, "doi:10.1000/third.3"), (125, "Appendix"), (150, "1. Collect data"), (175, "2. Clean data"),
+            (200, "3. Model data"), (225, "4. Analyze data [88]")])
+        self.assertEqual(cited, [88])
+        self.assertEqual([e["index"] for e in entries], [1, 2, 3])
+        self.assertEqual(entries[2]["dois"], ["10.1000/third.3"])
+        self.assertNotIn("4. Analyze data [88]", keys)
+
+    def test_numbered_box_entries_keep_the_bracket_range(self):
+        box = [50.0, 10.0, 200.0, 19.0]
+        lines = [(0, box, text, "left") for text in ("[0] Zero", "[1] One", "[501] Large", "[2]", "Two")]
+        self.assertEqual(sensor._parse_numbered_with_boxes(lines), [
+            {"index": 1, "pageIndex": 0, "lines": [(0, box, "One"), (0, box, "[501] Large")]},
+            {"index": 2, "pageIndex": 0, "lines": [(0, box, "Two")]}])
+
+
 if __name__ == "__main__":
     unittest.main()

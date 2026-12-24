@@ -28,6 +28,7 @@ from paper_evidence_text import (
     _repeated_furniture_keys,
     _require_bound_pdf,
     _strip_furniture,
+    iter_numbered_ref_entries,
     list_references,
 )
 from paper_argument_outline import audit_argument_outline
@@ -163,33 +164,9 @@ def _collect_fallback_ref_lines(doc, page_limit):
     return lines
 
 
-def _match_numbered_ref_line(txt, expected):
-    bm = _BRACKET_REF.match(txt)
-    if bm:
-        cand = int(bm.group(1))
-        return (cand, bm.group(2).strip()) if 1 <= cand <= 500 else (None, txt)
-    dm = _DOT_REF.match(txt)
-    if dm:
-        cand = int(dm.group(1))
-        if 1 <= cand <= 500 and ((expected is None and cand == 1) or cand == expected):
-            return cand, (dm.group(2) or "").strip()
-    return None, txt
-
-
 def _parse_numbered_with_boxes(ref_lines):
-    entries, current, expected = [], None, None
-    for page_idx, bbox, txt, _col in ref_lines:
-        num, body = _match_numbered_ref_line(txt, expected)
-        if num is not None:
-            if current is not None:
-                entries.append(current)
-            current = {"index": num, "pageIndex": page_idx, "lines": [(page_idx, bbox, body)] if body else []}
-            expected = num + 1
-        elif current is not None:
-            current["lines"].append((page_idx, bbox, txt))
-    if current is not None:
-        entries.append(current)
-    return entries
+    return [{"index": num, "pageIndex": page_idx, "lines": items}
+            for num, page_idx, items in iter_numbered_ref_entries(ref_lines, bracket_min=1, bracket_max=500)]
 
 
 def _looks_like_new_ay_ref(current, bbox, txt, col_left):
