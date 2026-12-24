@@ -31,6 +31,8 @@ ARM_SOURCE = 'source-native'
 ARMS = frozenset({ARM_PDF, ARM_SOURCE})
 MIN_CELL = 5
 MIN_PAIRS = 10
+MIN_EQUIV_PAIRS = 29
+BET_FRACTIONS = tuple(2.0 ** -j for j in range(9))
 WILSON_Z = Decimal('1.959963984540054')
 _QUANTUM = Decimal('0.000001')
 _GOLD_KEYS = ('defects', 'changes', 'entries', 'operations')
@@ -784,6 +786,205 @@ def _report(scored, allow_mixed: bool, state: dict, cells: dict) -> dict:
         'uncertainCountsAsMissed': True,
         'unpaired': unpaired,
     })
+
+
+def _log_e_value(values, null_mean: float) -> float:
+    """log E_n(m) of the bounded-mean betting mixture for H0: E[X] <= m, with X in [-1, 1]."""
+    ratios = [(value - null_mean) / (1 + null_mean) for value in values]
+    # Only the all-in bet on X = -1 loses everything; that component alone drops to -inf.
+    logs = [
+        math.fsum(-math.inf if a * ratio <= -1 else math.log1p(a * ratio) for ratio in ratios)
+        for a in BET_FRACTIONS
+    ]
+    top = max(logs)
+    return top + math.log(math.fsum(math.exp(value - top) for value in logs) / len(logs))
+
+
+def _oriented(values, direction: str) -> list[float]:
+    """Values for the 'greater' test; 'less' is the same test on the negated values."""
+    values = list(values)
+    if direction not in ('greater', 'less') or not all(-1 <= value <= 1 for value in values):
+        raise ValueError('bounded_mean')
+    return values if direction == 'greater' else [-value for value in values]
+
+
+def bounded_mean_e_value(values, null_mean: float, direction: str = 'greater') -> float:
+    """E-value against H0: E[X] <= null_mean ('greater') or H0: E[X] >= null_mean ('less').
+
+    Under H0, P(E >= 1/alpha) <= alpha for any distribution on [-1, 1]. Capped to stay a finite float.
+    """
+    if not -1 < null_mean < 1:
+        raise ValueError('null_mean')
+    signed_mean = null_mean if direction == 'greater' else -null_mean
+    return math.exp(min(_log_e_value(_oriented(values, direction), signed_mean), 709.0))
+
+
+def bounded_mean_bound(values, alpha: float, direction: str = 'greater') -> float:
+    """Lower ('greater') or upper ('less') confidence bound; -1.0 or 1.0 when no mean is rejected."""
+    if not 0 < alpha < 1:
+        raise ValueError('alpha')
+    signed = _oriented(values, direction)
+    lo, hi = -1.0, 1.0
+    while hi - lo > 1e-12:
+        mid = (lo + hi) / 2
+        # E_n(m) never rises with m, so the rejected means form one interval starting at -1.
+        if _log_e_value(signed, mid) >= -math.log(alpha):
+            lo = mid
+        else:
+            hi = mid
+    return lo if direction == 'greater' else -lo
+
+
+def bounded_mean_test(values, null_mean: float, direction: str, alpha: float) -> dict:
+    """One e-test with the numbers an operator needs to audit it."""
+    e_value = bounded_mean_e_value(values, null_mean, direction)
+    return {
+        'bound': bounded_mean_bound(values, alpha, direction),
+        'direction': direction,
+        'eValue': e_value,
+        'groups': len(values),
+        'nullMean': null_mean,
+        'passed': e_value >= 1 / alpha,
+        'threshold': 1 / alpha,
+    }
+
+
+def _pair_identities(arms) -> dict[str, dict]:
+    """Component identity per pairId; the pair itself stands for the paper when none is given."""
+    identities = {}
+    for item in arms:
+        found = {key: item[key] for key in ('componentId', 'workFamily', 'paperId') if item.get(key)}
+        known = identities.setdefault(item['pairId'].strip(), {})
+        if any(known.get(key, value) != value for key, value in found.items()):
+            raise LeakDependenceError('component_mismatch')
+        known.update(found)
+    return {pair_id: {'paperId': pair_id, **known} for pair_id, known in identities.items()}
+
+
+def _group_observations(group: dict) -> list[dict]:
+    pdf, source = group.get(ARM_PDF), group.get(ARM_SOURCE)
+    unpaired = []
+    rows = []
+    if pdf is None or source is None:
+        _all_unpaired(pdf or source, unpaired)
+    else:
+        _append_unpaired(pdf, source, unpaired)
+        _append_unpaired(source, pdf, unpaired)
+        mode = _pair_mode(pdf, source, True)
+        method = pdf['method'] if pdf['method'] == source['method'] else 'mixed'
+        for defect_id in sorted(set(pdf['defects']) & set(source['defects'])):
+            flags = _observation_flags(
+                pdf['defects'][defect_id], source['defects'][defect_id], pdf['labels'], source['labels'], mode,
+            )
+            rows.extend({
+                'defectId': defect_id, 'method': method, 'pairId': pdf['pairId'], 'pairingMode': mode,
+                'pdfHit': int(pdf_hit), 'runIndex': index, 'sourceHit': int(source_hit),
+            } for index, (pdf_hit, source_hit) in enumerate(flags))
+    rows.extend({**row, 'pairingMode': 'unpaired', 'pdfHit': None, 'sourceHit': None} for row in unpaired)
+    return rows
+
+
+def extract_aligned_observations(manifest_doc, root_dir) -> list[dict]:
+    """Per-run paired hits of a leak-dependence manifest, ready for ``evaluate_leak_equivalence``.
+
+    An arm entry may carry ``componentId``, ``workFamily`` or ``paperId``. Defects without a counterpart
+    stay in the list with null hits, and arms with different BLUE labels keep ``union-per-defect``.
+    """
+    entries = _parse_manifest(manifest_doc)
+    identities = _pair_identities(manifest_doc['arms'])
+    groups = _group_pairs([_score_entry(entry, Path(root_dir)) for entry in entries])
+    return [
+        {**identities[pair_id], **row}
+        for pair_id in sorted(groups)
+        for row in _group_observations(groups[pair_id])
+    ]
+
+
+def _has_hits(row: dict, *keys: str) -> bool:
+    return all(row.get(key) in (0, 1) for key in keys)
+
+
+def _is_mixed(rows) -> bool:
+    methods = {row['method'] for row in rows if row.get('method')}
+    modes = {row['pairingMode'] for row in rows if row.get('pairingMode')}
+    return len(methods) > 1 or len(modes) > 1 or bool({'mixed', 'union-per-defect'} & (methods | modes))
+
+
+def _is_marked_unpaired(row: dict) -> bool:
+    return str(row.get('pairingMode')).strip().casefold() == 'unpaired'
+
+
+def _observation_clusters(rows, require_component_id: bool) -> dict:
+    keys = ('componentId',) if require_component_id else ('componentId', 'workFamily', 'paperId')
+    clusters = {}
+    for row in rows:
+        clusters.setdefault(next((row[key] for key in keys if row.get(key)), None), []).append(row)
+    return clusters
+
+
+def _equivalence_refusal(rows, clusters, expected, min_pairs, needs_champion, sealed):
+    """First reason these observations cannot support an equivalence claim, or None."""
+    checks = (
+        (any(row.get('firewallViolation') for row in rows), 'firewall_violation'),
+        (None in clusters, 'missing_component_id'),
+        (sealed and not expected, 'missing_expected_components'),
+        (expected is not None and set(expected) != set(clusters), 'expected_components_mismatch'),
+        (any(_is_marked_unpaired(row) for row in rows), 'unpaired_observation'),
+        (_is_mixed(rows), 'mixed_method'),
+        (not all(_has_hits(row, 'pdfHit', 'sourceHit') for row in rows), 'unpaired_observation'),
+        (needs_champion and not all(_has_hits(row, 'championPdfHit', 'championSourceHit') for row in rows),
+         'missing_champion_leak_arm'),
+        (len(clusters) < min_pairs, 'too_few_components'),
+    )
+    return next((reason for refused, reason in checks if refused), None)
+
+
+def _mean_gap(rows, pdf_key: str, source_key: str) -> float:
+    return sum(row[pdf_key] - row[source_key] for row in rows) / len(rows)
+
+
+def _equivalence_tests(clusters: dict, delta_l: float, alpha: float, delta_leak_inc) -> dict:
+    gaps = [_mean_gap(rows, 'pdfHit', 'sourceHit') for rows in clusters.values()]
+    tests = {
+        'aboveLower': bounded_mean_test(gaps, -delta_l, 'greater', alpha),
+        'belowUpper': bounded_mean_test(gaps, delta_l, 'less', alpha),
+    }
+    if delta_leak_inc is not None:
+        champion = [_mean_gap(rows, 'championPdfHit', 'championSourceHit') for rows in clusters.values()]
+        halves = [(new - old) / 2 for new, old in zip(gaps, champion)]
+        tests['increase'] = bounded_mean_test(halves, delta_leak_inc / 2, 'less', alpha)
+    return tests
+
+
+def evaluate_leak_equivalence(
+    observations, *, delta_l=0.05, alpha=0.025, min_pairs=MIN_EQUIV_PAIRS, delta_leak_inc=None,
+    expected_components=None, require_component_id=False,
+) -> dict:
+    """Test that mean pdf-minus-source detection lies inside (-delta_l, delta_l), one mean per component.
+
+    Sealed callers pass ``require_component_id=True`` with the registered ``expected_components``;
+    otherwise a row without ``componentId`` is grouped by ``workFamily``, then ``paperId``.
+    """
+    rows = list(observations)
+    clusters = _observation_clusters(rows, require_component_id)
+    reason = _equivalence_refusal(
+        rows, clusters, expected_components, min_pairs, delta_leak_inc is not None, require_component_id,
+    )
+    tests = {} if reason else _equivalence_tests(clusters, delta_l, alpha, delta_leak_inc)
+    if not reason and not all(test['passed'] for test in tests.values()):
+        reason = 'equivalence_not_shown'
+    paired = [row for row in rows if _has_hits(row, 'pdfHit', 'sourceHit')]
+    pdf_only = sum(row['pdfHit'] > row['sourceHit'] for row in paired)
+    source_only = sum(row['pdfHit'] < row['sourceHit'] for row in paired)
+    return {
+        'components': len(clusters),
+        'mcnemarP': _fraction(*mcnemar_exact(pdf_only, source_only)),
+        'passed': reason is None,
+        'pdfOnly': pdf_only,
+        'reason': reason,
+        'sourceOnly': source_only,
+        'tests': tests,
+    }
 
 
 def evaluate_manifest(manifest_path, *, allow_mixed: bool = False) -> dict:

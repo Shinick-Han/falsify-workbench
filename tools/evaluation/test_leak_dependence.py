@@ -490,6 +490,118 @@ class LeakDependenceTests(unittest.TestCase):
             self.assertEqual(self._cell(report, 'pdf-mutation')['detected'], 1)
             self.assertEqual(self._cell(report, 'source-native')['detected'], 1)
 
+    def test_extracted_observations_carry_components_and_feed_the_equivalence_test(self):
+        gold = self._gold('gold.json', ['d1', 'd2'])
+        pdf_blue = self._blue('pdf-blue.json', 'reader', ['d1', 'd2'])
+        source_blue = self._blue('source-blue.json', 'reader', ['d1'])
+        arms = self._pair('p1', gold, [pdf_blue], gold, [source_blue])
+        arms[0]['componentId'] = 'cmp-1'
+        rows = leak.extract_aligned_observations({'arms': arms, 'schema': leak.INPUT_SCHEMA}, self.root)
+        self.assertEqual([(row['defectId'], row['pdfHit'], row['sourceHit']) for row in rows], [('d1', 1, 1), ('d2', 1, 0)])
+        self.assertEqual({(row['componentId'], row['paperId'], row['pairingMode'], row['method']) for row in rows},
+                         {('cmp-1', 'p1', 'aligned-run', 'agreement-units')})
+        result = leak.evaluate_leak_equivalence(
+            rows, expected_components=['cmp-1'], require_component_id=True, min_pairs=1)
+        self.assertEqual((result['pdfOnly'], result['sourceOnly'], result['mcnemarP']), (1, 0, '1/1'))
+        self.assertEqual(result['reason'], 'equivalence_not_shown')
+        arms[1]['componentId'] = 'cmp-2'
+        with self.assertRaises(leak.LeakDependenceError) as caught:
+            leak.extract_aligned_observations({'arms': arms, 'schema': leak.INPUT_SCHEMA}, self.root)
+        self.assertEqual(caught.exception.code, 'component_mismatch')
+
+    def test_extraction_reports_unpaired_and_mixed_runs_that_equivalence_then_refuses(self):
+        pdf_gold = self._gold('pdf-gold.json', ['d1'])
+        source_gold = self._gold('source-gold.json', ['d1', 'd2'])
+        blue = self._blue('blue.json', 'reader', ['d1'])
+        other = self._blue('other.json', 'reader', ['d1'], model='other-model')
+        lonely = self._arm('pdf-mutation', 'p2', pdf_gold, [blue])
+
+        def outcome(arms):
+            rows = leak.extract_aligned_observations({'arms': arms, 'schema': leak.INPUT_SCHEMA}, self.root)
+            return rows, leak.evaluate_leak_equivalence(rows, min_pairs=1)['reason']
+
+        rows, reason = outcome(self._pair('p1', pdf_gold, [blue], source_gold, [blue]))
+        self.assertEqual([row['pairingMode'] for row in rows], ['aligned-run', 'unpaired'])
+        self.assertEqual(reason, 'unpaired_observation')
+        rows, reason = outcome([*self._pair('p1', pdf_gold, [blue], pdf_gold, [blue]), lonely])
+        self.assertEqual((rows[1]['pairId'], rows[1]['pdfHit'], reason), ('p2', None, 'unpaired_observation'))
+        rows, reason = outcome(self._pair('p1', pdf_gold, [blue], pdf_gold, [other]))
+        self.assertEqual((rows[0]['pairingMode'], reason), ('union-per-defect', 'mixed_method'))
+
+    @staticmethod
+    def _observations(count: int, **extra) -> list[dict]:
+        return [{'componentId': f'c{index}', 'pdfHit': 1, 'sourceHit': 1, **extra} for index in range(count)]
+
+    def _sealed(self, rows, **options) -> dict:
+        expected = options.pop('expected_components', sorted({row.get('componentId') or 'none' for row in rows}))
+        return leak.evaluate_leak_equivalence(
+            rows, expected_components=expected, require_component_id=True, **options)
+
+    def test_equivalence_needs_evidence_beyond_the_minimum_count(self):
+        self.assertEqual((leak.MIN_PAIRS, leak.MIN_EQUIV_PAIRS), (10, 29))
+        small = self._sealed(self._observations(29))
+        self.assertEqual((small['passed'], small['reason']), (False, 'equivalence_not_shown'))
+        self.assertAlmostEqual(small['tests']['aboveLower']['eValue'], 1.60, places=2)
+        self.assertEqual(self._sealed(self._observations(28))['reason'], 'too_few_components')
+        self.assertTrue(self._sealed(self._observations(120))['passed'])
+        self.assertFalse(self._sealed(self._observations(120), alpha=0.025 / 20)['passed'])
+        self.assertTrue(self._sealed(self._observations(175), alpha=0.025 / 20)['passed'])
+        shifted = self._observations(175)
+        for row in shifted[:35]:
+            row['sourceHit'] = 0
+        result = self._sealed(shifted)
+        self.assertEqual((result['passed'], result['pdfOnly']), (False, 35))
+        self.assertTrue(result['tests']['aboveLower']['passed'])
+        self.assertFalse(result['tests']['belowUpper']['passed'])
+
+    def test_rows_of_one_component_count_as_one_group(self):
+        rows = self._observations(120)
+        rows += [{**rows[0], 'pdfHit': 0} for _ in range(3)]
+        result = self._sealed(rows)
+        self.assertEqual((result['components'], result['sourceOnly']), (120, 3))
+        self.assertEqual(result['tests']['aboveLower']['groups'], 120)
+
+    def test_sealed_refusals_name_their_reason(self):
+        rows = self._observations(120)
+        cases = {
+            'firewall_violation': ([{**rows[0], 'firewallViolation': True}, *rows[1:]], {}),
+            'missing_component_id': ([{**rows[0], 'componentId': None, 'paperId': 'p0'}, *rows[1:]], {}),
+            'missing_expected_components': (rows, {'expected_components': None}),
+            'expected_components_mismatch': (rows[1:], {'expected_components': [row['componentId'] for row in rows]}),
+            'mixed_method': ([{**rows[0], 'method': 'mixed'}, *rows[1:]], {}),
+            'unpaired_observation': ([{**rows[0], 'sourceHit': None}, *rows[1:]], {}),
+        }
+        for reason, (observations, options) in cases.items():
+            with self.subTest(reason=reason):
+                result = self._sealed(observations, **options)
+                self.assertEqual((result['passed'], result['reason'], result['tests']), (False, reason, {}))
+        two_methods = [{**row, 'method': 'run-id-lists' if index else 'agreement-units'} for index, row in enumerate(rows)]
+        self.assertEqual(self._sealed(two_methods)['reason'], 'mixed_method')
+        by_paper = [{'paperId': row['componentId'], 'pdfHit': 1, 'sourceHit': 1} for row in rows]
+        self.assertTrue(leak.evaluate_leak_equivalence(by_paper)['passed'])
+
+    def test_a_row_marked_unpaired_is_refused_even_with_both_hits(self):
+        rows = self._observations(175, pairingMode='aligned-run')
+        self.assertTrue(self._sealed(rows, alpha=0.025 / 20)['passed'])
+        for mode in ('unpaired', 'Unpaired'):
+            with self.subTest(mode=mode):
+                result = self._sealed([{**rows[0], 'pairingMode': mode}, *rows[1:]], alpha=0.025 / 20)
+                self.assertEqual((result['passed'], result['reason'], result['tests']),
+                                 (False, 'unpaired_observation', {}))
+
+    def test_registered_leak_increase_requires_every_champion_arm(self):
+        rows = self._observations(150, championPdfHit=1, championSourceHit=1)
+        self.assertTrue(self._sealed(rows, delta_leak_inc=0.1)['passed'])
+        partial = [{key: value for key, value in rows[0].items() if key != 'championSourceHit'}, *rows[1:]]
+        result = self._sealed(partial, delta_leak_inc=0.1)
+        self.assertEqual((result['passed'], result['reason']), (False, 'missing_champion_leak_arm'))
+        self.assertTrue(self._sealed(partial)['passed'])
+        # The challenger alone looks leak-free, but the champion leaned the other way.
+        worse = [{**row, 'championPdfHit': 0 if index < 30 else 1} for index, row in enumerate(rows)]
+        result = self._sealed(worse, delta_leak_inc=0.1)
+        self.assertEqual((result['passed'], result['tests']['increase']['passed']), (False, False))
+        self.assertAlmostEqual(result['tests']['increase']['nullMean'], 0.05)
+
     def test_production_functions_stay_within_ccn_15(self):
         source = CLI_PATH.read_text(encoding='utf-8')
         proc = subprocess.run(
