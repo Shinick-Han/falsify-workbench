@@ -6,12 +6,15 @@ PROVEN_INCONSISTENT_AS_REPORTED only when every reading of the printed number is
 
 Public API:
   extract_vector_chart_bounds(raw_pdf, figure_items) -> one panel per figure item (display-space bbox)
-  verify_chart_claim(claim, panels) -> {'verdict', 'reason', 'panelId', 'readings'}
-    claim: {valueRaw, seriesLabel?, barLabel?, xValue?, panelId?, axisSide?, errorMarginRaw?, metricKind?}
+  parse_error_bar_spec(text, panel_letter=None) -> 'SD:1', 'SE:2', 'CI:95', ..., 'ambiguous' or None
+  verify_chart_claim(claim, panels, require_error_type=False) -> {'verdict', 'reason', 'panelId', 'readings'}
+    claim: {valueRaw, seriesLabel?, barLabel?, xValue?, panelId?, axisSide?, errorMarginRaw?, errorType?, metricKind?}
 """
 from bisect import bisect_left
+from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
 import itertools
 import math
 import re
@@ -31,7 +34,17 @@ _TICK_GAP = 15
 _TOUCH = 2.0
 _IMAGES = ('fill-image', 'fill-imgmask', 'fill-shade')
 _IDENTITY = (1, 0, 0, 1, 0, 0)
-_MULTIPLIER = re.compile(r'(?<!\w)[×x]\s*10|^\s*1e[+\-−]?\d+\s*$')
+_SCALE = r'(?:hundreds|thousands|millions|billions)'
+_MULTIPLIERS = (
+    # scientific: x10^3, a lone 1e6, (10^3)
+    re.compile(r'(?<!\w)[×x]\s*10(?:\s*\^?\s*[+\-−]?\d+)?|^\s*1e[+\-−]?\d+\s*$'
+               r'|\(\s*(?:[×x]\s*)?(?:10\s*\^|1e)[+\-−]?\d+\s*\)', re.I),
+    # a unit set apart: (in millions of USD), "Revenue, millions", "USD / thousands", a lone "Millions"
+    re.compile(rf'(?:\(\s*|,\s*)(?:in\s+)?{_SCALE}\b|/\s*{_SCALE}\b|^\s*{_SCALE}\s*$', re.I),
+    # running words: "income in thousands", "in millions of USD", but not "in hundreds of hospitals"
+    re.compile(rf'\bin\s+{_SCALE}\b(?:\s*$|\s+of\s+(?:USD|EUR|GBP|KRW|JPY|CAD|AUD|dollars?|euros?|pounds?|won|yen'
+               r'|rupees?|yuan)\b)', re.I))
+_CAPTION = re.compile(r'\s*(?:Figure|Fig\.?|Table)\s*S?\d', re.I)
 
 
 class _Refusal(NotEvaluableError):
@@ -176,7 +189,7 @@ def _word(chars, upright, line):
     return dict(text=text, box=box, upright=upright, line=line)
 
 
-def _page_words(page, area):
+def _page_words(page):
     """Words with their direction. A raised exponent reads 10^2; plain extraction would print 102."""
     words = []
     for block in page.get_text('rawdict', flags=pymupdf.TEXTFLAGS_WORDS)['blocks']:
@@ -185,8 +198,15 @@ def _page_words(page, area):
             for blank, group in itertools.groupby(chars, key=lambda c: c[0].isspace()):
                 if not blank:
                     words.append(_word(list(group), line['dir'][0] > .99, line['bbox']))
-    return [w for w in words if area.contains(pymupdf.Point((w['box'][0] + w['box'][2]) / 2,
-                                                            (w['box'][1] + w['box'][3]) / 2))]
+    return _words_in(words, page.rect)
+
+
+def _middle(box):
+    return pymupdf.Point((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+
+
+def _words_in(words, area):
+    return [w for w in words if area.contains(_middle(w['box']))]
 
 
 def _phrases(words):
@@ -443,6 +463,54 @@ def _is_minor_grid(line, lines, axes):
     return any(map(filled, axes))
 
 
+@lru_cache(maxsize=None)
+def _log10_digit(k):
+    return _log10_iv(Fraction(k))
+
+
+def _near_log_minor(line, axis):
+    """The strip around the line can show a value k * 10^d, k = 2..9, of a log axis."""
+    if axis.scale != 'log':
+        return False
+    scaled = _through_pairs(_around(line['points'][0][1], line['half'] + _TOUCH), axis.ticks)
+    return any((_log10_digit(k) + d).meets(scaled)
+               for d in range(math.floor(scaled.lo), math.floor(scaled.hi) + 1) for k in range(2, 10))
+
+
+def _is_x_spine(line, lines, axis):
+    """A line across the whole plot, beyond every tick of the axis, that carries an x tick."""
+    y, (left, right) = line['points'][0][1], _ends(line)
+    if any(p.lo <= y for p, _ in axis.ticks) and any(p.hi >= y for p, _ in axis.ticks):
+        return False
+    widest = max(b - a for a, b in (_ends(s) for s in lines if _is_flat(s, 1)))
+
+    def tick(s):
+        low, high = _ends(s, 1)
+        return (_is_flat(s, 0) and 0 < high - low <= _TICK_LENGTH and left - .5 <= s['points'][0][0] <= right + .5
+                and min(abs(low - y), abs(high - y)) <= line['half'] + .5)
+    return right - left >= .98 * widest and any(map(tick, lines))
+
+
+def _on_decade(line, lines, axis):
+    """The line stands on 10^d at the origin tick or as the x spine, and on none of the minor values.
+
+    The position error is that of the origin tick itself: a loose label elsewhere on the axis says nothing here."""
+    narrow = _around(line['points'][0][1], line['half'] + .5)
+    scaled = _through_pairs(narrow, axis.ticks)
+    decades = range(math.floor(scaled.lo) - 1, math.floor(scaled.hi) + 1)
+    if any(axis.pixel(k * Fraction(10) ** d).meets(narrow) for d in decades for k in range(2, 10)):
+        return False
+    origin, power = min(axis.ticks, key=lambda tick: tick[1].lo)
+    if power.lo == power.hi and power.lo.denominator == 1 and origin.meets(narrow):
+        return True
+    return math.ceil(scaled.lo) <= scaled.hi and _is_x_spine(line, lines, axis)
+
+
+def _is_log_minor(line, lines, axes):
+    """The line may be a minor grid line of a log axis, which has no even spacing to give it away."""
+    return any(_near_log_minor(line, a) and not _on_decade(line, lines, a) for a in axes)
+
+
 # --- bars -----------------------------------------------------------------------------------------
 
 def _bar_paint(d):
@@ -486,6 +554,42 @@ def _drawn_baseline(y, columns, axes, lines):
                and not _is_minor_grid(s, lines, axes) for s in lines)
 
 
+def _dash_gap(ends):
+    """The widest gap inside a dashed line. Three or more dashes show their own spacing, if it is small in the row.
+
+    The upper quartile of the gaps sees the long gap of a dash-dot pattern and passes over dashes drawn twice."""
+    gaps = sorted(b[0] - a[1] for a, b in zip(ends, ends[1:]))
+    usual = gaps[3 * len(gaps) // 4] if len(gaps) > 1 else math.inf
+    return max(_TICK_LENGTH, 1.5 * usual) if usual <= .4 * (ends[-1][1] - ends[0][0]) else _TICK_LENGTH
+
+
+def _dash_runs(flat):
+    """One line for each row of short strokes with short or regular gaps: a dashed line that was drawn dash by dash."""
+    runs, reach = [], -math.inf
+    dashes = sorted((s for s in flat if _ends(s)[1] - _ends(s)[0] <= _TICK_LENGTH), key=lambda s: _ends(s)[0])
+    widest = _dash_gap([_ends(s) for s in dashes]) if dashes else 0
+    for dash in dashes:
+        left, right = _ends(dash)
+        if left - reach > widest:   # the tick marks on two sides of a plot are no line
+            runs.append([])
+            reach = right
+        runs[-1].append(dash)
+        reach = max(reach, right)
+    lines = []
+    for run in runs:
+        xs, ys = ([p[dim] for s in run for p in s['points']] for dim in (0, 1))
+        y = (min(ys) + max(ys)) / 2
+        lines.append(dict(points=[(min(xs), y), (max(xs), y)], half=max(s['half'] for s in run)))
+    return lines
+
+
+def _lines_under(y, columns, lines):
+    """Lines along y, longer than a tick mark, that pass under one of the columns."""
+    flat = [s for s in lines if _is_flat(s, 1) and abs(s['points'][0][1] - y) <= _TOUCH]
+    return [s for s in flat + _dash_runs(flat) for left, right in [_ends(s)] if right - left > _TICK_LENGTH
+            and any(left < c[0]['box'][2] and right > c[0]['box'][0] for c in columns)]
+
+
 def _baseline(columns, axes, lines):
     """The edge most columns share, top or bottom; ties go to the axis origin. None unless the axis allows it.
 
@@ -495,9 +599,10 @@ def _baseline(columns, axes, lines):
 
     def allowed(y):
         """At an axis origin, beyond the ticks on the side of that origin, or on a drawn baseline."""
-        return (reach(y) <= _TOUCH or any(not a.span[0] <= y <= a.span[1]
+        base = (reach(y) <= _TOUCH or any(not a.span[0] <= y <= a.span[1]
                                           and abs(y - a.origin) <= abs(y - sum(a.span) + a.origin) for a in axes)
                 or _drawn_baseline(y, sharing(y), axes, lines))
+        return base and not any(_is_log_minor(s, lines, axes) for s in _lines_under(y, sharing(y), lines))
 
     def sharing(y):
         return [c for c in columns if any(abs(e - y) <= _TOUCH for r in c for e in (r['box'][1], r['box'][3]))]
@@ -634,7 +739,7 @@ def _flat_series(lines, legend, axes, width):
     """Horizontal lines in a legend stroke style inside the plot; axis spines and tick grid lines are not series.
 
     A line on a tick may be a grid line when it is solid, in the paint of the axes or in that of a vertical line
-    across the plot: it can hide other curves but decides no claim."""
+    across the plot, or a minor grid line of a log axis: it can hide other curves but decides no claim."""
     styles = {style for entry in legend for style in entry['styles']}
     flat = [s for s in lines if _is_flat(s, 1)] if axes else []
     lengths = [right - left for left, right in map(_ends, flat)]
@@ -650,9 +755,10 @@ def _flat_series(lines, legend, axes, width):
         return (stroke['style'][1] and stroke['style'] not in styles and length >= .98 * max(lengths)
                 and _on_tick(stroke['points'][0][1], axes))
 
-    def unclear(stroke):
-        return _on_tick(stroke['points'][0][1], axes) and (not stroke['style'][1] or stroke['style'] in grid_styles)
-    return [dict(s, unclear=unclear(s))
+    def unclear(stroke, length):
+        on_tick = _on_tick(stroke['points'][0][1], axes) and (not stroke['style'][1] or stroke['style'] in grid_styles)
+        return on_tick or length >= .98 * max(lengths) and any(_near_log_minor(stroke, a) for a in axes)
+    return [dict(s, unclear=unclear(s, length))
             for s, length in zip(flat, lengths) if length >= max(10, .15 * width) and named(s['style'])
             and not _at_edge(s['points'][0][1], axes) and not lone_grid(s, length) and not _is_grid(s, lines, axes)]
 
@@ -785,29 +891,38 @@ def _sides(axes, marks):
     return sides
 
 
-def _x_axis(words, segments, axis, width):
+def _x_fit(words, axis, width):
     rows = [f for f in _axis_fits(words, 0, width) if not axis.span[0] < f['usedTicks'][0]['align'] < axis.span[1]]
-    if not rows:
-        return None
-    fit = min(rows, key=lambda f: min(abs(f['usedTicks'][0]['align'] - y) for y in axis.span))
+    return min(rows, key=lambda f: min(abs(f['usedTicks'][0]['align'] - y) for y in axis.span), default=None)
+
+
+def _x_axis(fit, words, segments):
     try:
-        return _build_axis(fit, segments, words, 0)
+        return fit and _build_axis(fit, segments, words, 0)
     except _Refusal:
         return None
 
 
-def _has_multiplier(words, fits):
-    ticks = {id(t['word']) for f in fits for t in f['usedTicks']}
+def _has_multiplier(words, fits, padded):
+    """A line of text around the axes, other than ticks and captions, scales the printed tick values.
+
+    A title can stand further out than the labels that calibrate the axis, so the search reaches 44 pt from the ticks."""
+    ticks = {(t['word']['box'], t['word']['text']) for f in fits for t in f['usedTicks']}
+    left, top, right, bottom = zip(*(box for box, _ in ticks))
+    area = padded | pymupdf.Rect(min(left) - 44, min(top) - 44, max(right) + 44, max(bottom) + 44)
+    near = {w['line'] for w in _words_in(words, area)}
     lines = {}
     for word in words:
-        if id(word) not in ticks:
+        if word['line'] in near and (word['box'], word['text']) not in ticks:
             lines.setdefault(word['line'], []).append(word['text'])
-    return any(_MULTIPLIER.search(' '.join(line)) for line in lines.values())
+    texts = [text for text in map(' '.join, lines.values()) if not _CAPTION.match(text)]
+    return any(rule.search(text) for rule in _MULTIPLIERS for text in texts)
 
 
 def _measure(page, area):
     padded = (area + (-32, -32, 32, 32)) & page.rect
-    words, drawings = _page_words(page, padded), _drawings(page, area)
+    page_words, drawings = _page_words(page), _drawings(page, area)
+    words = _words_in(page_words, padded)
     if not drawings:
         raise _Refusal('no_native_vector_geometry')
     phrases, covers, strokes = _phrases(words), _covers(drawings, page), _strokes(drawings)
@@ -825,14 +940,545 @@ def _measure(page, area):
         raise _Refusal('no_native_vector_geometry')
     if not axes:
         raise _Refusal('axis_unavailable')
-    if _has_multiplier(words, fits):
+    x_fit = _x_fit(words, axes[0], padded.width)
+    if _has_multiplier(page_words, fits + [x_fit] * bool(x_fit), padded):
         raise _Refusal('axis_multiplier')
     sides, whiskers = _sides(axes, marks), _whiskers(strokes, axes, covers)
     _label_marks(marks, phrases, axes[0])
     for bar in bars:
         bar['values'] = {side: _bar_values(bar, axis, whiskers) for side, axis in sides.items()}
     return dict(leftAxis=sides.get('left'), rightAxis=sides.get('right'), dualAxis=len(sides) == 2, marks=marks,
-                xAxis=_x_axis(words, segments, axes[0], padded.width), legend=legend, whiskers=whiskers)
+                xAxis=_x_axis(x_fit, words, segments), legend=legend, whiskers=whiskers)
+
+
+# --- captions: panel letters and what the error bars show ------------------------------------------
+
+_AND = r'\s*(?:,(?:\s*and\b)?|and|&|[-–])\s*(?:\d{1,3})?'
+_LETTERS = rf'[A-Za-z]\b(?:{_AND}\(?[A-Za-z]\b\)?|\){_AND}\([A-Za-z]\b\)?)*'
+_PANEL_REF = re.compile(rf'(?:\b(?:Figures?|Figs?\.?)|그림)\s*(\d{{1,3}})(?:\s*\()?({_LETTERS})', re.I)
+# (a) ..., ( A ), [A], (panel A), explicit "Panel A ...", or any standalone letter + panel delimiter (:, ), ,, ., -, –, —)
+_PANEL_MARK = re.compile(
+    rf'\(\s*(?:(?i:panels?\s+))?({_LETTERS})\s*\)'
+    rf'|\[\s*(?:(?i:panels?\s+))?({_LETTERS})\s*\]'
+    rf'|(?<!\w)(?:(?i:\bpanels?\s+))?({_LETTERS})\s*[,;:.)–—-]'
+    rf'|(?i:\bpanels?\s+)({_LETTERS})(?!\w)')
+_SENTENCE_START = re.compile(r'(?:^|[;:|]|(?<!\bcf)(?<!\bvs)(?<!\be\.g)(?<!\bi\.e)(?<!\bref)(?<!\betc)\.)\s*\Z', re.I)
+# What stands before a definite panel mark: a sentence boundary (any whitespace after), optionally followed by Fig. N / Panel on the same line.
+_MARK_CUE = re.compile(
+    r'(?:^|[;:|]|(?<!\bcf)(?<!\bvs)(?<!\be\.g)(?<!\bi\.e)(?<!\bref)(?<!\betc)\.)\s*'
+    r'(?:(?:\b(?:figs?|figures?)\.?\s*\d+|\bpanels?)[^\S\n\r\u2028\u2029]*)?\Z', re.I)
+_LINE_BREAK = re.compile(r'[\n\r\u2028\u2029][^\S\n\r\u2028\u2029]*\Z')
+# Trailing/mid-sentence panel references ("SD in (A)", "SD in panel A") cannot be safely forward-split.
+_TRAILING_MARK = re.compile(rf'\b(?:for|in|of|see)\s+(?:(?:panels?\s+)?\({_LETTERS}\)|panels?\s+{_LETTERS}(?!\w))', re.I)
+_LEVEL = re.compile(
+    r'(?P<level>\d{2}(?:\.\d+)?)\s*%?\s*(?:CIs?\b|CrIs?\b|(?i:confidence|credible)\s+(?i:intervals?|limits?))'
+    r'|(?:\b(?:CIs?|CrIs?)\b|(?i:\b(?:confidence|credible)\s+(?:intervals?|limits?)))'
+    r'(?:\s*[(,:]?\s*(?P<after>\d{2}(?:\.\d+)?)\s*%)?')
+_SPREAD = re.compile(
+    r'(?:(?P<value>\d\s*(?:%|(?!mean|median)[A-Za-zµ/]{1,6})?\s*\(?)?(?:±|\+/[-−])\s*)?'
+    r'(?:(?P<times>(?<![\d.])\d+(?:\.\d+)?|\b(?i:one|two|three|twice|double))\s*(?P<unit>%)?\s*(?:[×x*]|times)?\s*(?:the\s+)?)?'
+    r'(?<![A-Za-z])(?P<kind>SDs?|SEMs?|SEs?|[sS]\.\s?[dD]\.|[sS]\.\s?[eE]\.(?:\s?[mM]\.)?|(?i:standard\s+(?:deviation|error)s?))(?!\w)')
+_ASYMMETRIC = re.compile(r'\bIQRs?\b|\b(?i:interquartile|quartiles?|min(?:imum)?\s*(?:[-–/]|to|and)\s*max(?:imum)?)\b'
+                         r'|(?i:\b(?:error\s+bars?|whiskers?|mean|median)\b[^.;]*\brange\b)')
+_TIMES = dict(one=1, two=2, three=3, twice=2, double=2)
+
+
+def _spread_code(match):
+    """SD:k or SE:k. In 50 +- 5 SD the 5 is a measured error, not a multiple."""
+    kind = 'SE' if re.match(r's\W*e|standard\s+e', match['kind'], re.I) else 'SD'
+    times = match['times']
+    if times is None or match['value'] or match['unit']:
+        return f'{kind}:1'
+    return f'{kind}:{float(_TIMES.get(times.lower(), times)):g}'
+
+
+def _error_codes(text):
+    codes = {f"CI:{m['level'] or m['after'] or 'unspecified'}" for m in _LEVEL.finditer(text)}
+    codes |= {_spread_code(m) for m in _SPREAD.finditer(_LEVEL.sub(' ', text))}
+    return codes | ({'INTERVAL_NON_SYMMETRIC'} if _ASYMMETRIC.search(text) else set())
+
+
+def _letters(text):
+    """A, B and C from "A, B", "a and b" or "A-C"."""
+    found, last, spread = set(), None, False
+    for part in re.findall(r'(?<![A-Za-z])[A-Za-z](?![A-Za-z])|[-–]', text):
+        if part in '-–':
+            spread = True
+            continue
+        letter = part.upper()
+        found |= {chr(c) for c in range(ord(last), ord(letter))} if spread and last else set()
+        found.add(letter)
+        last, spread = letter, False
+    return found
+
+
+_DOTTED_ABBREV = re.compile(
+    r'(?:\b(?:s\.d|s\.e(?:\.m)?|S\.D|S\.E(?:\.M)?|e\.g|i\.e|a\.m|p\.m)\.'
+    r'|(?:±|\+/[-−])\s*s\.\s?(?:d|e(?:\.\s?m)?)\.)\s*\Z')
+_DOTTED_ABBREV_START = re.compile(r'(?:s\.d|s\.e(?:\.m)?|S\.D|S\.E(?:\.M)?|e\.g|i\.e|a\.m|p\.m)\.')
+_SPACED_STAT_START = re.compile(r's\.\s?(?:d|e(?:\.\s?m)?)\.')
+
+
+def _is_abbrev(caption, mark):
+    """Non-panel dotted abbreviations (s.d., s.e.m., e.g., i.e., a.m., p.m.) and unit fractions inside '(m/s)'."""
+    if not mark[3] or re.search(r'\bpanels?\s', mark[0], re.I):
+        return False
+    if mark[0].endswith(')') and re.search(r'\([^()]*[/⁄∕·⋅∙•*×]\s*\Z', caption[:mark.start(3)]):
+        return True
+    if not mark[0].rstrip().endswith('.'):
+        return False
+    if _DOTTED_ABBREV.search(caption, 0, mark.end()) or _DOTTED_ABBREV_START.match(caption, mark.start(3)):
+        return True
+    return bool(re.search(r'(?:±|\+/[-−])\s*\Z', caption[:mark.start(3)]) and _SPACED_STAT_START.match(caption, mark.start(3)))
+
+
+def _is_cued(caption, mark):
+    """Definite sentence/panel cue: not mid-sentence, bare newline, cf./vs./e.g., bare 'X.', or tight 'X-word'."""
+    if mark[3] and not re.search(r'\bpanels?\s', mark[0], re.I):
+        if mark[0].rstrip().endswith('.'):
+            return False
+        if mark[0].endswith('-') and not re.match(r'\s', caption[mark.end():]):
+            return False
+    pos = mark.start(3) if mark[3] else mark.start()
+    return bool(_MARK_CUE.search(caption, 0, pos))
+
+
+def _is_line_mark(caption, mark):
+    pos = mark.start(3) if mark[3] else mark.start()
+    return bool(_LINE_BREAK.search(caption, 0, pos))
+
+
+def _mark_text(mark):
+    return next(g for g in mark.groups() if g)
+
+
+def _mark_letters(mark):
+    return _letters(_mark_text(mark))
+
+
+_BARE_VERB_COMMON = (
+    r'represents?|depicts?|illustrates?|summari[sz]es?|compares?|contains?|gives?|indicates?|demonstrates?'
+    r'|denotes?|reflects?|corresponds?|is|are|was|were|has|have')
+_BARE_PANEL_VERB = re.compile(
+    rf'(?<!\w)(?:([A-Za-z])\s+(?:shows|displays|plots|presents|reports|{_BARE_VERB_COMMON})'
+    rf'|([B-Zb-z])\s+(?:show|display|plot|present|report)'
+    rf'|\b(?:in|for|of|from|with|to)\s+([A-Za-z])\s+(?:show|display|plot|present|report)(?!\s+of\b)'
+    rf'|([A-Za-z])\s+(?:(?:error\s+)?bars|whiskers))\b', re.I)
+_BARE_PANEL_PREP = re.compile(
+    r'(?i:\b(?:in|for|of|from|with|to|than|like|as|versus|vs\.?)\s+)([A-Za-z])(?!\w|\s*[=<>≤≥])')
+_ARTICLE_IDIOM = re.compile(
+    r'[Aa]\s+(?:total|number|sample|subset|set|series|group|cohort|pair|range|fraction|majority|minimum|maximum'
+    r'|population|pool|batch|report|study|trial|experiment|plot|summary|comparison)\s+of\b', re.I)
+_FIG_LEAD = re.compile(r'^\s*(?:(?:Figures?|Figs?\.?|그림)\s*S?\d+[.:]?\s*)?\Z', re.I)
+_SHOWS_NOT_OBJ = frozenset({
+    'in', 'of', 'from', 'for', 'on', 'at', 'by', 'to', 'with', 'and', 'or',
+    'are', 'were', 'have', 'show', 'compare', 'use', 'include', 'describe', 'focus'})
+_A_FIG_NOUN = (
+    r'(?:(?:bar|box|scatter|line|violin|forest|dot|strip|pie|flow|funnel|volcano|kaplan[-‐‑]meier)\s*[-‐‑]?\s*)?'
+    r'(?:chart|plot|graph|diagram|histogram|curve|heatmap|map|distribution|profile|schematic|panel|figure)')
+_A_STUDY_NOUN = r'(?:experiment|study|trial|assay|cohort|model|summary|comparison|overview)'
+_A_SING_VERB = (
+    r'(?:is|was|has|depicts|illustrates|represents|summarizes|summarises|compares|contains|gives'
+    r'|indicates|demonstrates|denotes|reflects|corresponds|varies|differs|reaches|remains|includes|excludes)')
+_A_FIG_PART = r'(?:showing|displaying|presenting|depicting|illustrating|representing|summarizing|summarising|comparing)'
+_A_ADJ = (
+    r'(?!data\b|media\b|criteria\b|mice\b|spectra\b|indices\b|analyses\b)'
+    r'(?![a-z-]*[^suia]s\b)[a-z]+(?:[-‐‑][a-z]+)*')
+_A_CONSONANT = r'(?=(?:[bcdfghjklmnpqrstvwxyz]|u(?:nit|nif|niq|ser|til|sag|nivers)))'
+_A_ALLOW_FIG = re.compile(
+    rf'A\s+{_A_CONSONANT}(?:{_A_ADJ}\s+){{0,2}}{_A_FIG_NOUN}'
+    r'(?:\s+with\s+(?:error\s+bars|whiskers|SD|SE|SEM|CI))?'
+    rf'(?P<cont>\s*[,(]|\s+(?:of|{_A_SING_VERB}|shows|{_A_FIG_PART})\b)')
+_A_ALLOW_STUDY = re.compile(
+    rf'A\s+{_A_CONSONANT}(?:{_A_ADJ}\s+){{0,2}}{_A_STUDY_NOUN}(?P<cont>\s*[,(]|\s+(?:of|{_A_SING_VERB}|shows)\b)')
+_A_INF_VERB = re.compile(r'\b(?:to|can|could|may|might|must|shall|should|will|would)\s+[a-z]+\b', re.I)
+_A_PLURAL_PRED = re.compile(r'\b(?:are|were|have|do|show|differ|vary|remain|occur|exceed|depend)\b', re.I)
+_A_SUBORD = re.compile(r'\b(?:that|which|who|where|when|while|whereas|if|because|although|though)\b|[,;:()\[\]±=.!?]', re.I)
+
+
+def _is_non_article_a(caption, pos):
+    """True unless sentence-head 'A' explicitly opens a singular figure/study caption (fail-closed)."""
+    m = _A_ALLOW_FIG.match(caption, pos) or _A_ALLOW_STUDY.match(caption, pos)
+    if not m:
+        return True
+    cont = m['cont'].strip()
+    if cont in (',', '(') or re.fullmatch(_A_SING_VERB, cont):
+        return False
+    tail = caption[m.end():]
+    if cont == 'shows':
+        nxt = re.match(r'\s+(\S+)', tail)
+        return not nxt or nxt[1].rstrip(',.;:()[]').lower() in _SHOWS_NOT_OBJ
+    cut = _A_SUBORD.search(tail)
+    span = _A_INF_VERB.sub('', tail[:cut.start()] if cut else tail)
+    return bool(_A_PLURAL_PRED.search(span))
+_LOWER_A_NON_ARTICLE = re.compile(
+    r'a(?:\s*(?:[,;:!?)\]]|\.(?!\w)|\Z)|\s+(?:only|alone|and|or|but|while|whereas|versus|vs\.?|to|for|of|in|on|at|by|from|with'
+    r'|[A-Z]|(?:error\s+)?bars|whiskers)\b)')
+_LOWER_SI_OR_VAR = frozenset('smghlnktpxyz')
+_STAT_UPPER = frozenset('NPFRTZUWHQ')
+_GROUP_BEFORE = re.compile(
+    r'\b(?:groups?|arms?|cohorts?|classes?|types?|strains?|models?|methods?|conditions?|treatments?|drugs?|variants?|clusters?|categories?|series)\s+\Z',
+    re.I)
+_STAT_NUM = r'(?P<num>[-‐‑−–+]?\s*(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+))(?![\d%]|\.\d|,\d)'
+_STAT_REL = re.compile(rf'\s*[=<>≤≥]\s*{_STAT_NUM}', re.I)
+_STAT_APPROX = re.compile(rf'\s*[=<>≤≥≈~∼≃≅≊]\s*{_STAT_NUM}', re.I)
+_STAT_TAIL_OK = re.compile(
+    r'\s*(?:[;:\])]|\.(?!\d)|\Z'
+    r'|\b(?:and|or|for|per|in|of|at|on|from|with|while|whereas|where|when|if|as|by|to|each|total'
+    r'|subjects?|patients?|samples?|runs?|trials?|replicates?|groups?|mice|cells|animals?|observations?|measurements?|pairs?|points?)\b)',
+    re.I)
+_ABBR_BEFORE_DOT = re.compile(
+    r'\b(?:approx|ca|vs|cf|std|avg|est|min|max|figs?|tabs?|eqs?|refs?|secs?|e\.g|i\.e|s\.d|s\.e|s\.e\.m)\Z', re.I)
+_SENTENCE_BREAK = re.compile(r'[;]|\.(?=\s*(?:(?!(?:SDs?|SEMs?|SEs?|CIs?|CrIs?|IQRs?)(?!\w))[A-Z]|\Z))')
+_DIRECT_ERR_NUM = re.compile(
+    r'(?:±|\+/[-−])\s*(?:[≈~∼≃≅≊]\s*)?(?:\d|\.\d)'
+    r'|\b(?:SDs?|SEMs?|SEs?|s\.\s?d\.|s\.\s?e\.(?:\s?m\.)?|standard\s+(?:deviation|error)s?|IQRs?)(?!\w)'
+    r'\s*(?:[=<>≤≥≦≧:≈~∼≃≅≊]|\bof\b|\bequals?\b)\s*(?:[≈~∼≃≅≊(\[]\s*)*[-‐‑−–+]?(?:\d|\.\d)', re.I)
+_NON_ERR_NUM = re.compile(
+    r'\b(?:\d+(?:\.\d+)?|\.\d+)\s*%\s*(?=(?:CIs?|CrIs?|confidence|credible)\b)'
+    r'|\b[nN]\s*=\s*\d+(?:,\d{3})*'
+    r'|\b(?:for|across|in|per|during|after|before|at|on)\s+(?:'
+    r'(?:day|week|month|year|hour|minute|second|epoch|step|time|dose|trial|run|experiment|group|panel|batch|cohort|session)s?\s*\d+(?:\.\d+)?'
+    r'|[tx]\s*=\s*\d+(?:\.\d+)?'
+    r'|\d+(?:\.\d+)?\s+(?:days?|weeks?|months?|years?|hours?|minutes?|seconds?'
+    r'|replicates?|samples?|groups?|trials?|runs?|experiments?|mice|animals?|patients?|subjects?'
+    r'|cells|independent|biological|technical|repeats?|measurements?|observations?))\b'
+    r'|\bfrom\s+\d+(?:\.\d+)?\s+(?:independent\s+)?(?:experiments?|replicates?|runs?|trials?|batches?)(?!\s+to\b)\b'
+    r'|\b(?:Figs?|Tables?|Panels?|Eqs?)\.?\s*S?\d+\b', re.I)
+_PREP_BEFORE = re.compile(r'\b(?:in|for|of|from|with|to|than|like|as|versus|vs\.?|see)\s+\Z', re.I)
+_LOWER_PANEL_FOLLOW = re.compile(
+    r'[a-z]\s+(?:only|alone|and\s+[a-z]\b|or\s+[a-z]\b|versus|vs\.?|(?:error\s+)?bars|whiskers)\b', re.I)
+_INLINE_COMMA_PRE = re.compile(r'(?:[,;:]|\band|\bwhereas|\bwhile|[–—])\s*\Z', re.I)
+
+
+def _exact_chars(text):
+    return set(re.findall(r'(?<![A-Za-z])[A-Za-z](?![A-Za-z])', text))
+
+
+def _is_hyphen_word(caption, mark):
+    return bool(mark[3] and mark[0].endswith('-') and re.match(r'[A-Za-z]-[a-z]', caption[mark.start(3):]))
+
+
+def _is_sentence_mark(caption, mark):
+    return bool(mark[3] and not _is_hyphen_word(caption, mark)
+                and (_SENTENCE_START.search(caption, 0, mark.start(3)) or _is_line_mark(caption, mark)))
+
+
+def _is_inline_mark(caption, mark):
+    """Explicit inline panel marker ('Growth, B: ...', 'Growth, b, ...'), excluding 'in s,' / 'group A.'."""
+    if mark[2]:
+        return True
+    if not mark[3] or _is_hyphen_word(caption, mark):
+        return False
+    sep = mark[0][-1]
+    if sep in ':;)–—' or (sep == '-' and re.match(r'\s', caption[mark.end():])):
+        return True
+    return bool(sep == ',' and _INLINE_COMMA_PRE.search(caption, 0, mark.start(3)))
+
+
+def _is_prep_mark(caption, mark, known_letters, has_lower_panel):
+    pos = mark.start(3) if mark[3] else mark.start()
+    if not _PREP_BEFORE.search(caption, 0, pos):
+        return False
+    if not mark[3]:
+        return True
+    text = mark[3].strip()
+    return len(text) != 1 or _is_prep_panel(caption, mark.start(3), text, known_letters, has_lower_panel)
+
+
+def _has_explicit_panel(caption, found, known_letters, has_lower_panel):
+    return any(_is_sentence_mark(caption, m) or _is_inline_mark(caption, m)
+               or _is_prep_mark(caption, m, known_letters, has_lower_panel)
+               or re.search(r'\bpanels?\s', m[0], re.I) or len(_mark_letters(m)) >= 2 for m in found)
+
+
+def _covered(pos, spans):
+    return any(a <= pos < b for a, b in spans)
+
+
+def _balanced_paren(text):
+    """Split leading '(...)' with balanced nested parentheses from its trailing text."""
+    depth = 0
+    for idx, ch in enumerate(text):
+        depth += (ch == '(') - (ch == ')')
+        if depth == 0:
+            return text[:idx + 1], text[idx + 1:]
+    return text, ''
+
+
+def _parse_stat_num(raw):
+    cleaned = re.sub(r'[,\s]+', '', raw).translate(str.maketrans('−–‐‑', '----'))
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _sentence_prefix(body):
+    for m in _SENTENCE_BREAK.finditer(body):
+        if m[0] == ';' or not _ABBR_BEFORE_DOT.search(body, 0, m.start()):
+            return body[:m.start()]
+    return body
+
+
+def _has_direct_comma_error(rest):
+    """True when a comma clause in the same sentence attaches a numeric error bound (e.g. ', SD <= .1', ', 95% CI from .5 to .9')."""
+    sentence = _sentence_prefix(rest[1:].lstrip())
+    if sentence.startswith('('):
+        inner, tail = _balanced_paren(sentence)
+        sentence = f'{inner[1:-1]}, {tail}' if inner.endswith(')') else inner[1:]
+    for seg in re.split(r',(?!\d{3}(?!\d))', sentence):
+        if _DIRECT_ERR_NUM.search(seg):
+            return True
+        cleaned = _NON_ERR_NUM.sub('', seg)
+        if (_error_codes(cleaned) or re.search(r'±|\+/[-−]', cleaned)) and re.search(r'\d', cleaned):
+            return True
+    return False
+
+
+def _is_stat_var(caption, end, ch):
+    upper = ch.upper()
+    if upper not in _STAT_UPPER:
+        return False
+    m = (_STAT_APPROX if upper in 'NP' else _STAT_REL).match(caption, end)
+    if not m:
+        return False
+    val = _parse_stat_num(m['num'])
+    if val is None or (upper == 'P' and not 0 <= val <= 1) or (upper == 'N' and val < 0):
+        return False
+    rest = caption[m.end():].lstrip()
+    for _ in range(4):
+        if not rest.startswith('('):
+            break
+        inside, rest = _balanced_paren(rest)
+        if _error_codes(inside) or re.search(r'±|\+/[-−]', inside):
+            return False
+        rest = rest.lstrip()
+    if rest.startswith(','):
+        return not _has_direct_comma_error(rest)
+    return bool(_STAT_TAIL_OK.match(rest))
+
+
+def _is_sentence_head_panel(caption, pos, end, ch):
+    if ch == 'I' or not (_SENTENCE_START.search(caption, 0, pos) or _LINE_BREAK.search(caption, 0, pos)):
+        return False
+    if ch == 'A':
+        if _ARTICLE_IDIOM.match(caption, pos):
+            return False
+        return not _FIG_LEAD.match(caption[:pos]) or _is_non_article_a(caption, pos)
+    if ch == 'a':
+        return not _ARTICLE_IDIOM.match(caption, pos)
+    return not _is_stat_var(caption, end, ch)
+
+
+def _bare_verb_barriers(caption, spans):
+    """Unpunctuated narrative verb/noun mentions ('B shows ...', 'a denote', 'B error bars', 'b/A estimates') as barriers."""
+    barriers = []
+    for m in _BARE_PANEL_VERB.finditer(caption):
+        idx = next(i for i in (1, 2, 3, 4) if m[i])
+        if not _covered(m.start(idx), spans):
+            barriers.append((m.start(idx), m.end(idx), set(), {m[idx].upper()}))
+            spans.append((m.start(idx), m.end(idx)))
+    for m in re.finditer(r'(?<!\w)([A-Za-z])(?=\s+\S|\s*[=<>≤≥≈~∼≃≅≊])', caption):
+        if not _covered(m.start(1), spans) and _is_sentence_head_panel(caption, m.start(1), m.end(1), m[1]):
+            barriers.append((m.start(1), m.end(1), set(), {m[1].upper()}))
+            spans.append((m.start(1), m.end(1)))
+    return barriers
+
+
+def _is_prep_panel(caption, pos, ch, known_letters, has_lower_panel):
+    if ch.isupper():
+        return True
+    if ch == 'a':
+        if _ARTICLE_IDIOM.match(caption, pos):
+            return False
+        return bool(known_letters or _LOWER_A_NON_ARTICLE.match(caption, pos))
+    if ch.upper() in known_letters or _LOWER_PANEL_FOLLOW.match(caption, pos):
+        return True
+    return ch not in _LOWER_SI_OR_VAR or bool(has_lower_panel and ch not in 'smghl')
+
+
+def _bare_prep_barriers(caption, spans, known_letters, has_lower_panel):
+    """Prepositional bare panel mentions ('in B', 'in b only', 'in a show/denote') as neutral barriers."""
+    barriers = []
+    for m in _BARE_PANEL_PREP.finditer(caption):
+        if not _covered(m.start(1), spans) and _is_prep_panel(caption, m.start(1), m[1], known_letters, has_lower_panel):
+            barriers.append((m.start(1), m.end(1), set(), {m[1].upper()}))
+            spans.append((m.start(1), m.end(1)))
+    return barriers
+
+
+def _is_bare_article(caption, pos, ch):
+    if ch == 'A':
+        return bool(_SENTENCE_START.search(caption, 0, pos) and _ARTICLE_IDIOM.match(caption, pos))
+    return ch == 'a' and bool(_ARTICLE_IDIOM.match(caption, pos))
+
+
+def _is_bare_ref_panel(caption, pos, end, ch, known_letters, has_cued):
+    if _is_bare_article(caption, pos, ch):
+        return False
+    if ch.upper() in known_letters:
+        return True
+    if ch == 'a':
+        return bool(_LOWER_A_NON_ARTICLE.match(caption, pos))
+    if not (has_cued and ch.isupper() and ch != 'I'):
+        return False
+    return not (re.search(r'\d\s*\Z', caption[:pos]) or _GROUP_BEFORE.search(caption, 0, pos) or _is_stat_var(caption, end, ch))
+
+
+def _bare_ref_barriers(caption, spans, known_letters, has_cued):
+    """Unpunctuated references to known figure panel letters or non-idiom 'A'/'a' as neutral barriers."""
+    return [(m.start(), m.end(), set(), {m[1].upper()})
+            for m in re.finditer(r'(?<!\w)([A-Za-z])(?!\w|\.[A-Za-z])', caption)
+            if not _covered(m.start(), spans) and _is_bare_ref_panel(caption, m.start(), m.end(), m[1], known_letters, has_cued)]
+
+
+def _is_multi_panel(caption, found, bare_signals, ref_letters, panel_letter, cued, known, has_lower):
+    if ref_letters or panel_letter or cued or bare_signals or _has_explicit_panel(caption, found, known, has_lower):
+        return True
+    loose = set().union(*(_mark_letters(m) for m in found if m.start() not in cued))
+    return len(loose) >= 2 or sum(_is_line_mark(caption, m) for m in found) >= 2
+
+
+def _mixed_case(found, cued):
+    """True when cued marks mix uppercase and lowercase panel letters (e.g. '(A)...(B)... a, ...')."""
+    cases = {ch.isupper() for m in found if m.start() in cued for ch in _exact_chars(_mark_text(m))}
+    return len(cases) > 1
+
+
+def _declared_panel_chars(caption, own_refs, found, cued):
+    explicit = [m for m in found if m.start() in cued or _is_inline_mark(caption, m)
+                or re.search(r'\bpanels?\s', m[0], re.I) or len(_mark_letters(m)) >= 2]
+    return set().union(*(_exact_chars(ref[2]) for ref, _ in own_refs), *(_exact_chars(_mark_text(m)) for m in explicit))
+
+
+def _panel_marks(caption, refs, own_refs, panel_letter=None):
+    """(start, end, owned_letters, raw_letters) of each panel mark.
+
+    Only explicitly cued marks open an owned panel; every uncued or narrative mark in a multi-panel caption opens a
+    neutral barrier (owned_letters=set()) so ambiguous boundaries never leak an error type to either panel."""
+    ref_letters = set().union(*(letters for _, letters in own_refs))
+    found = [m for m in _PANEL_MARK.finditer(caption)
+             if not _is_abbrev(caption, m) and not any(r.start() <= m.start() < r.end() for r, _ in refs)]
+    cued = {m.start() for m in found if _is_cued(caption, m)}
+    chars = _declared_panel_chars(caption, own_refs, found, cued)
+    known, has_lower = {ch.upper() for ch in chars}, any(ch.islower() for ch in chars)
+    spans = [(r.start(), r.end()) for r, _ in refs] + [(m.start(), m.end()) for m in found]
+    bare_signals = _bare_verb_barriers(caption, spans) + _bare_prep_barriers(caption, spans, known, has_lower)
+    if not _is_multi_panel(caption, found, bare_signals, ref_letters, panel_letter, cued, known, has_lower):
+        return []
+    if _mixed_case(found, cued):
+        cued = set()
+    marks = [(m.start(), m.end(), _mark_letters(m) if m.start() in cued else set(), _mark_letters(m)) for m in found]
+    return sorted(marks + bare_signals + _bare_ref_barriers(caption, spans, known, bool(cued or own_refs)), key=lambda x: x[0])
+
+
+def _own_refs(caption, refs):
+    figure = re.search(r'\d+', caption)
+    return [(ref, letters) for ref, letters in refs if figure and ref[1] == figure[0]]
+
+
+def _hold_reopened(marks, caption):
+    """A panel letter opened a second time inside a caption (e.g. '(B) Note: (A)...') becomes a neutral barrier."""
+    seen, out = set(), []
+    for start, end, owned, raw in marks:
+        leading_header = len(owned) > 1 and not caption[:start].strip()
+        if owned and not leading_header and (owned & seen):
+            out.append((start, end, set(), raw))
+            continue
+        if not leading_header:
+            seen |= owned
+        out.append((start, end, owned, raw))
+    return out
+
+
+def _part_marks(caption, refs, own_refs, panel_letter=None):
+    """The panel marks and the references to the figure itself, in order: what opens the parts of the caption."""
+    marks = _panel_marks(caption, refs, own_refs, panel_letter)
+    # Without preceding sentence punctuation, a mid-caption or line-wrapped "Fig. 1B." is held as a neutral barrier
+    # so neither the preceding panel nor the named panel can inherit ambiguous text.
+    own = [(ref.start(), ref.end(), letters if _SENTENCE_START.search(caption, 0, ref.start()) else set(), letters)
+           for ref, letters in own_refs]
+    if not marks and len(own) == 1 and not caption[:own[0][0]].strip():
+        return []   # "Fig. 1A and 1B. Mean ± SD." has one part
+    return _hold_reopened(sorted(marks + own, key=lambda mark: mark[0]), caption)
+
+
+def _panel_parts(caption, panel_letter=None):
+    """(letters, text) of each lettered part; the text before the first letter belongs to every panel.
+
+    A caption that names one panel at most, counting the given one, has no parts unless a neutral barrier splits it."""
+    refs = [(m, _letters(m[2])) for m in _PANEL_REF.finditer(caption)]
+    own_refs = _own_refs(caption, refs)
+    marks = _part_marks(caption, refs, own_refs, panel_letter)
+    named = set(panel_letter.upper() if panel_letter else '').union(*(letters for _, letters in own_refs), *(m[3] for m in marks))
+    if not marks or (len(named) < 2 and not any(not m[2] for m in marks)):
+        return [(None, caption)]
+    ends = [start for start, _, _, _ in marks[1:]] + [len(caption)]
+    return [(None, caption[:marks[0][0]])] + [(letters, caption[at:end]) for (_, at, letters, _), end in zip(marks, ends)]
+
+
+def parse_error_bar_spec(text, *, panel_letter=None):
+    """What the text says its error bars show, as one code; 'ambiguous' for several, None for nothing.
+
+    With a panel letter only the shared text and that panel's part count. A type named for another panel alone
+    or inside a neutral barrier section may or may not hold here, so it is ambiguous."""
+    text = str(text or '')
+    codes = everything = _error_codes(text)
+    if panel_letter:
+        if _TRAILING_MARK.search(text):
+            return 'ambiguous' if everything else None
+        parts = _panel_parts(text, panel_letter)
+        if any(letters == set() for letters, _ in parts):
+            return 'ambiguous' if everything else None
+        own = [part for letters, part in parts if letters is None or panel_letter.upper() in letters]
+        codes = set().union(*map(_error_codes, own))
+    if len(codes) == 1:
+        return min(codes)
+    return 'ambiguous' if everything else None
+
+
+def _panel_letters(caption):
+    refs = [(m, _letters(m[2])) for m in _PANEL_REF.finditer(caption)]
+    own_refs = _own_refs(caption, refs)
+    marks = _part_marks(caption, refs, own_refs)
+    return set().union(*(letters for _, letters in own_refs), *(m[3] for m in marks))
+
+
+def _corner_letter(page, item, matrix, letters):
+    """The one panel letter of the caption that stands alone in an upper corner of the figure box, as displayed."""
+    x0, y0, x1, y1 = item['bbox']
+    words = _page_words(page)
+    lines = [w['line'] for w in words]
+    found = set()
+    for word in words:
+        letter, at = re.fullmatch(r'\(?([A-Za-z])[.):]?', word['text']), _middle(word['box']) * matrix
+        beside = min(at.x - x0, x1 - at.x)
+        if (letter and lines.count(word['line']) == 1 and 0 <= beside <= .2 * (x1 - x0)
+                and 0 <= at.y - y0 <= .2 * (y1 - y0)):
+            found.add(letter[1])
+    return found.pop() if len(found) == 1 and {f.upper() for f in found} <= letters else None
+
+
+def _identity(page, item, matrix):
+    """Figure label and error bar type. In a caption for several panels the first label may be another panel's."""
+    caption, letter = str(item.get('caption') or ''), item.get('panelLetter')
+    letters, label = _panel_letters(caption), _figure_label(item)
+    if letter or len(letters) > 1 or (letters and label and not label[-1].isalpha()):
+        letter = letter or _corner_letter(page, item, matrix, letters)
+        number = label and re.match(r'\d+', label)[0]
+        if not letter or not number:
+            return dict(figureLabel=None, ambiguousLabel=True, errorBarSpec='ambiguous')
+        label = number + letter
+    return dict(figureLabel=label, ambiguousLabel=False, errorBarSpec=parse_error_bar_spec(caption, panel_letter=letter))
+
+
+def _hold_shared_labels(panels):
+    """Two panels under one label cannot be told apart by it."""
+    counts = Counter(p['figureLabel'].upper() for p in panels if p['figureLabel'])
+    for panel in panels:
+        if panel['figureLabel'] and counts[panel['figureLabel'].upper()] > 1:
+            panel.update(figureLabel=None, ambiguousLabel=True, errorBarSpec='ambiguous')
 
 
 def extract_vector_chart_bounds(raw_pdf, figure_items):
@@ -841,14 +1487,15 @@ def extract_vector_chart_bounds(raw_pdf, figure_items):
     with pymupdf.open(stream=raw_pdf, filetype='pdf') as doc:
         for item in figure_items:
             page = doc[item['pageIndex']]
-            panel = dict(panelId=item.get('id'), figureLabel=_figure_label(item), pageIndex=item['pageIndex'],
-                         status='ready', reason=None)
-            with _unrotated(page) as (_, inverse):
+            panel = dict(panelId=item.get('id'), pageIndex=item['pageIndex'], status='ready', reason=None)
+            with _unrotated(page) as (matrix, inverse):
+                panel.update(_identity(page, item, matrix))
                 try:
                     panel.update(_measure(page, pymupdf.Rect(item['bbox']) * inverse))
                 except _Refusal as refusal:
                     panel.update(status='not_evaluable', reason=str(refusal))
             panels.append(panel)
+    _hold_shared_labels(panels)
     return panels
 
 
@@ -1017,12 +1664,25 @@ def _measured(panel, marks, axis, side, claim, kind):
     return dict(value=value), _error_values(axis, panel['whiskers'], span, heights, value)
 
 
-def _errors_match(errors, readings):
+def _check_error_type(claim, panel, required):
+    """A reported error compares with the drawn one only when both are the same statistic."""
+    reported, drawn = claim.get('errorType'), panel['errorBarSpec']
+    if {reported, drawn} & {'INTERVAL_NON_SYMMETRIC', 'CI:unspecified'}:
+        raise _Refusal('error_bar_type_unsupported')
+    if required and (None in (reported, drawn) or 'ambiguous' in (reported, drawn)):
+        raise _Refusal('error_bar_type_unclear')
+    if required and reported != drawn:
+        raise _Refusal('error_bar_type_mismatch')
+
+
+def _errors_match(errors, readings, spec):
     sides = [errors[k] for k in ('upperErr', 'lowerErr') if errors.get(k) is not None]
     if errors.get('errorOccluded'):
         raise _Refusal('occluded_curve')
     if not sides:
         raise _Refusal('missing_error_bar_geometry')
+    if not sides[0].meets(sides[-1]) or len(sides) < 2 and str(spec).startswith('CI:'):
+        raise _Refusal('asymmetric_error_bar')
     return any(all(r.meets(s) for s in sides) for r in readings)
 
 
@@ -1032,7 +1692,7 @@ def _side_readings(panel, marks, side, claim, kind):
         raise _Refusal('axis_unavailable')
     reported, margins = _claim_preimages(axis, claim)
     values, errors = _measured(panel, marks, axis, side, claim, kind)
-    margin_ok = margins is None or _errors_match(errors, margins)
+    margin_ok = margins is None or _errors_match(errors, margins, panel['errorBarSpec'])
     return [dict(axisSide=side, reading=name, interval=iv, errorMatches=margin_ok,
                  consistent=margin_ok and any(r.meets(iv) for r in reported)) for name, iv in values.items()]
 
@@ -1050,13 +1710,23 @@ def _decide(by_side, refusals):
     return (CONDITIONAL, 'stacked_bar_reading') if any(matches) else (PROVEN, None)
 
 
-def verify_chart_claim(claim, panels):
-    """Bind the claim to one mark, then compare every reading of the printed number with its bounds."""
+def _check_selectors(claim):
+    if claim.get('axisSide') not in (None, 'left', 'right') or claim.get('metricKind') not in (None, 'value', 'max', 'min'):
+        raise _Refusal('invalid_claim_selector')
+
+
+def verify_chart_claim(claim, panels, *, require_error_type=False):
+    """Bind the claim to one mark, then compare every reading of the printed number with its bounds.
+
+    require_error_type: a reported error counts only when claim and caption name the same statistic."""
     result = dict(verdict=NOT_EVALUABLE, reason=None, panelId=None, readings=[])
     kind = claim.get('metricKind') or 'value'
     try:
+        _check_selectors(claim)
         panel = _select_panel(claim, panels)
         result['panelId'] = panel['panelId']
+        if claim.get('errorMarginRaw') is not None:
+            _check_error_type(claim, panel, require_error_type)
         marks = _select_marks(panel, claim, kind)
         sides = [claim['axisSide']] if claim.get('axisSide') else [s for s in ('left', 'right') if panel[s + 'Axis']]
         by_side, refusals = [], []

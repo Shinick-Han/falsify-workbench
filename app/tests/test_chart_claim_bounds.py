@@ -608,6 +608,40 @@ class ChartClaimBoundsTests(unittest.TestCase):
                     self.check(panels, CONSISTENT, valueRaw='60', barLabel='A')
                     self.check(panels, PROVEN, valueRaw='90', barLabel='A')
 
+    def test_15g_log_minor_line_drawn_dash_by_dash(self):
+        def chart(ticks, y, dashes):
+            out = Chart().y_axis(ticks)
+            for a, b in dashes:
+                out.page.draw_line((a, y), (b, y), width=.5)
+            return out.bar(130, 150, y, 'A').bar(210, 170, y, 'B').panels()
+        inner, minor = {120: '1000', 180: '100', 240: '10'}, 281.9382   # the minor line of 2, below the last tick
+        separate, wide = ([(x, x + 6) for x in range(100, 300, pitch)] for pitch in (10, 20))
+        whole = Chart().y_axis(inner)
+        whole.page.draw_line((100, minor), (300, minor), width=.5, dashes='[6 4] 0')
+        for name, panels in (('one dashed line', whole.bar(130, 150, minor, 'A').bar(210, 170, minor, 'B').panels()),
+                             ('separate dashes', chart(inner, minor, separate)),
+                             ('any draw order', chart(inner, minor, separate[::2] + separate[1::2])),
+                             ('dots', chart(inner, minor, [(x, x + 1) for x in range(100, 300, 3)])),
+                             ('under one bar', chart(inner, minor, separate[:6])),
+                             ('gaps of 14', chart(inner, minor, wide)),
+                             ('gaps of 14, any draw order', chart(inner, minor, wide[::2] + wide[1::2])),
+                             ('gaps of 14, drawn twice', chart(inner, minor, wide * 2)),
+                             ('gaps of 24', chart(inner, minor, [(x, x + 4) for x in range(100, 300, 28)])),
+                             ('gaps of 4 and 24', chart(inner, minor, [(x + d, x + d + 6) for x in range(100, 300, 40) for d in (0, 10)]))):
+            with self.subTest(name):
+                self.check(panels, NOT_EVALUABLE, 'no_native_vector_geometry', valueRaw='30', barLabel='A')
+        # A baseline on a decade stays one, and tick marks on two sides of the plot are no line.
+        decades = {120: '1000', 180: '100', 240: '10', 300: '1'}
+        for name, panels in (('dashed baseline', chart(decades, 300, separate)),
+                             ('dashed baseline, gaps of 14', chart(decades, 300, wide)),
+                             ('ticks of two axes', chart(decades, 300, [(95, 100), (300, 305)]))):
+            with self.subTest(name):
+                self.check(panels, PROVEN, valueRaw='30', barLabel='A')
+                self.check(panels, CONSISTENT, valueRaw='316', barLabel='A')
+        for ends in ([(95, 100), (300, 305)], [(95, 100), (142, 148), (300, 305)]):   # the second with an error bar cap
+            flat = [dict(points=[(a, 200), (b, 200)], half=.25) for a, b in ends]
+            self.assertEqual([bounds._ends(run) for run in bounds._dash_runs(flat)], ends)
+
     def test_16_value_and_error_units_are_independent(self):
         share, percent, plain = (Chart().y_axis(ticks).bar(130, 200, 300, 'A').whisker(145, 190, 210).panels()
                                  for ticks in ({100: '1.0', 200: '0.5', 300: '0.0'}, PERCENT, LINEAR))
@@ -620,6 +654,546 @@ class ChartClaimBoundsTests(unittest.TestCase):
             with self.subTest(value=value, margin=margin):
                 self.check(panels, verdict or NOT_EVALUABLE, None if verdict else 'unit_mismatch',
                            valueRaw=value, errorMarginRaw=margin, barLabel='A')
+
+    def test_17_error_bar_type_from_text(self):
+        spec = bounds.parse_error_bar_spec
+        cases = {'95% CI': 'CI:95', '99% confidence interval': 'CI:99', 'CI (90%)': 'CI:90', 'Error bars: CI': 'CI:unspecified',
+                 '±1 SD': 'SD:1', 'mean ± 2 SD': 'SD:2', 'two standard deviations': 'SD:2', '50 ± 5 SD': 'SD:1',
+                 '50% ± 5% SD': 'SD:1', '50 mg ± 5 SD': 'SD:1', '50 (SD 5)': 'SD:1', 'mean ± s.e.m.': 'SE:1', 'twice the SEM': 'SE:2',
+                 'standard errors of the mean': 'SE:1', 'Whiskers show the IQR': 'INTERVAL_NON_SYMMETRIC',
+                 'min-max': 'INTERVAL_NON_SYMMETRIC', 'Error bars show the range': 'INTERVAL_NON_SYMMETRIC',
+                 'Bars show SD, whiskers 95% CI': 'ambiguous', 'Dose range of the drug': None, '': None}
+        for text, code in cases.items():
+            with self.subTest(text):
+                self.assertEqual(spec(text), code)
+        lettered = 'Figure 1. (a) Growth, mean ± SD. (b) Rates, 95% CI.'
+        self.assertEqual([spec(lettered, panel_letter=x) for x in (None, 'A', 'b')], ['ambiguous', 'SD:1', 'CI:95'])
+        listed = 'Fig. 1A and 1B. Error bars: A, SD; B, SEM.'
+        self.assertEqual([spec(listed, panel_letter=x) for x in 'AB'], ['SD:1', 'SE:1'])
+        # A type named under b alone may not hold for a.
+        self.assertEqual(spec('Figure 1. (a) Growth. (b) Rates, mean ± SD.', panel_letter='a'), 'ambiguous')
+        for caption, codes in (('Fig. 1A and 1B. (B) Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. (B) Time (s), mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1B and 1C. (C) Mean ± SD.', ['ambiguous', 'ambiguous', 'SD:1']),
+                               ('Fig. 1. (B) Mean ± SD. (C) Rates.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. Growth. (B) Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. Mean ± SD. (B) Growth. (C) Rates.', ['SD:1', 'SD:1', 'SD:1']),
+                               ('Fig. 1A and 1B. Mean ± SD.', ['SD:1', 'SD:1', 'SD:1']),
+                               ('Fig. 1(a), (b), and (c). Mean ± SD.', ['SD:1', 'SD:1', 'SD:1']),
+                               ('Figure 1 (A, B) Mean ± SD. (C) Rates, 95% CI.', ['SD:1', 'SD:1', 'CI:95']),
+                               ('Fig. 1. (A) Growth. (C) Mean ± SD.', ['ambiguous', 'ambiguous', 'SD:1']),
+                               ('Fig. 1. A, Growth. C, Mean ± SD.', ['ambiguous', 'ambiguous', 'SD:1']),
+                               ('Fig. 1A. Growth. Fig. 1B. Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A. Mean ± SD. Fig. 1B. Growth.', ['SD:1', 'ambiguous', 'ambiguous']),
+                               ('Fig. 1A and 1B. (B) Current (A), mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth and rates (B), mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. Growth (A) and rates (B), mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) As in Fig. 1A, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) As in Fig. 2A, mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. (A) Growth. (B) As in (A), mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. Rates, SD in (A), SEM in (C).', ['ambiguous'] * 3),
+                               ('Fig. 1. Rates, SD in (A), SEM in (B).', ['ambiguous'] * 3),
+                               ('Fig. 1. Panel A, growth. Panel B, mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. (A) Growth\n(B) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. Growth\n(B) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Growth (B) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth\n(C) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A, Growth\nB, Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A, Growth.\nB, Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. A, Growth.\u00a0B, Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. A, Growth.\u2009B, Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. (A) Growth. (B) Cf. A, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) Compare vs. A, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) As in\nA, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) As in\npanel A, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) Compared to panel (A), mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) Mean ± SD in panel A.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) Mean ± SD (A).', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) Mean ± SD (panel A).', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) Mean ± SD (Fig. 1A).', ['ambiguous'] * 3),
+                               ('Fig. 1. Panel A shows growth. Panel B shows mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. Panel A. Growth. Panel B. n = 10, mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. (A) Growth. B. n = 10, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. B. mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Group A. B, Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Group A. B. Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Control. (B) Bees. A. mellifera wing length, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Control. (B) Fish. D. rerio length, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Control. (B) J. A. Smith, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Control. A. J. Smith reported mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Control. A. Smith reported mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1D. (A) Group S. D. Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A: Growth at 8 a.m. B: Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. (A) Growth. ( B ) Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. A: Growth. B:Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. A, Growth. B,Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. (A) Growth. B.Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Growth. B.mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Growth. B.n = 10, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A: Growth, B: Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A: Growth – B: Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A: Growth - B: Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A - Growth. B - Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. A - Growth. B- Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. A: Growth. B-Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A: Growth and B: Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A, Growth and B, Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A) Growth and B) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A) Growth & B) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A, Growth/B, Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A) Growth B) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A: Growth / B: Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A: Growth B: Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Growth. Error bars in B represent SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. A shows growth, whereas B shows mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (a) Growth. (b) Error bars in a represent SD.', ['ambiguous'] * 3),
+                               ('Fig. 1a and 1b. Mean ± SD in a only.', ['ambiguous'] * 3),
+                               ('Fig. 1a and 1b. (b) Growth. Error bars in a denote SD.', ['ambiguous'] * 3),
+                               ('Fig. 1a and 1b. (b) Growth. Error bars in a reflect SD.', ['ambiguous'] * 3),
+                               ('Fig. 1a and 1b. (b) Growth. Error bars in a correspond to SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Growth. A error bars represent SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Growth. A estimates are shown as mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Growth. A measurements are shown as mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Growth. A observations are shown as mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Growth. A log values are shown as mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Growth. A linear fits are shown as mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Growth. B ≈ 70 ± 5 SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. B ≈ 70 ± 5 SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F ≈ 70% ± 5% SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F ≈ 70 kg ± 5 kg SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F ≈ 70 (± 5 SD).', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70 (standard deviation 5).', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70 (s.d. 5).', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70, SD = 5.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70, SD = .5.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = .7, SD = (.1).', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = .7, SD approximately .1.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = .7, (SD = .1).', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = .7, with SD = .1.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = .7, SD ≤ .1.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = .7, SD equals .1.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = .7, 95% CI from .5 to .9.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70, SD = 5 cells.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70, SD = 5 patients.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70, n = 1,000, median = 68, mode = 65, SD = 5.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70, n = 1,000, approx. SD = 5.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70, n = 1,000, Approx. Standard deviation = 5.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = .7, n = 10, SD = .1.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = .7, (n = 10, SD = .1).', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = .7, SD = .1 (mean ± SD).', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70, SD of 5.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70, standard deviation of 5.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. P ≈ 70, SD ≈ 5.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. P ≈ −0.5, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70 (n = 10 (controls), SD 5).', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F = 70 (n = 10), SD = 5.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F ≈ 70 kg (SD 5).', ['ambiguous'] * 3),
+                               ('Fig. 1A. Group B results are shown as mean ± SD.', ['SD:1', 'SD:1', 'SD:1']),
+                               ('Fig. 1. (A) Growth. F ≈ 70 [SD 5].', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. F ≈ 1,000 ± 5 SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. A raw data (mean ± SD). Fig. 1B. Growth.', ['ambiguous'] * 3),
+                               ('Fig. 1. A baseline data (mean ± SD). Fig. 1B. Growth.', ['ambiguous'] * 3),
+                               ('Fig. 1a and 1b. (b) Growth. a estimates are shown as mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Growth. Error bars in a show SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (a) Mean ± SD in b only. (b) Growth.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. Mean ± SD in b only.', ['ambiguous'] * 3),
+                               ('Fig. 1. (a) Growth. (b) Mean ± SD in a sample of 5.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. (A) Growth. (B) Mean ± SD in a report of 5 runs.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. (A) Growth. (B) Mean ± SD in a study of 20 patients.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. (B) Growth. A plot of growth, mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. a shows growth, whereas b shows mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Growth. B error bars represent SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Growth. (B) Mean ± SD in a sample of 5.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. (B) Growth. A total of 5 runs, mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. A total of 5 runs, mean ± SD.', ['SD:1', 'SD:1', 'SD:1']),
+                               ('Fig. 1A and 1B. (A) Growth(B) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Growth( B ) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Growth. [B] Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. A – Growth. B – Mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. (A) Growth. (B) Data, e.g. from 5 runs, mean ± SD.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1. (A) Growth. (B) Subgroups: a, mean ± SD; b, high.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) Subgroups: (a) mean ± SD; (b) high.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) Note: (A) is baseline; mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) Ratio: Fig. 1A shows baseline, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Growth. (B) Mean ± s.d. of 5 runs.', ['ambiguous', 'SD:1', 'ambiguous']),
+                               ('Fig. 1A and 1B. Mean ± s. d. of 5 runs.', ['SD:1', 'SD:1', 'SD:1']),
+                               ('Fig. 1. (A) Growth. (B) As in\nFig. 1A, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) As in\nFig. 1A. Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Current\n(A), mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Current\n(A) was 50, mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Current\n(A) versus voltage (V), mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Current\n(A) – voltage (V), mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) See also\nFig. 1A. Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1C. (A) Growth\n(C) is shown as mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1C. (A) Growth\n(c) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth\n(D) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth\n(C) Mean ± SD. See Fig. 2A.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth\n(C) is shown as mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Growth\n(A) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (B) Growth\n(A) – Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (a) Growth. (b) Current\n(A): mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (a) Growth. (b) Current at day 5\n(A): mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (a) Growth. (b) Current (see ref. 5)\n(A): mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. Response\n(A) Growth\n(C) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. Mean ± SD unless otherwise noted\n(B) shows mean ± SEM.', ['ambiguous'] * 3),
+                               ('Fig. 1B. Current\n(A): mean ± SD. Fig. 1A. Growth.', ['ambiguous'] * 3),
+                               ('Fig. 1A. Magnetic field\n(B): mean ± SD. Fig. 1B. Growth.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1C. (A) Growth at day 5 (C) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1C. (A) Growth at day 5 (C), Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1C. Growth at day 5 (C) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1C. (A) Charge (C): mean ± SD. Panel C shows time.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth at day 5 (C) Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (a) Growth. (b) Current at day 5 (A): mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. Response\n(A) Growth\n(C), Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. Response\n(A), growth\n(C), mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) Charge\n(C): mean ± SD. (C) Time.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Growth. (B) Charge\n(C): mean ± SD\n(C) Time.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Growth\nFig. 1B. Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) The dashed line matches\nFig. 1B. Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Time\n(s) was measured, mean ± SD. (B) Growth.', ['ambiguous'] * 3),
+                               ('Fig. 1. (A) Potential\n(V) was measured, mean ± SD. (B) Growth.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. (A) Potential\n(V) versus current (A), mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A. Growth\nFig. 1B. Mean ± SD.', ['ambiguous'] * 3),
+                               ('Fig. 1A and 1B. E. coli growth, mean ± s.d. of 5 runs.', ['ambiguous'] * 3)):
+            with self.subTest(caption):
+                self.assertEqual([spec(caption, panel_letter=x) for x in 'ABC'], codes)
+        # Single-panel captions with at most one parenthesized single letter or multi-letter units stay single-panel.
+        for caption in ('Fig. 1. Time (s), mean ± SD.', 'Fig. 1. Velocity (m/s), mass (kg), mean ± SD.',
+                        'Fig. 1. Time in s, mean ± SD.', 'Fig. 1. Mean ± SD in group A.',
+                        'Fig. 1. Time (s), mean ± SD in a sample of 5.', 'Fig. 1. A plot of growth, mean ± SD.',
+                        'Fig. 1. A bar chart showing mean ± SD.', 'Fig. 1. A bar chart shows mean ± SD.',
+                        'Fig. 1. A bar chart displaying mean values (mean ± SD).',
+                        'Fig. 1. A bar chart presenting results (mean ± SD).',
+                        'Fig. 1. A boxplot displaying mean values (mean ± SD).',
+                        'Fig. 1. A box-plot displaying mean values (mean ± SD).',
+                        'Fig. 1. A scatterplot showing mean values (mean ± SD).',
+                        'Fig. 1. A bar chart is used to compare groups (mean ± SD).',
+                        'Fig. 1. A bar chart with error bars showing mean ± SD.',
+                        'Fig. 1. A bar chart of weight was used to show mean ± SD.',
+                        'Fig. 1. A bar chart shows 50 ± 5 SD.',
+                        'Fig. 1. A bar chart shows change in weight as mean ± SD.',
+                        'Fig. 1. A bar chart shows fasting glucose as mean ± SD.',
+                        'Fig. 1. A bar chart depicts resting heart rate as mean ± SD.',
+                        'Fig. 1. A randomized trial illustrates blood pressure as mean ± SD.',
+                        'Fig. 1. A representative experiment, mean ± SD.', 'Fig. 1. A dose-response curve, mean ± SD.',
+                        'Fig. 1. N = 10. Mean ± SD.', 'Fig. 1. P < 0.05. Mean ± SD.',
+                        'Fig. 1. P ≈ 0.05. Mean ± SD.', 'Fig. 1. P < ０.０５. Mean ± SD.',
+                        'Fig. 1. N = 10, SD is shown by the error bars.',
+                        'Fig. 1. N = 10, mean ± SD on day 5.',
+                        'Fig. 1. N = 10, data are shown as mean ± SD for 3 replicates.',
+                        'Fig. 1. P < 0.05, (n = 10, mean ± SD).',
+                        'Fig. 1. N = 10 and values are shown as mean ± SD.'):
+            with self.subTest(caption):
+                panel, = self.error_panels(caption)
+                self.assertEqual((panel['figureLabel'], panel['ambiguousLabel'], panel['errorBarSpec']), ('1', False, 'SD:1'))
+        # Without panelLetter, a multi-panel caption split by a neutral barrier stays held (ambiguous).
+        for caption in ('Fig. 1. (A) Growth\n(C) Mean ± SD.', 'Fig. 1. Response\n(A) Growth\n(C) Mean ± SD.',
+                        'Fig. 1. Response\n(A) Growth\n(C), Mean ± SD.', 'Fig. 1. Response\n(A), growth\n(C), mean ± SD.',
+                        'Fig. 1. Response\nA, growth\nC, mean ± SD.',
+                        'Fig. 1. Response\nPanel A shows growth\nPanel C shows mean ± SD.',
+                        'Fig. 1. Growth (panel A). Rates (panel C), mean ± SD.',
+                        'Fig. 1. Growth (A). Rates (C), mean ± SD.',
+                        'Fig. 1. Growth (A, C), mean ± SD.',
+                        'Fig. 1. A shows growth, whereas B shows mean ± SD.',
+                        'Fig. 1. a shows growth, whereas b shows mean ± SD.',
+                        'Fig. 1. Growth, B: Mean ± SD.',
+                        'Fig. 1. Growth, B) Mean ± SD.',
+                        'Fig. 1. Growth, B, Mean ± SD.',
+                        'Fig. 1. Growth, b, Mean ± SD.',
+                        'Fig. 1. Growth. Error bars in B represent SD.',
+                        'Fig. 1. Growth. Error bars in B denote SD.',
+                        'Fig. 1. Growth. Error bars represent SD in B.',
+                        'Fig. 1. Growth. Mean ± SD in B, n = 10.',
+                        'Fig. 1. Growth. Mean ± SD in (b) only.',
+                        'Fig. 1. Growth. Error bars in a show SD.',
+                        'Fig. 1. Growth. B shows mean ± SD.',
+                        'Fig. 1. Growth. B SHOWS MEAN ± SD.',
+                        'Fig. 1. Growth. B estimates are shown as mean ± SD.',
+                        'Fig. 1. Growth. b estimates are shown as mean ± SD.',
+                        'Fig. 1. Growth. A estimates are shown as mean ± SD.',
+                        'Fig. 1. Growth. A Estimates are shown as mean ± SD.',
+                        'Fig. 1. Growth. A treatment effects (mean ± SD).',
+                        'Fig. 1. A relative changes (mean ± SD).',
+                        'Fig. 1. A clinical measures (mean ± SD).',
+                        'Fig. 1. A box plots showing mean ± SD.',
+                        'Fig. 1. A box plots show mean ± SD.',
+                        'Fig. 1. A box plots annotated with mean ± SD.',
+                        'Fig. 1. A case reports comparing mean ± SD.',
+                        'Fig. 1. A case reports describing outcomes (mean ± SD).',
+                        'Fig. 1. A case reports shown here as mean ± SD.',
+                        'Fig. 1. A residual plots corresponding to mean ± SD.',
+                        'Fig. 1. A probability plots mean ± SD.',
+                        'Fig. 1. A clinical trial reports describe changes in weight (mean ± SD).',
+                        'Fig. 1. A clinical trial reports also describe outcomes (mean ± SD).',
+                        'Fig. 1. A study reports could include mean ± SD.',
+                        'Fig. 1. A study reports sometimes show mean ± SD.',
+                        'Fig. 1. A study reports tend to include mean ± SD.',
+                        'Fig. 1. A study reports sometimes also include mean ± SD.',
+                        'Fig. 1. A clinical trial reports described the results as mean ± SD.',
+                        'Fig. 1. A clinical trial reports often use mean ± SD.',
+                        'Fig. 1. A clinical trial reports list results as mean ± SD.',
+                        'Fig. 1. A clinical trial reports presented results as mean ± SD.',
+                        'Fig. 1. A clinical trial reports often presented the results as mean ± SD.',
+                        'Fig. 1. A clinical trial reports often focus on outcomes (mean ± SD).',
+                        'Fig. 1. A study reports often change over time (mean ± SD).',
+                        'Fig. 1. A bar chart plots consistently show mean ± SD.',
+                        'Fig. 1. A bar chart plots use different colors (mean ± SD).',
+                        'Fig. 1. A horizontal bar chart plots use different colors (mean ± SD).',
+                        'Fig. 1. A randomized clinical trial reports often focus on outcomes (mean ± SD).',
+                        'Fig. 1. A mouse IL\u20116 levels (mean ± SD).',
+                        'Fig. 1. A mouse IL-1β levels (mean ± SD).',
+                        'Fig. 1. A mouse IL-6 Levels (mean ± SD).',
+                        'Fig. 1. A mouse IL-6 LEVELS (mean ± SD).',
+                        'Fig. 1. A mouse IL-6 DATA (mean ± SD).',
+                        'Fig. 1. A treatment effects—mean ± SD.',
+                        'Fig. 1. A trial reporting rates were recorded (mean ± SD).',
+                        'Fig. 1. A bar chart reporting rates were recorded (mean ± SD).',
+                        'Fig. 1. A 3D-plots (mean ± SD).',
+                        'Fig. 1. A mouse 3D-plots (mean ± SD).',
+                        'Fig. 1. A 50 ± 5 SD.',
+                        'Fig. 1. A −50 ± 5 SD.',
+                        'Fig. 1. A +50 ± 5 SD.',
+                        'Fig. 1. A patient check-in times (mean ± SD).',
+                        'Fig. 1. A carry-over effects (mean ± SD).',
+                        'Fig. 1. A serum LDL/HDL ratios (mean ± SD).',
+                        'Fig. 1. A drug–placebo differences (mean ± SD).',
+                        'Fig. 1. A mouse IL–6 levels (mean ± SD).',
+                        'Fig. 1. A program reporting rates show large differences (mean ± SD).',
+                        'Fig. 1. A treatment effects-mean ± SD.',
+                        'Fig. 1. A serum IL-6 (pg/mL) levels (mean ± SD).',
+                        'Fig. 1. A tumor areas (mean ± SD).',
+                        'Fig. 1. A blood pressure (mean ± SD).',
+                        'Fig. 1. A varies by dose (mean ± SD).',
+                        'Fig. 1. Growth. B ≈ 70 ± 5 SD.',
+                        'Fig. 1. Growth. Mean ± SD in b only.',
+                        'Fig. 1. Growth. B error bars represent SD.',
+                        'Fig. 1. Growth\nB: Mean ± SD.', 'Fig. 1. Growth\nB) Mean ± SD.',
+                        'Fig. 1. Growth\nB, Mean ± SD.', 'Fig. 1. Growth\nB. Mean ± SD.',
+                        'Fig. 1. Growth\nB - Mean ± SD.',
+                        'Fig. 1. Growth. (B) Mean ± SD.',
+                        'Fig. 1. Growth. B. n = 10, mean ± SD.'):
+            for nl in ('\n', '\r\n', '\r'):
+                for indent in ('', ' ', '  ', '\t'):
+                    with self.subTest(caption=caption, nl=repr(nl), indent=repr(indent)):
+                        panel, = self.error_panels(caption.replace('\n', nl + indent))
+                        self.assertEqual((panel['figureLabel'], panel['ambiguousLabel'], panel['errorBarSpec']),
+                                         (None, True, 'ambiguous'))
+
+    def error_panels(self, caption, top=190, bottom=210):
+        chart = Chart().y_axis(LINEAR).bar(130, 200, 300, 'A').whisker(145, top, bottom)
+        return bounds.extract_vector_chart_bounds(
+            chart.doc.tobytes(), [dict(id='fig', pageIndex=0, caption=caption, bbox=list(AREA))])
+
+    def test_17b_error_bars_compare_only_with_the_same_statistic(self):
+        def check(panels, verdict, reason, kind, margin='5', **options):
+            claim = dict(valueRaw='50', errorMarginRaw=margin, errorType=kind, barLabel='A')
+            result = bounds.verify_chart_claim(claim, panels, **options)
+            self.assertEqual((result['verdict'], result['reason']), (verdict, reason))
+        strict = dict(require_error_type=True)
+        for caption, kind, reason in (('Fig. 1. Mean ± 2 SD', 'SD:1', 'error_bar_type_mismatch'),
+                                      ('Fig. 1. 99% CI', 'CI:95', 'error_bar_type_mismatch'),
+                                      ('Fig. 1. Mean ± SD', 'SE:1', 'error_bar_type_mismatch'),
+                                      ('Fig. 1. Mean ± SD', None, 'error_bar_type_unclear'),
+                                      ('Fig. 1. Data', 'SD:1', 'error_bar_type_unclear'),
+                                      ('Fig. 1. Bars SD or SEM', 'SD:1', 'error_bar_type_unclear')):
+            with self.subTest(caption, kind=kind):
+                check(self.error_panels(caption), NOT_EVALUABLE, reason, kind, **strict)
+                check(self.error_panels(caption), CONSISTENT, None, kind)
+        for options in ({}, strict):
+            for caption in ('Fig. 1. Whiskers show IQR', 'Fig. 1. Error bars show CI'):
+                check(self.error_panels(caption), NOT_EVALUABLE, 'error_bar_type_unsupported', 'SD:1', **options)
+        for caption, kind in (('Fig. 1. Mean ± SD', 'SD:1'), ('Fig. 1. Error bars show 95% CI', 'CI:95')):
+            check(self.error_panels(caption), CONSISTENT, None, kind, **strict)
+            check(self.error_panels(caption), PROVEN, None, kind, margin='15', **strict)
+        no_error = dict(valueRaw='50', barLabel='A')
+        self.assertEqual(bounds.verify_chart_claim(no_error, self.error_panels('Fig. 1.'), **strict)['verdict'], CONSISTENT)
+
+    def test_17e_error_type_of_another_panel_proves_nothing(self):
+        chart = Chart().y_axis(LINEAR).bar(130, 200, 300, 'A').whisker(145, 190, 210)
+        claim = dict(valueRaw='50', errorMarginRaw='9', errorType='SD:1', barLabel='A')
+        for caption, letter, verdict, reason in (
+                ('Fig. 1A and 1B. (B) Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1B and 1C. (C) Mean ± SD.', 'B', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (A) Growth. (C) Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A. Growth. Fig. 1B. Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. (A) Growth\n(B) Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. Growth\n(B) Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. Growth\n(B) Mean ± SD.', 'B', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A. Growth\nFig. 1B. Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A. Growth\nFig. 1B. Mean ± SD.', 'B', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (A) Growth. (B) As in\nFig. 1A, mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. (B) Current\n(A), mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. (B) Current\n(A) versus voltage (V), mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. (B) Current\n(A) – voltage (V), mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (A) Growth. (B) See also\nFig. 1A. Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1C. (A) Growth\n(C) is shown as mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1C. (A) Growth\n(C) is shown as mean ± SD.', 'C', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1C. (A) Growth\n(c) Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1C. (A) Growth\n(c) Mean ± SD.', 'C', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (A) Growth\n(D) Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (A) Growth\n(D) Mean ± SD.', 'D', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (E) Growth\n(G) is shown as mean ± SD.', 'E', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (E) Growth\n(G) is shown as mean ± SD.', 'G', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (A) Growth\n(C) Mean ± SD. See Fig. 2A.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. (B) Growth\n(A) Mean ± SD.', 'B', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. (B) Growth\n(A) – Mean ± SD.', 'B', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (a) Growth. (b) Current\n(A): mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (a) Growth. (b) Current at day 5\n(A): mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. Response\n(A) Growth\n(C) Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. Mean ± SD unless otherwise noted\n(B) shows mean ± SEM.', 'B', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1B. Current\n(A): mean ± SD. Fig. 1A. Growth.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1C. (A) Growth at day 5 (C) Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1C. (A) Growth at day 5 (C), Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1C. Growth at day 5 (C) Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1C. (A) Charge (C): mean ± SD. Panel C shows time.', 'C', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (A) Growth. (B) Charge\n(C): mean ± SD. (C) Time.', 'C', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (A) Growth. (B) Charge\n(C): mean ± SD\n(C) Time.', 'C', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. (A) Growth\nFig. 1B. Mean ± SD.', 'B', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. (A) The dashed line matches\nFig. 1B. Mean ± SD.', 'B', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. (A) Time\n(s) was measured, mean ± SD. (B) Growth.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. A, Growth.\u00a0B, Mean ± SD.', 'A', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1. A, Growth.\u00a0B, Mean ± SD.', 'B', PROVEN, None),
+                ('Fig. 1. (A) Growth. (C) Mean ± SD.', 'C', PROVEN, None),
+                ('Fig. 1A. Growth. Fig. 1B. Mean ± SD.', 'B', PROVEN, None),
+                ('Fig. 1A and 1B. (A) Growth\n(B) Mean ± SD.', 'B', NOT_EVALUABLE, 'error_bar_type_unclear'),
+                ('Fig. 1A and 1B. (B) Mean ± SD.', 'B', PROVEN, None)):
+            with self.subTest(caption, letter=letter):
+                panels = bounds.extract_vector_chart_bounds(chart.doc.tobytes(), [
+                    dict(id='fig', pageIndex=0, caption=caption, panelLetter=letter, bbox=list(AREA))])
+                self.assertEqual(panels[0]['figureLabel'], f'1{letter}')
+                result = bounds.verify_chart_claim(claim, panels, require_error_type=True)
+                self.assertEqual((result['verdict'], result['reason']), (verdict, reason))
+
+    def test_17c_asymmetric_whiskers(self):
+        for margin in ('10', '5', '7.5'):   # 10 above the bar at 50, 5 below it
+            self.check(self.error_panels('Fig. 1. Mean ± SD', 180, 210), NOT_EVALUABLE, 'asymmetric_error_bar',
+                       valueRaw='50', errorMarginRaw=margin, barLabel='A')
+        one_sided = self.error_panels('Fig. 1. 95% CI', 190, 200)
+        self.check(one_sided, NOT_EVALUABLE, 'asymmetric_error_bar', valueRaw='50', errorMarginRaw='5', barLabel='A')
+
+    def two_panels(self, caption, corners=(None, None), rotation=0, **second):
+        chart, items = Chart(), []
+        chart.page.set_mediabox((0, 0, 800, 400))
+        for shift, corner, extra in zip((0, 400), corners, ({}, second)):
+            for y, text in LINEAR.items():
+                chart.page.insert_text((shift + 75, y + 3), text, fontsize=8)
+                chart.page.draw_line((shift + 95, y), (shift + 100, y), width=.8)
+            chart.page.draw_rect((shift + 130, 200, shift + 160, 300), fill=BLUE, color=None)
+            if corner:
+                chart.page.insert_text((shift + 45, 55), corner, fontsize=10)
+            box = pymupdf.Rect(shift + 40, 40, shift + 360, 330)
+            items.append(dict(id=f'p{shift}', pageIndex=0, caption=caption, bbox=box, **extra))
+        chart.page.set_rotation(rotation)
+        for item in items:
+            item['bbox'] = list(item['bbox'] * chart.page.rotation_matrix)
+        return [(p['figureLabel'], p['ambiguousLabel'], p['errorBarSpec'])
+                for p in bounds.extract_vector_chart_bounds(chart.doc.tobytes(), items)]
+
+    def test_17d_panels_of_one_caption_get_their_own_label(self):
+        shared, held = 'Fig. 1A and 1B. Error bars: A, SD; B, SEM.', (None, True, 'ambiguous')
+        for rotation in (0, 90):
+            with self.subTest(rotation=rotation):
+                self.assertEqual(self.two_panels(shared, ('A', '(B)'), rotation),
+                                 [('1A', False, 'SD:1'), ('1B', False, 'SE:1')])
+        self.assertEqual(self.two_panels(shared), [held, held])
+        self.assertEqual(self.two_panels(shared, ('A', 'A')), [held, held])
+        self.assertEqual(self.two_panels(shared, ('A', 'C')), [('1A', False, 'SD:1'), held])
+        self.assertEqual(self.two_panels(shared, ('A', None), panelLetter='B'), [('1A', False, 'SD:1'), ('1B', False, 'SE:1')])
+        self.assertEqual(self.two_panels('Figure 2. (a) Growth, SD. (b) Rates, 95% CI.', ('a', 'b')),
+                         [('2a', False, 'SD:1'), ('2b', False, 'CI:95')])
+        self.assertEqual(self.two_panels('Figure 3. Mean ± SD.'), [held, held])   # one label for two plots
+
+    def test_18_multiplier_in_an_axis_title(self):
+        def chart(text, at=(105, 90), **style):
+            out = Chart().y_axis(LINEAR).bar(130, 200, 300, 'A')
+            out.page.insert_text(at, text, fontsize=8, **style)
+            return out.panels()
+        claim = dict(valueRaw='50', barLabel='A')
+        for text in ('Revenue (in millions of USD)', 'Income (thousands of dollars)', 'Mean annual household income in thousands',
+                     'Revenue in millions of USD', 'Cases (in thousands)', 'Cost / billions', 'Millions', '(10^3)', '×10^3', '1e6'):
+            with self.subTest(text):
+                self.check(chart(text), NOT_EVALUABLE, 'axis_multiplier', **claim)
+        for text in ('Patients in hundreds of hospitals', 'Accuracy (%)', 'Rate per 100,000',
+                     'Figure 1. Revenue in millions of USD', 'Table 2. Cases (in thousands)'):
+            with self.subTest(text):
+                self.check(chart(text), CONSISTENT, **claim)
+        self.check(chart('Cost (billions)', (62, 230), rotate=90), NOT_EVALUABLE, 'axis_multiplier', **claim)
+
+    def test_18b_multiplier_beyond_the_calibration_area(self):
+        chart = Chart().y_axis(LINEAR).bar(130, 200, 300, 'A')
+        chart.page.insert_text((70, 60.9), 'Revenue, millions', fontsize=8)
+        box = dict(id='fig', pageIndex=0, bbox=[60, 98, 340, 330])   # the title ends above the 32 pt margin
+        chart.page.insert_text((70, 20), 'Costs, millions', fontsize=8)
+        panels = bounds.extract_vector_chart_bounds(chart.doc.tobytes(), [box])
+        self.check(panels, NOT_EVALUABLE, 'axis_multiplier', valueRaw='50', barLabel='A')
+        far = Chart().y_axis(LINEAR).bar(130, 200, 300, 'A')
+        far.page.insert_text((70, 20), 'Costs, millions', fontsize=8)
+        self.check(bounds.extract_vector_chart_bounds(far.doc.tobytes(), [box]), CONSISTENT, valueRaw='50', barLabel='A')
+
+    def test_18c_scientific_x_ticks_are_not_a_multiplier(self):
+        for ticks in (('1e0', '1e1', '1e2'), ('10^0', '10^1', '10^2')):
+            with self.subTest(ticks):
+                chart = Chart().y_axis(LINEAR).x_axis(dict(zip((100, 200, 300), ticks))).curve(self.RISE, BLUE)
+                self.check(chart.panels(), CONSISTENT, valueRaw='40', xValue='10')
+                self.check(chart.panels(), PROVEN, valueRaw='80', xValue='10')
+
+    TOP_LOOSE = {180: 2, 240: 1}
+
+    def log_boxes(self, decades, bottom, *lines, untick=None, x_ticks=(), width=.5, right=None):
+        """Two boxes that end at one height, over horizontal lines from x 100 to 300."""
+        chart = Chart().log_axis(decades)
+        for y, power in (untick or {}).items():
+            chart.page.insert_text((78, y + 3), '10', fontsize=8)
+            chart.page.insert_text((87.2, y - 1), str(power), fontsize=5.6)
+        if right:
+            chart.y_axis(right, side='right')
+        for y in lines:
+            chart.page.draw_line((100, y), (300, y), width=width)
+        for x in x_ticks:
+            chart.page.draw_line((x, bottom), (x, bottom + 5), width=.8)
+        return chart.bar(130, 190, bottom, 'A').bar(210, 200, bottom, 'B').panels()
+
+    def test_19_log_minor_grid_line_is_not_a_baseline(self):
+        low = {120: 3, 180: 2, 240: 1}
+        nine, two = 242.74545, 281.9382
+        cases = (('9 beside the origin, top tick unmarked', self.log_boxes(self.TOP_LOOSE, nine, nine, untick={120: 3})),
+                 ('9 with 10 in reach', self.log_boxes(DECADES, nine, nine)),
+                 ('2 beyond the ticks', self.log_boxes(low, two, two)),
+                 ('2 beyond the ticks with x ticks', self.log_boxes(low, two, two, x_ticks=(145, 225))),
+                 ('with a reference line', self.log_boxes(DECADES, two, two, 150)),
+                 ('some of the decade', self.log_boxes(DECADES, two, two, 271.37, 263.876)),
+                 ('right origin on the line', self.log_boxes(low, 281.938, 281.938, right={120: '100', 201: '50', 282: '0'})))
+        for name, panels in cases:
+            with self.subTest(name):
+                self.check(panels, NOT_EVALUABLE, 'no_native_vector_geometry', valueRaw='30', barLabel='A', axisSide='left')
+
+    def test_19b_log_baseline_on_a_decade(self):
+        low = {120: 3, 180: 2, 240: 1}
+        cases = (('origin tick', self.log_boxes(DECADES, 300, 300)),
+                 ('origin tick among minor lines', self.log_boxes(DECADES, 300, 300, 281.9382, 271.37)),
+                 ('spine beyond the ticks', self.log_boxes(low, 300, 300, x_ticks=(145, 225), width=.8)))
+        for name, panels in cases:
+            with self.subTest(name):
+                self.check(panels, CONSISTENT, valueRaw='68', barLabel='A')
+                self.check(panels, PROVEN, valueRaw='30', barLabel='A')
+        grid = self.log_boxes(low, 300, 300)   # no x tick: a grid line at an unlabelled decade
+        self.check(grid, NOT_EVALUABLE, 'no_native_vector_geometry', valueRaw='30', barLabel='A')
+
+    def test_19c_log_minor_line_in_the_legend_style(self):
+        chart = Chart().log_axis(DECADES).x_axis(self.NUMERIC).legend(('Ours', BLUE), ('Base', RED), line=True)
+        chart.curve(self.RISE, BLUE).curve([(100, 221.9382), (300, 221.9382)], RED)   # the value 20
+        self.check(chart.panels(), NOT_EVALUABLE, 'ambiguous_series', valueRaw='90', xValue='0', seriesLabel='Base')
+        self.check(chart.panels(), NOT_EVALUABLE, 'occluded_curve', valueRaw='90', xValue='10', seriesLabel='Ours')
+
+    def test_20_selectors_are_checked(self):
+        panels = Chart().y_axis(LINEAR).bar(130, 200, 300, 'A').panels()
+        for bad in (dict(axisSide='L'), dict(axisSide=''), dict(metricKind='average')):
+            self.check(panels, NOT_EVALUABLE, 'invalid_claim_selector', valueRaw='50', barLabel='A', **bad)
+        self.check(panels, CONSISTENT, valueRaw='50', barLabel='A', axisSide='left', metricKind='value')
+
+    def test_21_mixed_percent_units_stay_open(self):
+        panels = Chart().y_axis(PERCENT).bar(130, 175.2, 300, 'A').whisker(145, 173.6, 176.8).panels()
+        self.check(panels, NOT_EVALUABLE, 'unit_mismatch', valueRaw='62.4%', errorMarginRaw='0.8', barLabel='A')
 
 
 if __name__ == '__main__':

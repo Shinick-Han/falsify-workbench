@@ -14,12 +14,13 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 from oracle_firewall import FirewallBlocked, open_firewall
 from review_limits import hosted_profile
 
-from .blue_sensor_bridge import (annotate_quote_status, format_sensor_advisory,
+from .blue_sensor_bridge import (annotate_quote_status, format_sensor_advisory, load_vector_chart_panels,
                                  run_hosted_blue_sensor, summarize_sensor, without_post_publication)
 from .blue_visual_crops import select_hosted_blue_visual_crops
 from .config import _VERSION, AGY_FLEX_EFFORTS, EFFORTS, RuntimeConfig, provider_for_model, valid_agy_effort
@@ -909,6 +910,8 @@ class RuntimeService:
         sensor, engine_options, visual_meta = None, {}, None
         if request.role == 'blue' and evidence is not None and not request.cancelled.is_set():
             sensor, engine_options, visual_meta = self._blue_inputs(request, evidence, extraction['segments'])
+        if request.role == 'blue' and request.code_verify:
+            engine_options['chart_panels'] = self._chart_panel_loader(request, raw, evidence)
         if request.cancelled.is_set():
             self._finish_cancelled(request)
             return
@@ -985,6 +988,16 @@ class RuntimeService:
             return sensor, engine_options, {'attached': 0, 'skippedReason': 'no_visual_candidates'}
         engine_options.update(visual_images=images, visual_labels=labels)
         return sensor, engine_options, {'attached': 0}
+
+    def _chart_panel_loader(self, request, raw, evidence):
+        """Measure the charts only when a finding needs them, and once per job."""
+        bound = {} if evidence is None else dict(store=self.evidence_store, paper_id=evidence['paperId'],
+                                                 file_hash=evidence['fileHash'])
+
+        @cache
+        def _load_chart_panels():
+            return load_vector_chart_panels(raw, cancelled=request.cancelled, **bound)
+        return _load_chart_panels
 
     @staticmethod
     def _evidence_handle_value(evidence):
@@ -1107,7 +1120,7 @@ class RuntimeService:
         return dict(model=model, effort=effort) if cross else None
 
     def _run_engine(self, data, request, *, sensor_advisory=None, visual_images=None, visual_labels=(),
-                    specialist_advisory=None, verified_citations=None):
+                    specialist_advisory=None, verified_citations=None, chart_panels=None):
         progress = self._progress_callback(request)
         if self.review_runner is not None:
             return self.review_runner(data, progress, request.cancelled)
@@ -1118,7 +1131,7 @@ class RuntimeService:
             kwargs['backend_factory'] = self.backend_factory
         if request.role == 'blue':
             if request.code_verify:
-                kwargs['code_verify'] = True
+                kwargs.update(code_verify=True, **({} if chart_panels is None else dict(chart_panels=chart_panels)))
             if sensor_advisory is not None:
                 kwargs['sensor_advisory'] = sensor_advisory
             if visual_images:

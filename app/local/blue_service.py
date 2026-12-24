@@ -1204,13 +1204,15 @@ def _skipped_code(reason):
                 confirmed=0, consistent=0, conditional=0, not_evaluable=0, skipped=0, errors=0)
 
 
-def _verify_code(findings, segments, invoke, room, verifier, reason, cancelled, check_cancelled, *, refuted_out=None):
+def _verify_code(findings, segments, invoke, room, verifier, reason, cancelled, check_cancelled, *, refuted_out=None,
+                 chart_panels=None):
     if reason:
         return _skipped_code(reason)
     if verifier is None:
         from hosted_runtime.blue_code_verify import verify_findings_with_code as verifier
+    charts = {} if chart_panels is None else dict(chart_panels=chart_panels)
     try:
-        checked, coverage = verifier(findings, segments, invoke, max_prompt=room, cancelled=cancelled)
+        checked, coverage = verifier(findings, segments, invoke, max_prompt=room, cancelled=cancelled, **charts)
     finally:
         check_cancelled()
     findings[:] = checked
@@ -1235,7 +1237,7 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
                hosted_factory=None, cli_socket=None, *, sensor_advisory=None, two_pass=False,
                visual_images=None, visual_labels=(), verifier_selection=None, code_verify=False,
                code_verifier=None, on_model_result=None, openai_factory=None, agy_factory=None,
-               verified_citations=None):
+               verified_citations=None, chart_panels=None):
     mode, chunks, required, structured, harness, harness_hash, images, limits = _plan_review(data, two_pass=two_pass, code_verify=code_verify)
     verify_pass, code_cov, refuted = {}, {}, []
     hosted = limits['hosted']
@@ -1328,7 +1330,8 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         def run_code(findings):
             reason = _skip_reason(status, findings, calls >= budget)
             code_cov.update(_verify_code(findings, data['segments'], code_invoke, max_prompt, code_verifier,
-                                         reason, cancelled, check_cancelled, refuted_out=refuted))
+                                         reason, cancelled, check_cancelled, refuted_out=refuted,
+                                         chart_panels=chart_panels))
         def run_verify(current):
             single = mode == 'legacy' and len(chunks) == 1
             verify_pass.update(attempted=False, applied=False, pass1Count=len(current[0]), pass2Count=0)

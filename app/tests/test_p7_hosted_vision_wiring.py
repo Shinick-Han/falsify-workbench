@@ -213,7 +213,10 @@ class HostedVisionJobs(BaseRuntimeTest):
 
     def test_code_only_handoff(self):
         self.review(useEvidence=False, codeVerify=True)
-        self.assertEqual(self.blue.call_args.kwargs, dict(code_verify=True))
+        kwargs = self.blue.call_args.kwargs
+        self.assertEqual(set(kwargs), {'code_verify', 'chart_panels'})
+        self.assertIs(kwargs['code_verify'], True)
+        self.assertTrue(callable(kwargs['chart_panels']))
 
     def test_no_evidence_no_supplements(self):
         with patch('hosted_runtime.service.prepare_evidence') as prepare:

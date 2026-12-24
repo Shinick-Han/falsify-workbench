@@ -174,7 +174,7 @@ def _parallel(roles, acc, options):
 
 
 def _tail(data, parts, picks, selection, acc, budget, factories, visual, coverage, code_verify, code_verifier,
-          refuted_out=None, verified_citations=None):
+          refuted_out=None, verified_citations=None, chart_panels=None):
     limits = blue.review_limits.for_data(data)
     segments, room = data['segments'], limits['blue_max_prompt']
     verify = coverage['verifyPass'] = dict(attempted=False, applied=False, pass1Count=len(parts[0]), pass2Count=0)
@@ -208,7 +208,8 @@ def _tail(data, parts, picks, selection, acc, budget, factories, visual, coverag
         code_call = partial(invoke, numeric['model'], numeric['effort'])
         reason = blue._skip_reason('ok', findings, acc.calls >= budget)
         coverage['codeVerify'] = blue._verify_code(findings, segments, code_call, room, code_verifier,
-                                                   reason, acc.cancelled, acc.check, refuted_out=refuted_out)
+                                                   reason, acc.cancelled, acc.check, refuted_out=refuted_out,
+                                                   chart_panels=chart_panels)
     def run_verify(current):
         if reason := blue._skip_reason('ok', current[0], acc.calls >= budget):
             verify['skippedReason'] = reason
@@ -271,7 +272,8 @@ def _combine(data, results, picks, acc, tail):
 
 def run_team_review(data, progress, cancelled, *, available_models, efforts, cli_socket=None, backend_factory=None,
                     sensor_advisory=None, specialist_advisory=None, visual_images=None, visual_labels=(),
-                    two_pass=False, code_verify=False, code_verifier=None, verified_citations=None):
+                    two_pass=False, code_verify=False, code_verifier=None, verified_citations=None,
+                    chart_panels=None):
     base = harness.selection(data['harness'])
     budget = min(data['maxCalls'], data['harness']['maxCalls'])
     selection = dict(available_models=available_models, efforts=efforts, has_cli_socket=cli_socket is not None,
@@ -286,7 +288,7 @@ def run_team_review(data, progress, cancelled, *, available_models, efforts, cli
         strip = visual_images and provider_for_model(base['model']) not in VISUAL
         result = blue.run_review(data, progress, cancelled, **factories, sensor_advisory=sensor_advisory,
                                  code_verify=code_verify, code_verifier=code_verifier, two_pass=two_pass,
-                                 verified_citations=verified_citations,
+                                 verified_citations=verified_citations, chart_panels=chart_panels,
                                  **(dict(visual_images=None, visual_labels=()) if strip else visual))
         if strip:
             result['coverage']['visual'] = dict(requested=True, attached=0, skippedReason='provider_text_only')
@@ -300,5 +302,5 @@ def run_team_review(data, progress, cancelled, *, available_models, efforts, cli
     results = _parallel(roles, acc, options)
     tail = partial(_tail, data, picks=picks, selection=selection, acc=acc, budget=budget, factories=factories,
                    visual=visual, code_verify=code_verify, code_verifier=code_verifier,
-                   verified_citations=verified_citations)
+                   verified_citations=verified_citations, chart_panels=chart_panels)
     return _combine(data, results, picks, acc, tail)

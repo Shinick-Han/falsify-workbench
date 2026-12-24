@@ -31,6 +31,53 @@ def run_hosted_blue_sensor(store, paper_id, file_hash, *, include_external_oracl
         raise EvidenceError(_extraction_code(error)) from None
 
 
+def _check_cancelled(cancelled):
+    if cancelled is not None and cancelled.is_set():
+        from red_service import ReviewCancelled
+        raise ReviewCancelled()
+
+
+def _stored_items(store, paper_id, file_hash, cancelled):
+    """Figures and tables that the evidence store holds for exactly this PDF, at most 64 pages of them."""
+    items, offset = [], 0
+    for _ in range(64):
+        _check_cancelled(cancelled)
+        try:
+            page = store.list_items(paper_id, offset=offset, limit=50)
+        except KeyError:   # the store dropped the paper while the review ran; the PDF itself is still at hand
+            return items
+        if page.get("paperId") != paper_id or page.get("fileHash") != file_hash:
+            raise ValueError("paper_evidence_hash_mismatch")
+        items += page["items"]
+        offset = page.get("nextOffset")
+        if offset is None or not page["items"]:
+            break
+    return items
+
+
+def load_vector_chart_panels(raw_pdf, *, store=None, paper_id=None, file_hash=None, max_figures=12, cancelled=None):
+    """Measured panels of the stored figures and of the vector charts that the store missed."""
+    _check_cancelled(cancelled)
+    items = [] if store is None else _stored_items(store, paper_id, file_hash, cancelled)
+    figures = [i for i in items if i["type"] == "figure" and i.get("classification") != "decorative"
+               and len(i.get("bbox") or ()) == 4]
+    tables = [i for i in items if i["type"] == "table"]
+    from red_service import ReviewCancelled
+    try:
+        from chart_claim_bounds import extract_vector_chart_bounds
+        from paper_vector_chart_audit import discover_vector_chart_candidates
+        figures += discover_vector_chart_candidates(raw_pdf, figures, existing_tables=tables, max_figures=max_figures)
+        _check_cancelled(cancelled)
+        panels = extract_vector_chart_bounds(raw_pdf, figures[:max_figures])
+    except ReviewCancelled:
+        raise
+    except Exception:   # a PDF that cannot be measured must not cost the finished review
+        _check_cancelled(cancelled)
+        return []
+    _check_cancelled(cancelled)
+    return panels
+
+
 def without_post_publication(report):
     """The report a benchmark reviewer sees: no trial signal taken from a registry record newer than the paper."""
     return {**report, "signals": [signal for signal in report["signals"] if signal.get("postPublicationSource") is not True]}
