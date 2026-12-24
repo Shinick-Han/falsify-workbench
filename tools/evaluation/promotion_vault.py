@@ -8,7 +8,8 @@
     monitor-stream     append post-release observations to an anytime-valid betting monitor
 
 Sealed results are one JSON object. Every row carries ``componentId`` and one object per arm:
-    synthetic  {components: [{componentId, champion: {strictRecall[, precision]}, challenger: {...}}]}
+    synthetic  {components: [{componentId, champion: {strictRecall[, precision, findingCount, excludedCount]},
+                              challenger: {...}}]}
     natural    {keyKind, humanConfirmed, components: [{componentId, champion: {naturalPartial}, challenger: {...}}]}
     controls   {syntheticClean: [{componentId, champion: {cleanFlagCount}, challenger: {...}}], realOriginal: [...]}
     leakObservations  rows of ``leak_dependence.evaluate_leak_equivalence``
@@ -52,6 +53,7 @@ PROVENANCES = frozenset({
 })
 NATURAL_PROVENANCES = PROVENANCES - {'synthetic', 'reconstructed_twin'}
 NATURAL_KEY_KIND = 'natural-partial'
+_PROVENANCE_KEYS = ('provenance', 'provenances', 'source')
 SPLITS = (None, 'dev', 'sealed', 'retired_to_dev')
 TWIN_REFUSAL = 'reconstructed_twin_forbidden_in_sealed_natural'
 SYNTHETIC_REFUSAL = 'synthetic_forbidden_in_sealed_natural'
@@ -307,12 +309,14 @@ def _new_state(old: dict | None, spec: dict) -> dict:
         'testsUsed': 0,
     }
     pool = {*synthetic['componentIds'], *natural['componentIds']}
+    lifetime_controls = old['lifetimeControlComponentIds'] if old else []
     _require(_is_text(synthetic['epochId']), 'epoch_id_invalid')
     _require(synthetic['epochId'] not in retired, 'epoch_id_reused')
     _require(len(pool) == len(synthetic['componentIds']) + len(natural['componentIds']), 'synthetic_natural_overlap')
     _require(not pool & set().union(*retired.values()), 'retired_component_reuse')
+    _require(not set(synthetic['componentIds']) & set(lifetime_controls), 'lifetime_control_in_synthetic')
     return {
-        'lifetimeControlComponentIds': old['lifetimeControlComponentIds'] if old else [],
+        'lifetimeControlComponentIds': lifetime_controls,
         'natural': natural,
         'registeredManifests': old['registeredManifests'] if old else {},
         'retiredEpochs': retired,
@@ -356,6 +360,7 @@ def _validate_leak(spec: dict) -> None:
 
 def _validate_manifest(manifest: dict) -> None:
     _require(all(_is_text(manifest.get(key)) for key in ('epochId', 'challengeId', *_HASH_FIELDS)), 'manifest_invalid')
+    _require('selectionHash' not in manifest or _is_text(manifest['selectionHash']), 'manifest_invalid')
     specs = [manifest.get(key) for key in ('g1Spec', 'g2Spec', 'controlSpec', 'leakSpec')]
     _require(all(isinstance(spec, dict) for spec in specs), 'manifest_invalid')
     for key in _COMPONENT_FIELDS:
@@ -370,36 +375,42 @@ def _validate_manifest(manifest: dict) -> None:
     _validate_leak(leak)
 
 
-def _provenance_sources(item: dict) -> list:
-    """Every source name in an item's provenance: plain, listed, or inside hand-off objects {source, basis}."""
-    keys = ('provenance', 'provenances', 'source')
-    pending, seen, sources = [item.get('provenance'), item.get('provenances')], set(), []
+def _nested_provenance(items) -> tuple[list, list]:
+    """(objects, plain names): every object in the items, and every plain value that provenance or a source holds."""
+    pending, seen, objects, names = [(item, False) for item in items], set(), [], []
     while pending:
-        value = pending.pop()
+        value, inside = pending.pop()
         if not isinstance(value, (dict, list)):
-            sources.append(value)
-        elif id(value) not in seen:
-            seen.add(id(value))
-            pending.extend(value if isinstance(value, list) else (value.get(key) for key in keys))
-    return sources
+            if inside:
+                names.append(value)
+        elif (id(value), inside) not in seen:  # an object shared with a provenance field is read again for its names
+            seen.add((id(value), inside))
+            if isinstance(value, dict):
+                objects.append(value)
+                pending.extend((child, inside or key in _PROVENANCE_KEYS) for key, child in value.items())
+            else:
+                pending.extend((child, inside) for child in value)
+    return objects, names
+
+
+def _is_unconfirmed(item: dict) -> bool:
+    confirmed = item.get('humanConfirmed')
+    return confirmed is False or bool(item.get('humanConfirmationRequired') and confirmed is not True)
 
 
 def _natural_key_refusal(document: dict, rows=()):
-    """Refuse constructed or unconfirmed keys, whether marked on the document or on a row.
+    """Refuse constructed or unconfirmed keys, whether marked on the document, on a row or on any object inside them.
 
-    The document must state the natural key kind; a row may leave it out.
+    The document must state the natural key kind and its human confirmation; everything else may leave both out.
     """
-    items = [document, *rows]
-    twin = any('reconstructed_twin' in (item.get('keyKind'), *_provenance_sources(item))
-               or item.get('sealedNaturalEligible') is False for item in items)
-    unconfirmed = any(
-        item.get('humanConfirmed') is False
-        or (item.get('humanConfirmationRequired') and item.get('humanConfirmed') is not True)
-        for item in items)
-    kinds = [document.get('keyKind'), *(row.get('keyKind', NATURAL_KEY_KIND) for row in rows)]
+    objects, names = _nested_provenance((document, *rows))
+    twin = 'reconstructed_twin' in names or any(
+        item.get('keyKind') == 'reconstructed_twin' or item.get('sealedNaturalEligible') is False for item in objects)
+    unconfirmed = document.get('humanConfirmed') is not True or any(map(_is_unconfirmed, objects))
+    kinds = [document.get('keyKind'), *(item['keyKind'] for item in objects if 'keyKind' in item)]
     return _first_refusal((
         (twin, TWIN_REFUSAL),
-        (any('synthetic' in _provenance_sources(item) for item in items), SYNTHETIC_REFUSAL),
+        ('synthetic' in names, SYNTHETIC_REFUSAL),
         (unconfirmed, 'natural_key_unconfirmed'),
         (any(kind != NATURAL_KEY_KIND for kind in kinds), 'natural_key_kind_invalid'),
     ))
@@ -431,7 +442,8 @@ def _component_refusal(state: dict, manifest: dict, registry: dict):
     retiring = synthetic | (g3 if per_epoch else set())
     used = synthetic | natural | g3
     records = {item['componentId']: item for item in registry['components']}
-    lineage, g3_lineage = _lineage(used, registry), _lineage(g3, registry)
+    lineage, g3_lineage, g1_lineage = (_lineage(ids, registry) for ids in (used, g3, synthetic))
+    lifetime_controls = set(state['lifetimeControlComponentIds']) | (set() if per_epoch else g3_lineage)
     sources = set().union(*(records.get(key, {}).get('provenances', ()) for key in natural))
     return _first_refusal((
         (canonical_hash(registry) != manifest['splitHash'], 'split_hash_mismatch'),
@@ -442,6 +454,8 @@ def _component_refusal(state: dict, manifest: dict, registry: dict):
         (lineage & set().union(*state['retiredEpochs'].values()), 'retired_component_reuse'),
         # A control tested at the lifetime level never returns to G3 at the easier per-epoch threshold.
         (per_epoch and g3_lineage & set(state['lifetimeControlComponentIds']), 'lifetime_component_epoch_downgrade'),
+        # A lifetime control outlives the epoch, so its paper may not also be spent as G1 evidence.
+        (g1_lineage & lifetime_controls, 'lifetime_control_in_synthetic'),
         (not all(_is_sealed(records.get(key, {})) for key in used), 'component_not_sealed'),
         ('reconstructed_twin' in sources, TWIN_REFUSAL),
         (sources - NATURAL_PROVENANCES, SYNTHETIC_REFUSAL),
@@ -503,19 +517,35 @@ def _gate(tests: dict) -> dict:
     return {'passed': not failed, 'reason': 'not_shown:' + ','.join(failed) if failed else None, 'tests': tests}
 
 
+def _macro_precision(arm: dict):
+    """1 - FDP of one run; a finished run that reported nothing and found nothing made no false discovery."""
+    _require('precision' in arm, 'incomplete_synthetic')
+    if arm['precision'] is not None:
+        return arm['precision']
+    counts = (arm.get('findingCount'), arm.get('excludedCount', 0))
+    silent = all(type(count) is int and count == 0 for count in counts) and arm.get('strictRecall') == 0
+    _require(silent and not arm.get('contradiction') and not arm.get('incomplete'), 'incomplete_synthetic')
+    return 1.0
+
+
 def _gate_g1(section: dict, manifest: dict, alpha: float) -> dict:
-    """Synthetic strict-recall superiority, with an optional precision guard."""
+    """Synthetic strict-recall superiority, with an optional precision guard.
+
+    The ``precisionGuard`` tests the component-averaged macro 1 - FDP, not pooled micro-precision.
+    """
     spec, expected = manifest['g1Spec'], manifest['expectedSyntheticComponents']
     _require(len(expected) >= spec.get('minSyntheticGroups', MIN_SYNTHETIC_GROUPS), 'too_few_synthetic_groups')
 
-    def differences(metric):
-        rows = section.get('components')
+    def differences(metric, rows):
         return _mean_differences(_cluster_arms(rows, metric, expected, _is_rate, 'incomplete_synthetic'))
 
-    tests = {'strictRecall': bounded_mean_test(differences('strictRecall'), 0.0, 'greater', alpha)}
+    rows = section.get('components') or []
+    tests = {'strictRecall': bounded_mean_test(differences('strictRecall', rows), 0.0, 'greater', alpha)}
     guard = spec.get('precisionGuardDelta')
     if guard is not None:
-        tests['precisionGuard'] = bounded_mean_test(differences('precision'), -guard, 'greater', alpha)
+        scored = [{'componentId': row.get('componentId'), **{
+            arm: {'precision': _macro_precision(row.get(arm) or {})} for arm in ('champion', 'challenger')}} for row in rows]
+        tests['precisionGuard'] = bounded_mean_test(differences('precision', scored), -guard, 'greater', alpha)
     return _gate(tests)
 
 
@@ -594,6 +624,8 @@ def _public_refusal(state: dict, manifest: dict, registry: dict, binding: dict):
         (entry and entry['manifestHash'] != canonical_hash(manifest), 'manifest_hash_mismatch'),
         (entry and entry['consumed'], 'manifest_already_consumed'),
         (any(binding.get(key) != manifest.get(key) for key in _BOUND_FIELDS), 'evaluation_binding_mismatch'),
+        ('selectionHash' in manifest and binding.get('selectionHash') != manifest['selectionHash'],
+         'evaluation_binding_mismatch'),
         (not _is_text(binding.get('sealedResultsHash')), 'evaluation_binding_mismatch'),
     ))
     return reason or _budget_refusal(state, manifest) or _component_refusal(state, manifest, registry)

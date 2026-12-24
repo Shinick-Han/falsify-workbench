@@ -607,7 +607,71 @@ class SealedChallengeTests(VaultCase):
 
         looped = {'provenance': 'synthetic'}
         looped['source'] = looped
-        self.assertIn('synthetic', vault._provenance_sources({'provenance': looped}))
+        self.assertEqual(vault._natural_key_refusal(g2_spec({'provenance': looped})), vault.SYNTHETIC_REFUSAL)
+
+    def test_nested_provenance_marks_are_refused_in_priority_order(self):
+        base = {'humanConfirmed': True, 'keyKind': 'natural-partial'}
+        twin, synthetic = {'keyKind': 'reconstructed_twin'}, {'source': 'synthetic'}
+        denied, unasked = {'humanConfirmed': False}, {'humanConfirmationRequired': True}
+        cases = (
+            (twin, vault.TWIN_REFUSAL), ({'sealedNaturalEligible': False}, vault.TWIN_REFUSAL),
+            (denied, 'natural_key_unconfirmed'), (unasked, 'natural_key_unconfirmed'),
+            ([denied, synthetic], vault.SYNTHETIC_REFUSAL), ([denied, synthetic, twin], vault.TWIN_REFUSAL),
+            ({**unasked, 'humanConfirmed': True}, None),
+        )
+        for mark, code in cases:
+            for nested in ({'provenance': mark}, {'provenances': [{'source': {'provenance': [mark]}}]}):
+                with self.subTest(nested=nested):
+                    self.assertEqual(vault._natural_key_refusal({**base, **nested}), code)
+                    self.assertEqual(vault._natural_key_refusal(base, [nested]), code)
+        self.assertEqual(vault._natural_key_refusal(twin), vault.TWIN_REFUSAL)
+        self.assertEqual(vault._natural_key_refusal({'keyKind': 'natural-partial'}), 'natural_key_unconfirmed')
+        self.assertEqual(vault._natural_key_refusal({'keyKind': 'other', 'humanConfirmed': 1}), 'natural_key_unconfirmed')
+        self.assertEqual(vault._natural_key_refusal({**base, 'keyKind': 'other'}), 'natural_key_kind_invalid')
+        self.assert_code('natural_key_unconfirmed', vault.register_manifest, self.vault,
+                         self.manifest(g2Spec={'keyKind': 'natural-partial'}), self.registry)
+
+    def test_selection_hash_is_bound_before_a_test_is_spent(self):
+        self.assert_code('manifest_invalid', vault.register_manifest, self.vault,
+                         self.manifest(selectionHash=' '), self.registry)
+        manifest = self.register(self.manifest(selectionHash='selection'))
+        for bound in ({}, {'selectionHash': 'edited'}):
+            audit = self.evaluate(manifest, **bound)[1]
+            self.assertEqual((audit['reason'], audit['budgetSpent']), ('evaluation_binding_mismatch', False))
+        self.assertEqual(self.counters(), (0, 0, 0))
+        self.assertEqual(self.evaluate(manifest, selectionHash='selection')[0]['decision'], 'PROMOTE')
+
+    def test_lifetime_controls_stay_out_of_the_synthetic_pool(self):
+        code = 'lifetime_control_in_synthetic'
+        state = {**self.state(), 'lifetimeControlComponentIds': [self.synthetic[0]]}
+        self.vault.write_text(json.dumps(state), encoding='utf-8')
+        self.assert_code(code, vault.init_vault, self.vault, {**self.spec, 'epochId': 'e2'})
+        self.assert_code(code, vault.register_manifest, self.vault, self.manifest(), self.registry)
+
+        renamed = vault.assign_splits([
+            {**item, 'priorComponentIds': ['cmp-old']} if item['workId'] == 's000' else item
+            for item in self.registry['works']])
+        manifest = self.manifest(splitHash=vault.canonical_hash(renamed))
+        state = {**state, 'lifetimeControlComponentIds': ['cmp-old']}
+        state['registeredManifests'] = {
+            'ch-1': {'consumed': False, 'manifestHash': vault.canonical_hash(manifest)}}
+        self.vault.write_text(json.dumps(state), encoding='utf-8')
+        self.assert_code(code, vault.register_manifest, self.vault, {**manifest, 'challengeId': 'ch-2'}, renamed)
+        audit = self.evaluate(manifest, registry=renamed)[1]
+        self.assertEqual((audit['reason'], audit['budgetSpent'], self.counters()), (code, False, (0, 0, 0)))
+
+    def test_one_challenge_cannot_split_a_lineage_between_g1_and_lifetime_g3(self):
+        split = vault.assign_splits([
+            {**item, 'priorComponentIds': ['cmp-shared']} if item['workId'] in ('s000', 'c000') else item
+            for item in self.registry['works']])
+        code = 'lifetime_control_in_synthetic'
+        lifetime = self.g3_mode('ch-life', 'lifetime', split)
+        self.assert_code(code, vault.register_manifest, self.vault, lifetime, split)
+        direct = self.g3_mode('ch-direct', 'lifetime', self.registry, self.synthetic[:80])
+        self.assert_code(code, vault.register_manifest, self.vault, direct, self.registry)
+        self.assertEqual(self.counters(), (0, 0, 0))
+        # Controls charged to the epoch retire together with the synthetic pool.
+        vault.register_manifest(self.vault, self.g3_mode('ch-epoch', 'epoch', split), split)
 
     def test_lineage_carries_lifetime_exposure(self):
         renamed = vault.assign_splits([
@@ -646,6 +710,29 @@ class GateTests(VaultCase):
         del rows[0]['challenger']['precision']
         self.assert_code('incomplete_synthetic', vault._gate_g1, {'components': rows}, guarded, 0.00125)
 
+    def guarded_gate(self, champion, challenger):
+        rows = [{'champion': {'strictRecall': 0, **champion}, 'challenger': {'strictRecall': 0.5, **challenger},
+                 'componentId': key} for key in self.synthetic]
+        return vault._gate_g1({'components': rows}, self.manifest(g1Spec={'precisionGuardDelta': 0.05}), 0.00125)
+
+    def test_precision_guard_scores_a_silent_run_as_no_false_discovery(self):
+        silent = {'precision': None, 'findingCount': 0}
+        for champion in (silent, {**silent, 'excludedCount': 0}):
+            self.assertTrue(self.guarded_gate(champion, {'precision': 1.0})['passed'])
+            self.assertEqual(self.guarded_gate(champion, {'precision': 0.9})['reason'], 'not_shown:precisionGuard')
+
+    def test_precision_guard_refuses_every_other_undefined_precision(self):
+        silent = {'precision': None, 'findingCount': 0}
+        cases = (
+            {'precision': None}, {**silent, 'findingCount': 3}, {'precision': None, 'findingCount': 2, 'excludedCount': 2},
+            {**silent, 'excludedCount': 1}, {**silent, 'excludedCount': None}, {**silent, 'excludedCount': False},
+            {**silent, 'findingCount': False}, {**silent, 'findingCount': 0.0}, {**silent, 'strictRecall': 0.5},
+            {**silent, 'contradiction': True}, {**silent, 'incomplete': True}, {'precision': True}, {'findingCount': 0},
+        )
+        for champion in cases:
+            with self.subTest(champion=champion):
+                self.assert_code('incomplete_synthetic', self.guarded_gate, champion, {'precision': 1.0})
+
     def test_g1_averages_rows_within_a_component(self):
         rows = self.arms(self.synthetic, 'strictRecall', 0.5, 0.6)
         rows += self.arms(self.synthetic[:1] * 9, 'strictRecall', 0.6, 0.5)
@@ -659,6 +746,57 @@ class GateTests(VaultCase):
         manifest['controlSpec'] = {**manifest['controlSpec'], 'alphaG3Mode': 'lifetime'}
         gate = vault._evaluate_gates(self.sealed(), manifest, state)['G3']
         self.assertAlmostEqual(gate['tests']['syntheticCleanRelative']['threshold'], 211 / 0.025)
+
+    def natural_gate(self, damage=lambda section: None) -> dict:
+        ids = [f'cmp-{index:03d}' for index in range(500)]
+        section = {'components': self.arms(ids, 'naturalPartial', 0.5, 0.5), 'humanConfirmed': True,
+                   'keyKind': 'natural-partial'}
+        damage(section)
+        return vault._gate_g2(section, self.manifest(expectedNaturalComponents=ids), 0.00125)
+
+    def test_g2_refuses_marks_at_any_depth_of_a_row(self):
+        self.assertTrue(self.natural_gate()['passed'])
+        twin, synthetic = {'keyKind': 'reconstructed_twin'}, {'keyKind': 'synthetic-complete'}
+        denied = {'basis': {'provenance': {'humanConfirmed': False}}}
+        kind, unconfirmed = 'natural_key_kind_invalid', 'natural_key_unconfirmed'
+        cases = [(arm, mark, code) for arm in ('champion', 'challenger') for mark, code in (
+            ({'provenance': twin}, vault.TWIN_REFUSAL), ({'metrics': [{'sealedNaturalEligible': False}]}, vault.TWIN_REFUSAL),
+            ({'provenance': {'basis': ['synthetic']}}, vault.SYNTHETIC_REFUSAL), ({'provenance': synthetic}, kind),
+            ({'grade': {'humanConfirmationRequired': True}}, unconfirmed))]
+        cases += [(None, {'provenance': synthetic}, kind), (None, {'provenance': denied}, unconfirmed),
+                  (None, {'provenance': {'basis': {'source': 'reconstructed_twin'}}}, vault.TWIN_REFUSAL)]
+        for place, mark, code in cases:
+            def damage(section):
+                row = section['components'][0]
+                (row[place] if place else row).update(mark)
+
+            with self.subTest(place=place, mark=mark):
+                self.assert_code(code, self.natural_gate, damage)
+
+    def test_marks_at_any_depth_keep_the_priority_order(self):
+        base = {'humanConfirmed': True, 'keyKind': 'natural-partial'}
+        marks = [  # each one is refused before all that follow it
+            ({'champion': {'provenance': {'keyKind': 'reconstructed_twin'}}}, vault.TWIN_REFUSAL),
+            ({'provenance': {'basis': {'provenance': 'synthetic'}}}, vault.SYNTHETIC_REFUSAL),
+            ({'defects': [{'grade': {'humanConfirmed': False}}]}, 'natural_key_unconfirmed'),
+            ({'metrics': {'keyKind': 'other'}}, 'natural_key_kind_invalid'),
+        ]
+        for first, (_, code) in enumerate(marks):
+            rows = [mark for mark, _ in marks[first:]]
+            for ordered in (rows, rows[::-1]):
+                with self.subTest(code=code, ordered=ordered):
+                    self.assertEqual(vault._natural_key_refusal(base, ordered), code)
+                    self.assertEqual(vault._natural_key_refusal({**base, 'nested': ordered}), code)
+
+    def test_only_provenance_text_names_a_source(self):
+        base = {'humanConfirmed': True, 'keyKind': 'natural-partial'}
+        quoted = {'quote': 'synthetic', 'tags': ['reconstructed_twin']}
+        self.assertIsNone(vault._natural_key_refusal(base, [{'defects': [quoted]}]))
+        for shared in ({'quote': quoted, 'provenance': quoted}, {'provenance': quoted, 'quote': quoted}):
+            self.assertEqual(vault._natural_key_refusal(base, [shared]), vault.TWIN_REFUSAL)
+        looped = {'quote': 'synthetic'}
+        looped['self'] = [looped]
+        self.assertIsNone(vault._natural_key_refusal(base, [looped]))
 
     def g3(self, count, sealed=None, alpha=0.025, **control):
         manifest = self.manifest()
